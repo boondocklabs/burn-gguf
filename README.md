@@ -12,6 +12,15 @@ Llama, Qwen3, and Qwen3.5 inference, plus LoRA training for North Mini Code and
 Qwen2. North Mini Code is the reference model for the chat and training
 workflows. Both use your own GGUF and tokenizer files.
 
+## North Mini Code performance
+
+![North Mini Code prefill and steady decode at 4K and 8K on an RTX 4090. burn-gguf reaches 13,762 and 12,516 tokens per second in prefill and 218.3 and 208.4 in decode. The chart compares llama.cpp, vLLM, and SGLang.](docs/images/north-mini-code-4090.png)
+
+The burn-gguf run uses FP8 dense projections alongside Q8 experts, the same
+precision policy chat selects automatically for North Mini Code on a supported
+GPU. All four runs use 1,024-token prefill chunks, fixed token inputs, and CUDA
+graph decode.
+
 ## Chat with North Mini Code
 
 Run on a host with the CUDA toolkit installed.
@@ -21,16 +30,9 @@ cargo run --locked --release --features chat-tui --bin chat -- \
   /path/to/North-Q4_K_M.gguf --tokenizer /path/to/tokenizer.json
 ```
 
+![North Mini Code Q4_K_M in the chat TUI on an RTX 4090, showing 253.3 steady tokens per second and 0.09 seconds to first token on a warmed turn.](docs/images/chat-tui-4090.png)
+
 See [chat options](CHAT.md) and [model compatibility](GGUF-COMPATIBILITY.md).
-
-## North Mini Code performance
-
-![North Mini Code prefill and steady decode at 4K and 8K on an RTX 4090. burn-gguf reaches 13,762 and 12,516 tokens per second in prefill and 218.3 and 208.4 in decode. The chart compares llama.cpp, vLLM, and SGLang.](docs/images/north-mini-code-4090.png)
-
-The burn-gguf run uses FP8 dense projections alongside Q8 experts, the same
-precision policy chat selects automatically for North Mini Code on a supported
-GPU. All four runs use 1,024-token prefill chunks, fixed token inputs, and CUDA
-graph decode.
 
 ## Train a LoRA adapter
 
