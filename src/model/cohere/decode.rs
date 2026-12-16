@@ -1,0 +1,451 @@
+//! Owned decode session: stable token/position/KV buffers and bounded CUDA replay.
+use super::{NorthCache, NorthMiniCode};
+use crate::kernel::attention;
+use crate::model::{
+    Model,
+    decoder::{DecoderModel, TextSession, tokens},
+};
+use burn::{
+    backend::{Backend, BackendGraph, Dispatch},
+    tensor::{Device, Int, IntDType, Tensor},
+};
+
+fn graph_bound(position: usize, context_hint: usize) -> usize {
+    let end = context_hint.min(position.saturating_add(1024));
+    if end > position {
+        end
+    } else {
+        (position / 256 + 1) * 256
+    }
+}
+
+/// A single-sequence session owns mutable graph inputs and returns host logits, so callers
+/// cannot alias buffers while a later replay overwrites them. Model weights are
+/// borrowed for the session lifetime; temporary capture allocations are retained
+/// by the runtime's graph memory window. Sessions are used serially on one device.
+pub struct NorthDecodeSession<'a> {
+    // Destroy the captured graph before releasing any of its buffers.
+    graph: Option<BackendGraph<Dispatch>>,
+    logits: Option<Tensor<3>>,
+    model: &'a NorthMiniCode,
+    cache: NorthCache,
+    token: Tensor<2, Int>,
+    positions: Tensor<1, Int>,
+    device: Device,
+    bound: usize,
+    context_hint: usize,
+    warmups_done: usize,
+    pub captures: usize,
+    pub replays: usize,
+    pub warmup_tokens: usize,
+    pub replay_seconds: f64,
+    pub setup_seconds: f64,
+    pub cache_seconds: f64,
+    pub warmup_seconds: f64,
+    pub capture_seconds: f64,
+}
+impl<'a> NorthDecodeSession<'a> {
+    pub fn new(model: &'a NorthMiniCode, cache: NorthCache, device: &Device) -> Self {
+        Self {
+            graph: None,
+            logits: None,
+            model,
+            cache,
+            token: Tensor::<2, Int>::from_data([[0i32]], device).cast(IntDType::I32),
+            positions: Tensor::<1, Int>::from_data([0i32], device).cast(IntDType::I32),
+            device: device.clone(),
+            bound: 0,
+            context_hint: 0,
+            warmups_done: 0,
+            captures: 0,
+            replays: 0,
+            warmup_tokens: 0,
+            replay_seconds: 0.0,
+            setup_seconds: 0.0,
+            cache_seconds: 0.0,
+            warmup_seconds: 0.0,
+            capture_seconds: 0.0,
+        }
+    }
+    /// Reserve a capture bucket for a known end position. Limit lookahead to
+    /// 1024 tokens so very large generation limits cannot force huge initial
+    /// KV allocations or excessive empty attention partitions.
+    pub fn with_context_hint(mut self, end_position: usize) -> Self {
+        assert_eq!(
+            self.warmup_tokens, 0,
+            "set the context hint before decoding"
+        );
+        self.context_hint = end_position;
+        self
+    }
+    pub fn step(&mut self, token: u32) -> anyhow::Result<Vec<f32>> {
+        if !self.model.uses_cuda_graphs(&self.device) {
+            let token = Tensor::<2, Int>::from_data([[i32::try_from(token)?]], &self.device);
+            return Ok(self
+                .model
+                .forward_cached(token, &self.device, &mut self.cache)
+                .try_to_data()?
+                .try_to_vec::<f32>()?);
+        }
+
+        let step_start = std::time::Instant::now();
+        let setup_before = self.setup_seconds;
+        let position = self.cache.position;
+        anyhow::ensure!(position < i32::MAX as usize, "decode position exceeds i32");
+        (self.token, self.positions) =
+            attention::refresh_inputs(self.token.clone(), self.positions.clone(), token, position);
+        if position >= self.bound {
+            anyhow::ensure!(
+                self.cache.layers.iter().all(Option::is_some),
+                "prefill the cache before graph decode"
+            );
+            let setup_start = std::time::Instant::now();
+            self.device.sync()?;
+            self.graph = None;
+            self.logits = None;
+            self.warmups_done = 0;
+            self.bound = graph_bound(position, self.context_hint);
+            let phase_start = std::time::Instant::now();
+            self.model
+                .prepare_graph_cache(&mut self.cache, self.positions.clone(), self.bound);
+            self.cache_seconds += phase_start.elapsed().as_secs_f64();
+            self.setup_seconds += setup_start.elapsed().as_secs_f64();
+        }
+        if self.graph.is_none() && self.warmups_done < 2 {
+            // Compile and tune with real decode inputs before planning the
+            // capture. Readback drains Fusion and returns each result.
+            let warmup_start = std::time::Instant::now();
+            let output =
+                self.model
+                    .forward_cached(self.token.clone(), &self.device, &mut self.cache);
+            let data = output.try_to_data()?.try_to_vec::<f32>()?;
+            self.warmup_seconds += warmup_start.elapsed().as_secs_f64();
+            self.warmups_done += 1;
+            self.warmup_tokens += 1;
+            return Ok(data);
+        }
+        if self.graph.is_none() {
+            let capture_start = std::time::Instant::now();
+            let (graph, logits) = self.capture_step()?;
+            self.logits = Some(logits);
+            self.graph = Some(graph);
+            let capture_seconds = capture_start.elapsed().as_secs_f64();
+            self.capture_seconds += capture_seconds;
+            self.captures += 1;
+            self.setup_seconds += capture_seconds;
+        }
+        // Safety: the session exclusively owns mutable input/KV/output buffers;
+        // model weights outlive it. Refreshes execute on Fusion's capture stream,
+        // and this synchronous read completes replay before any buffer is reused.
+        unsafe {
+            Dispatch::graph_replay(self.device.as_dispatch(), self.graph.as_ref().unwrap())?;
+        }
+        self.replays += 1;
+        self.cache.position = position + 1;
+        let data = self
+            .logits
+            .as_ref()
+            .unwrap()
+            .clone()
+            .try_to_data()?
+            .try_to_vec::<f32>()?;
+        self.replay_seconds +=
+            step_start.elapsed().as_secs_f64() - (self.setup_seconds - setup_before);
+        Ok(data)
+    }
+
+    fn capture_step(&self) -> anyhow::Result<(BackendGraph<Dispatch>, Tensor<3>)> {
+        let dispatch = self.device.as_dispatch();
+        Dispatch::graph_prepare(dispatch)?;
+        let step = || {
+            // Planning and recording do not execute launches. They share the
+            // graph-bound storage, but only replay advances the live cache.
+            self.model
+                .forward_cached(self.token.clone(), &self.device, &mut self.cache.clone())
+        };
+        let capture = (|| {
+            // Match Burn's planning protocol. Hold each run's result until
+            // end_run accounts for its allocations, then drop it.
+            for run in 0..4 {
+                if run != 0 {
+                    Dispatch::graph_start_run(dispatch)?;
+                }
+                let output = step();
+                let settled = Dispatch::graph_end_run(dispatch)?;
+                drop(output);
+                if settled {
+                    break;
+                }
+            }
+            Dispatch::graph_start_capture(dispatch)?;
+            let output = step();
+            Ok((Dispatch::graph_stop_capture(dispatch)?, output))
+        })();
+        if capture.is_err() {
+            let _ = Dispatch::graph_stop_capture(dispatch);
+        }
+        capture
+    }
+}
+impl Drop for NorthDecodeSession<'_> {
+    fn drop(&mut self) {
+        // Drain replay before graph-owned memory can be recycled by another run.
+        let _ = self.device.sync();
+        self.graph = None;
+    }
+}
+
+#[cfg(all(test, feature = "cuda"))]
+mod tests {
+    use super::*;
+    use crate::{
+        loader::GgufLoader,
+        model::cohere::{NorthConfig, NorthTensorCores},
+    };
+    use cubecl::config::{CubeClRuntimeConfig, RuntimeConfig};
+
+    #[test]
+    #[ignore = "requires CUDA FP8 tensor cores and NORTH_GGUF"]
+    fn graph_decode_matches_eager_after_fp8_prefill_cuda() {
+        let device = Device::cuda(0);
+        let client = cubecl::Device::cuda(0).unwrap().client();
+        if !crate::kernel::supports_matmul_tensor_core_fp8::<cubecl::e4m3>(&client) {
+            return;
+        }
+        let loader = GgufLoader::open(&std::env::var("NORTH_GGUF").unwrap()).unwrap();
+        let model = NorthMiniCode::load_with_tensor_cores(
+            &loader,
+            crate::LoadOptions::default(),
+            &device,
+            NorthTensorCores::Fp8Prefill,
+        )
+        .unwrap();
+        let pattern = [2u32, 1847, 919, 6439, 16, 290, 2407, 298];
+        let prompt = pattern.repeat(8);
+        let mut eager = model.new_cache();
+        assert!(
+            model
+                .append(tokens(&prompt, &device).unwrap(), &mut eager)
+                .unwrap()
+                .to_data()
+                .try_to_vec::<f32>()
+                .unwrap()
+                .iter()
+                .all(|v| v.is_finite())
+        );
+        let mut graph = NorthDecodeSession::new(&model, eager.clone(), &device);
+        let mut input = Tensor::<2, Int>::from_data([[0i32]], &device).cast(IntDType::I32);
+        let mut positions = Tensor::<1, Int>::from_data([0i32], &device).cast(IntDType::I32);
+        let bound = graph_bound(eager.position, 0);
+        for (step, token) in pattern.into_iter().cycle().take(24).enumerate() {
+            (input, positions) = attention::refresh_inputs(input, positions, token, eager.position);
+            if step == 0 {
+                model.prepare_graph_cache(&mut eager, positions.clone(), bound);
+            }
+            let expected = model
+                .forward_cached(input.clone(), &device, &mut eager)
+                .to_data()
+                .try_to_vec::<f32>()
+                .unwrap();
+            assert_eq!(graph.step(token).unwrap(), expected);
+        }
+        assert_eq!(graph.captures, 1);
+        assert_eq!(graph.replays, 22);
+    }
+
+    #[test]
+    #[ignore = "requires CUDA and NORTH_GGUF"]
+    fn graph_decode_matches_eager_half_cache_across_buckets_cuda() {
+        let mut runtime = CubeClRuntimeConfig::from_current_dir().override_from_env();
+        runtime.compilation.cache = true;
+        CubeClRuntimeConfig::try_set(runtime);
+        let loader = GgufLoader::open(&std::env::var("NORTH_GGUF").unwrap()).unwrap();
+        let mut cfg = NorthConfig::from_gguf(&loader).unwrap();
+        cfg.kv_cache_f16 = true;
+        cfg.execution.tensor_cores = NorthTensorCores::QuantizedPrefill;
+        cfg.q8_activations = std::env::var("NORTH_TEST_Q8").is_ok_and(|v| v == "1");
+        let device = Device::cuda(0);
+        let mut model = NorthMiniCode::new(cfg, &device);
+        model.load_gguf(&loader, &device).unwrap();
+        let prompt = Tensor::<2, Int>::from_data(
+            [[2i32, 1847, 919, 6439, 16, 290, 2407, 298, 758]],
+            &device,
+        );
+        let mut eager = model.new_cache();
+        model.forward_cached(prompt, &device, &mut eager).to_data();
+        // Early EOS/token limits can end a request during eager warm-up.
+        // A second request on the same device must still work.
+        for length in [1, 2] {
+            let mut short = NorthDecodeSession::new(&model, eager.clone(), &device);
+            for _ in 0..length {
+                assert!(short.step(265).unwrap().iter().all(|v| v.is_finite()));
+            }
+            assert_eq!(short.captures, 0);
+            assert_eq!(short.warmup_tokens, length);
+        }
+        // Start one token before a bucket boundary, so the next bucket needs
+        // its own warm-up with the resized cache.
+        {
+            let mut reference = eager.clone();
+            model
+                .forward_cached(
+                    Tensor::<2, Int>::from_data([[265i32; 246]], &device),
+                    &device,
+                    &mut reference,
+                )
+                .to_data();
+            assert_eq!(reference.position, 255);
+            let mut boundary = NorthDecodeSession::new(&model, reference.clone(), &device);
+            let mut token = Tensor::<2, Int>::from_data([[0i32]], &device).cast(IntDType::I32);
+            let mut positions = Tensor::<1, Int>::from_data([0i32], &device).cast(IntDType::I32);
+            let mut bound = 0;
+            for _ in 0..4 {
+                (token, positions) =
+                    attention::refresh_inputs(token, positions, 265, reference.position);
+                if reference.position >= bound {
+                    bound = (reference.position / 256 + 1) * 256;
+                    model.prepare_graph_cache(&mut reference, positions.clone(), bound);
+                }
+                let expected = model
+                    .forward_cached(token.clone(), &device, &mut reference)
+                    .to_data()
+                    .try_to_vec::<f32>()
+                    .unwrap();
+                let actual = boundary.step(265).unwrap();
+                let error = actual
+                    .iter()
+                    .zip(&expected)
+                    .map(|(a, b)| (a - b).abs())
+                    .fold(0.0, f32::max);
+                assert!(error < 2e-4, "boundary logit error: {error}");
+            }
+            assert_eq!(boundary.captures, 1);
+            assert_eq!(boundary.warmup_tokens, 3);
+        }
+        // Share the initial cache to exercise the session's ownership detach.
+        let context_hint = std::env::var("NORTH_TEST_GRAPH_CONTEXT")
+            .ok()
+            .map(|v| v.parse::<usize>().unwrap())
+            .unwrap_or(0);
+        let mut graph =
+            NorthDecodeSession::new(&model, eager.clone(), &device).with_context_hint(context_hint);
+        let mut eager_token = Tensor::<2, Int>::from_data([[0i32]], &device);
+        let mut eager_positions = Tensor::<1, Int>::from_data([0i32], &device);
+        let mut eager_bound = 0;
+        let mut expected_captures = 0;
+        let mut expected_warmups = 0;
+        let mut max_error = 0.0f32;
+        let steps = 513;
+        let end_position = eager.position + steps;
+        for step in 0..steps {
+            // Vary tokens independently of logits: the two paths see exactly
+            // the same input even if a floating-point tie changes greedy argmax.
+            let token = [265u32, 692, 290, 300, 1847, 919, 6439, 758][step % 8];
+            (eager_token, eager_positions) =
+                attention::refresh_inputs(eager_token, eager_positions, token, eager.position);
+            if eager.position >= eager_bound {
+                eager_bound = graph_bound(eager.position, context_hint);
+                let bucket_steps = eager_bound.min(end_position) - eager.position;
+                expected_warmups += bucket_steps.min(2);
+                expected_captures += usize::from(bucket_steps > 2);
+                model.prepare_graph_cache(&mut eager, eager_positions.clone(), eager_bound);
+            }
+            // Compare identical dynamic-position operations with regular launches.
+            let expected = model
+                .forward_cached(eager_token.clone(), &device, &mut eager)
+                .to_data()
+                .try_to_vec::<f32>()
+                .unwrap();
+            let actual = graph.step(token).unwrap();
+            let error = actual
+                .iter()
+                .zip(&expected)
+                .map(|(a, b)| (a - b).abs())
+                .fold(0.0, f32::max);
+            max_error = max_error.max(error);
+            let best = |v: &[f32]| {
+                v.iter()
+                    .enumerate()
+                    .max_by(|a, b| a.1.total_cmp(b.1))
+                    .unwrap()
+                    .0
+            };
+            assert_eq!(
+                best(&actual),
+                best(&expected),
+                "argmax mismatch at step {step}"
+            );
+            assert!(
+                error < 2e-4,
+                "step {step}, position {}, max logit error {error}",
+                eager.position
+            );
+            if step % 128 == 0 {
+                eprintln!("graph/eager step {step}: error {error}");
+            }
+        }
+        eprintln!("maximum graph/eager logit error: {max_error}");
+        assert_eq!(graph.captures, expected_captures);
+        assert_eq!(graph.warmup_tokens, expected_warmups);
+        assert_eq!(graph.replays + graph.warmup_tokens, steps);
+    }
+}
+
+pub(super) fn graph_session(
+    model: &NorthMiniCode,
+    device: Device,
+    end_position: usize,
+) -> Box<dyn TextSession + '_> {
+    Box::new(NorthGraphSession {
+        model,
+        device,
+        end_position,
+        cache: Some(model.new_cache()),
+        decoder: None,
+    })
+}
+
+struct NorthGraphSession<'a> {
+    // Drop the graph while the model's borrowed weights are still valid.
+    decoder: Option<NorthDecodeSession<'a>>,
+    cache: Option<NorthCache>,
+    model: &'a NorthMiniCode,
+    device: Device,
+    end_position: usize,
+}
+
+impl TextSession for NorthGraphSession<'_> {
+    fn prefill(&mut self, ids: &[u32]) -> anyhow::Result<Tensor<3>> {
+        let cache = self
+            .cache
+            .as_mut()
+            .ok_or_else(|| anyhow::anyhow!("cannot prefill after decoding starts"))?;
+        self.model.append(tokens(ids, &self.device)?, cache)
+    }
+
+    fn prefill_without_logits(&mut self, ids: &[u32]) -> anyhow::Result<()> {
+        let cache = self
+            .cache
+            .as_mut()
+            .ok_or_else(|| anyhow::anyhow!("cannot prefill after decoding starts"))?;
+        self.model
+            .append_without_logits(tokens(ids, &self.device)?, cache)
+    }
+
+    fn decode(&mut self, token: u32) -> anyhow::Result<Vec<f32>> {
+        let pos = self.decoder.as_ref().map_or_else(
+            || self.cache.as_ref().map_or(0, |cache| cache.position),
+            |decoder| decoder.cache.position,
+        );
+        anyhow::ensure!(pos > 0, "prefill before decoding");
+        anyhow::ensure!(pos < self.model.model_info().context, "context exceeded");
+        let _ = i32::try_from(token)?;
+        if self.decoder.is_none() {
+            self.decoder = Some(
+                NorthDecodeSession::new(self.model, self.cache.take().unwrap(), &self.device)
+                    .with_context_hint(self.end_position),
+            );
+        }
+        self.decoder.as_mut().unwrap().step(token)
+    }
+}

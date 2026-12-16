@@ -1,0 +1,219 @@
+//! CPU lookup of Flash-Next's original BF16 n-gram embeddings.
+use super::weights::Weights;
+use anyhow::{Context, Result, ensure};
+use safetensors::Dtype;
+use std::{
+    io::{Read, Write},
+    net::{SocketAddr, TcpStream},
+    time::Duration,
+};
+
+const HEADS: usize = 16;
+const TABLES: usize = 128;
+const ROW_BYTES: usize = 160 * 2;
+pub(super) const TOKEN_BYTES: usize = HEADS * ROW_BYTES;
+const MAX_BATCH: usize = 2048;
+const MAGIC: [u8; 4] = *b"BNE1";
+
+pub struct Index {
+    sizes: Vec<u64>,
+    offsets: Vec<u64>,
+    multipliers: Vec<u64>,
+    tables: Vec<(usize, String)>,
+    eos: u64,
+}
+
+impl Index {
+    pub fn load(weights: &Weights) -> Result<Self> {
+        let prefix = (0..48)
+            .map(|layer| format!("model.language_model.layers.{layer}.ple.ple_embedding"))
+            .find(|prefix| {
+                weights
+                    .shape(&format!("{prefix}.ngram_heads_vocab_sizes"))
+                    .is_ok()
+            })
+            .context("missing Flash-Next n-gram tables")?;
+        let ints = |name: &str| weights.ints(&format!("{prefix}.{name}"));
+        let mut tables = Vec::with_capacity(TABLES);
+        let mut start = 0usize;
+        for table in 0..TABLES {
+            let name = format!("{prefix}.ngram_embedding.shard_{table}.weight");
+            let shape = weights.shape(&name)?;
+            ensure!(
+                shape.len() == 2 && shape[1] == ROW_BYTES / 2 && shape[0] > 0,
+                "invalid n-gram shard"
+            );
+            tables.push((start, name));
+            start = start
+                .checked_add(shape[0])
+                .context("n-gram row count overflow")?;
+        }
+        let sizes = ints("ngram_heads_vocab_sizes")?;
+        let offsets = ints("ngram_heads_offsets")?;
+        let multipliers = ints("layer_multipliers")?;
+        ensure!(
+            sizes.len() == HEADS
+                && offsets.len() == HEADS
+                && multipliers.len() == 3
+                && sizes
+                    .iter()
+                    .zip(&offsets)
+                    .all(|(n, o)| *n > 0 && o.checked_add(*n).is_some_and(|v| v <= start as u64)),
+            "invalid n-gram metadata"
+        );
+        let eos = weights.config["text_config"]["eos_token_id"]
+            .as_u64()
+            .context("missing EOS")?;
+        Ok(Self {
+            sizes,
+            offsets,
+            multipliers,
+            tables,
+            eos,
+        })
+    }
+
+    #[cfg(unix)]
+    pub fn lock(&self, weights: &Weights, reserve_bytes: u64) -> Result<u64> {
+        weights.lock_tensors(
+            self.tables.iter().map(|(_, name)| name.as_str()),
+            reserve_bytes,
+        )
+    }
+
+    pub fn rows(&self, weights: &Weights, history: &[u32], tokens: &[u32]) -> Result<Vec<u8>> {
+        let mut output = Vec::with_capacity(
+            tokens
+                .len()
+                .checked_mul(TOKEN_BYTES)
+                .context("n-gram batch too large")?,
+        );
+        let mut recent = history.iter().rev();
+        let mut t1 = recent.next().map_or(self.eos, |t| u64::from(*t));
+        let mut t2 = recent.next().map_or(self.eos, |t| u64::from(*t));
+        for &token in tokens {
+            let current = u64::from(token);
+            let bi =
+                current.wrapping_mul(self.multipliers[0]) ^ t1.wrapping_mul(self.multipliers[1]);
+            let previous = if t1 == self.eos { self.eos } else { t2 };
+            let tri = bi ^ previous.wrapping_mul(self.multipliers[2]);
+            for head in 0..HEADS {
+                let hash = if head < HEADS / 2 { bi } else { tri };
+                let id = (hash % self.sizes[head] + self.offsets[head]) as usize;
+                let (base, name) =
+                    &self.tables[self.tables.partition_point(|(start, _)| *start <= id) - 1];
+                let off = (id - base) * ROW_BYTES;
+                let data = weights.raw(name, Dtype::BF16)?;
+                output.extend_from_slice(
+                    data.get(off..off + ROW_BYTES)
+                        .context("invalid n-gram row")?,
+                );
+            }
+            (t1, t2) = (current, t1);
+        }
+        Ok(output)
+    }
+
+    pub fn serve(&self, weights: &Weights, stream: &mut TcpStream) -> Result<()> {
+        stream.set_nodelay(true)?;
+        stream.set_write_timeout(Some(Duration::from_secs(5)))?;
+        loop {
+            stream.set_read_timeout(Some(Duration::from_secs(600)))?;
+            let mut header = [0; 12];
+            if stream.read(&mut header[..1])? == 0 {
+                return Ok(());
+            }
+            stream.set_read_timeout(Some(Duration::from_secs(5)))?;
+            stream.read_exact(&mut header[1..])?;
+            ensure!(header[..4] == MAGIC, "invalid n-gram protocol version");
+            let history = u32::from_le_bytes(header[4..8].try_into().unwrap()) as usize;
+            let batch = u32::from_le_bytes(header[8..].try_into().unwrap()) as usize;
+            ensure!(
+                history <= 2 && (1..=MAX_BATCH).contains(&batch),
+                "invalid n-gram request length"
+            );
+            let mut encoded = vec![0; 4 * (history + batch)];
+            stream.read_exact(&mut encoded)?;
+            let ids: Vec<_> = encoded
+                .chunks_exact(4)
+                .map(|v| u32::from_le_bytes(v.try_into().unwrap()))
+                .collect();
+            let (history, tokens) = ids.split_at(history);
+            let rows = self.rows(weights, history, tokens)?;
+            stream.write_all(&rows)?;
+        }
+    }
+}
+
+pub(super) struct Client {
+    address: SocketAddr,
+    stream: Option<TcpStream>,
+}
+
+impl Client {
+    pub(super) fn new(address: SocketAddr) -> Self {
+        Self {
+            address,
+            stream: None,
+        }
+    }
+
+    pub(super) fn rows(&mut self, history: &[u32], tokens: &[u32]) -> Result<Vec<u8>> {
+        if tokens.len() <= MAX_BATCH {
+            return self.request(history, tokens);
+        }
+        let mut rows = Vec::with_capacity(
+            tokens
+                .len()
+                .checked_mul(TOKEN_BYTES)
+                .context("n-gram batch too large")?,
+        );
+        for (index, chunk) in tokens.chunks(MAX_BATCH).enumerate() {
+            let prefix = if index == 0 {
+                history
+            } else {
+                &tokens[..index * MAX_BATCH]
+            };
+            rows.extend(self.request(prefix, chunk)?);
+        }
+        Ok(rows)
+    }
+
+    fn request(&mut self, history: &[u32], tokens: &[u32]) -> Result<Vec<u8>> {
+        let history = &history[history.len().saturating_sub(2)..];
+        ensure!(
+            (1..=MAX_BATCH).contains(&tokens.len()),
+            "invalid n-gram batch"
+        );
+        let mut request = Vec::with_capacity(12 + 4 * (history.len() + tokens.len()));
+        request.extend(MAGIC);
+        request.extend((history.len() as u32).to_le_bytes());
+        request.extend((tokens.len() as u32).to_le_bytes());
+        request.extend(history.iter().chain(tokens).flat_map(|t| t.to_le_bytes()));
+        let mut result = vec![0; tokens.len() * TOKEN_BYTES];
+        for _ in 0..2 {
+            if self.stream.is_none() {
+                let timeout = Some(Duration::from_secs(5));
+                let stream = TcpStream::connect_timeout(&self.address, timeout.unwrap())?;
+                stream.set_nodelay(true)?;
+                stream.set_read_timeout(timeout)?;
+                stream.set_write_timeout(timeout)?;
+                self.stream = Some(stream);
+            }
+            let stream = self.stream.as_mut().unwrap();
+            match stream
+                .write_all(&request)
+                .and_then(|_| stream.read_exact(&mut result))
+            {
+                Ok(()) => return Ok(result),
+                Err(error) => {
+                    self.stream = None;
+                    if error.kind() == std::io::ErrorKind::TimedOut {
+                        return Err(error.into());
+                    }
+                }
+            }
+        }
+        anyhow::bail!("n-gram lookup connection failed at {}", self.address)
+    }
+}

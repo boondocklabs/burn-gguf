@@ -1,0 +1,4 @@
+{"prompt":"# Return the square of an integer.\ndef square(n: int) -> int:\n", "completion":"    return n * n\n"}
+{"prompt":"# Return True when a string reads the same backward.\ndef is_palindrome(text: str) -> bool:\n", "completion":"    return text == text[::-1]\n"}
+{"prompt":"# Keep only even numbers from a list.\ndef evens(values: list[int]) -> list[int]:\n", "completion":"    return [value for value in values if value % 2 == 0]\n"}
+{"prompt":"# Add the values in a list.\ndef total(values: list[int]) -> int:\n", "completion":"    return sum(values)\n"}

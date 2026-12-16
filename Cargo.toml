@@ -1,0 +1,108 @@
+[package]
+name = "burn-gguf"
+version = "0.1.0"
+edition = "2024"
+autobins = false
+description = "Native packed GGUF inference and quantized training with Burn"
+readme = "README.md"
+
+[features]
+default = ["cuda"]
+cuda = ["burn/cuda", "burn-cubecl/cuda", "cubecl/cuda", "cubecl/cuda-cpp"]
+kernel-bench = []
+ane = ["dep:ane"]
+metal = ["burn/metal", "burn/wgpu-msl", "burn-cubecl/metal", "cubecl/metal", "cubecl/wgpu", "dep:objc2-metal", "dep:block2"]
+vulkan = ["burn/vulkan", "burn-cubecl/vulkan", "cubecl/vulkan"]
+chat-tui = ["dep:ratatui", "dep:crossterm", "dep:tokenizers", "dep:tracing-subscriber", "dep:hf-hub", "sampling"]
+sampling = ["dep:rand"]
+turnsense-text = ["dep:tokenizers"]
+gguf-train = ["burn/train", "burn/tui", "dep:tokenizers"]
+
+[[bin]]
+name = "chat"
+path = "src/bin/chat/main.rs"
+required-features = ["chat-tui"]
+
+[[bin]]
+name = "gguf-train"
+path = "src/bin/train/main.rs"
+required-features = ["gguf-train", "cuda"]
+
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2-metal = { version = "0.3.2", optional = true, features = ["MTLBuffer", "MTLDevice", "MTLResource", "block2"] }
+block2 = { version = "0.6", optional = true }
+ane = { git = "https://github.com/computer-graphics-tools/ane", rev = "ffcb30fe6db81e0644eb52052935845f327e28eb", optional = true }
+
+[dependencies]
+libloading = "0.8.9"
+anyhow = "1.0.103"
+# Cargo.lock preserves the tested Burn revision. Keep these sources aligned
+# with applications using Burn tensors across the public API.
+burn = { git = "https://github.com/tracel-ai/burn.git", rev = "3d5e8423ed5c7770bf54ee6a6e4518421934cae8", features = ["extension", "fusion"] }
+burn-cubecl = { git = "https://github.com/tracel-ai/burn.git", rev = "3d5e8423ed5c7770bf54ee6a6e4518421934cae8", features = ["template"] }
+cubecl = { git = "https://github.com/tracel-ai/cubecl", rev = "afd818fe8d618ff53df8c8d3f2ea6325cab1c2b7" }
+# Use the same tiled attention implementation as burn-cubecl.
+cubek-attention = { git = "https://github.com/tracel-ai/cubek", rev = "d4f1f5c177485eff8562422c3b89468aef1d8877" }
+cubek-std = { git = "https://github.com/tracel-ai/cubek", rev = "d4f1f5c177485eff8562422c3b89468aef1d8877", default-features = false }
+cubecl-runtime = { git = "https://github.com/tracel-ai/cubecl", rev = "afd818fe8d618ff53df8c8d3f2ea6325cab1c2b7" }
+gguf-rs = { path = "vendor/gguf-rs", version = "0.1.8", features = ["mmap"] }
+memmap2 = "0.9"
+safetensors = "0.8"
+bytes = "1"
+cubecl-environment = { git = "https://github.com/tracel-ai/cubecl", rev = "afd818fe8d618ff53df8c8d3f2ea6325cab1c2b7", features = ["shared-bytes"] }
+half = "2.7.1"
+thiserror = "2.0.18"
+tracing = "0.1.44"
+serde_json = "1.0"
+minijinja = { version = "2.24", features = ["loader", "json", "fuel", "loop_controls"] }
+minijinja-contrib = { version = "2.24", features = ["pycompat"] }
+tokenizers = { version = "0.22.2", optional = true, default-features = false, features = ["fancy-regex"] }
+tracing-subscriber = { version = "0.3.23", optional = true, features = ["env-filter"] }
+ratatui = { version = "0.30.2", optional = true, features = ["unstable-rendered-line-info"] }
+crossterm = { version = "0.29", optional = true }
+hf-hub = { version = "0.4.3", optional = true, default-features = false, features = ["ureq"] }
+rand = { version = "0.9", optional = true }
+tempfile = "3.27"
+
+[dev-dependencies]
+serde = { version = "1", features = ["derive"] }
+criterion = { version = "0.8.2", default-features = false, features = ["cargo_bench_support"] }
+tokenizers = { version = "0.22.2", default-features = false, features = ["fancy-regex"] }
+
+[[bench]]
+name = "gguf"
+harness = false
+
+[[bench]]
+name = "portable"
+harness = false
+required-features = ["kernel-bench"]
+
+[[bench]]
+name = "turnsense-bench"
+harness = false
+test = false
+required-features = ["turnsense-text"]
+
+[[bench]]
+name = "vulkan-bench"
+harness = false
+test = false
+required-features = ["vulkan"]
+
+[patch."https://github.com/tracel-ai/cubecl"]
+cubecl = { path = "vendor/cubecl" }
+cubecl-runtime = { path = "vendor/cubecl-runtime" }
+cubecl-wgpu = { path = "vendor/cubecl-wgpu" }
+
+[patch."https://github.com/tracel-ai/burn.git"]
+burn-dispatch = { path = "vendor/burn-dispatch" }
+
+
+[[example]]
+name = "north"
+required-features = ["chat-tui", "cuda"]
+
+[[example]]
+name = "north_lora"
+required-features = ["cuda"]

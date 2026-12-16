@@ -1,0 +1,177 @@
+//! Render the chat protocol stored in GGUF metadata, using Jinja-compatible semantics.
+use super::inference::{ChatMessage, GenerationOptions};
+use crate::loader::GgufLoader;
+use anyhow::Context;
+use minijinja::{Environment, Error, ErrorKind, context};
+
+pub struct ChatTemplate {
+    env: Environment<'static>,
+    bos: String,
+    eos: String,
+}
+impl ChatTemplate {
+    pub fn from_gguf(loader: &GgufLoader) -> anyhow::Result<Self> {
+        let metadata = loader.model().metadata();
+        let source = metadata
+            .get("tokenizer.chat_template")
+            .or_else(|| metadata.get("tokenizer.chat_template.default"))
+            .and_then(|v| v.as_str())
+            .context("GGUF has no string tokenizer.chat_template")?;
+        let special = |key: &str| -> anyhow::Result<String> {
+            let Some(id) = metadata.get(key).and_then(|v| v.as_u64()) else {
+                return Ok(String::new());
+            };
+            metadata
+                .get("tokenizer.ggml.tokens")
+                .and_then(|v| v.as_array())
+                .and_then(|v| v.get(id as usize))
+                .and_then(|v| v.as_str())
+                .map(str::to_owned)
+                .with_context(|| format!("invalid GGUF special token {key}={id}"))
+        };
+        Self::new(
+            source.to_owned(),
+            special("tokenizer.ggml.bos_token_id")?,
+            special("tokenizer.ggml.eos_token_id")?,
+        )
+    }
+    /// Compile a tokenizer's Jinja template with its BOS and EOS strings.
+    pub fn new(source: String, bos: String, eos: String) -> anyhow::Result<Self> {
+        let mut env = Environment::new();
+        env.set_trim_blocks(true);
+        env.set_lstrip_blocks(true);
+        env.set_fuel(Some(10_000_000));
+        env.set_unknown_method_callback(minijinja_contrib::pycompat::unknown_method_callback);
+        env.add_function(
+            "raise_exception",
+            |message: String| -> Result<String, Error> {
+                Err(Error::new(ErrorKind::InvalidOperation, message))
+            },
+        );
+        // Templates are data; no filesystem loader or external functions are installed.
+        env.add_template_owned("chat", source)
+            .context("compile GGUF chat template")?;
+        Ok(Self { env, bos, eos })
+    }
+    /// The rendered string already contains any required special tokens. Encode
+    /// with add_special_tokens=false to avoid a second BOS from the tokenizer.
+    pub fn render(
+        &self,
+        history: &[ChatMessage],
+        system: &str,
+        options: GenerationOptions,
+    ) -> anyhow::Result<String> {
+        let mut messages = Vec::new();
+        if !system.is_empty() {
+            messages.push(serde_json::json!({"role":"system","content":system}));
+        }
+        for m in history {
+            messages.push(serde_json::json!({"role":if m.assistant {"assistant"} else {"user"},"content":m.text}));
+        }
+        let thinking = options.thinking.unwrap_or(false);
+        self.env
+            .get_template("chat")?
+            .render(context! {
+                messages => messages,
+                bos_token => self.bos,
+                eos_token => self.eos,
+                add_generation_prompt => true,
+                enable_thinking => thinking,
+                reasoning => thinking,
+                reasoning_effort => if thinking {"high"} else {"none"},
+            })
+            .context("render GGUF chat template")
+    }
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn helpers_and_special_tokens() {
+        let t = ChatTemplate::new(
+            "{{bos_token}}{{messages[0].content.strip()}} {{'yes' if enable_thinking else 'no'}}"
+                .into(),
+            "<bos>".into(),
+            String::new(),
+        )
+        .unwrap();
+        let h = [ChatMessage {
+            assistant: false,
+            text: " 猫 ".into(),
+            reasoning: String::new(),
+        }];
+        assert_eq!(
+            t.render(
+                &h,
+                "",
+                GenerationOptions {
+                    thinking: Some(true),
+                    ..Default::default()
+                }
+            )
+            .unwrap(),
+            "<bos>猫 yes"
+        );
+        assert_eq!(
+            t.render(&h, "", GenerationOptions::default()).unwrap(),
+            "<bos>猫 no"
+        );
+        let t = ChatTemplate::new(
+            "{{raise_exception('bad input')}}".into(),
+            String::new(),
+            String::new(),
+        )
+        .unwrap();
+        assert!(
+            t.render(
+                &[],
+                "",
+                GenerationOptions {
+                    thinking: Some(false),
+                    ..Default::default()
+                }
+            )
+            .is_err()
+        );
+        assert!(ChatTemplate::new("{% broken %}".into(), String::new(), String::new()).is_err());
+    }
+    #[test]
+    #[ignore = "requires GGUF_CHAT_REFERENCE JSON generated by tests/compare_chat_templates.py"]
+    fn gguf_templates_match_jinja2() {
+        let path = std::env::var("GGUF_CHAT_REFERENCE").expect("set GGUF_CHAT_REFERENCE");
+        let cases: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
+        for case in cases.as_array().unwrap() {
+            let loader = GgufLoader::open(case["path"].as_str().unwrap()).unwrap();
+            let template = ChatTemplate::from_gguf(&loader).unwrap();
+            let history: Vec<_> = case["history"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|m| ChatMessage {
+                    assistant: m["assistant"].as_bool().unwrap(),
+                    text: m["text"].as_str().unwrap().into(),
+                    reasoning: m["reasoning"].as_str().unwrap().into(),
+                })
+                .collect();
+            let actual = template
+                .render(
+                    &history,
+                    case["system"].as_str().unwrap(),
+                    GenerationOptions {
+                        thinking: case["thinking"].as_bool(),
+                        ..Default::default()
+                    },
+                )
+                .unwrap();
+            assert_eq!(
+                actual,
+                case["expected"].as_str().unwrap(),
+                "{} thinking={} system={}",
+                case["path"],
+                case["thinking"],
+                case["system"]
+            );
+        }
+    }
+}
