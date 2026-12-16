@@ -21,7 +21,9 @@ precision policy chat selects automatically for North Mini Code on a supported
 GPU. All four runs use 1,024-token prefill chunks, fixed token inputs, and CUDA
 graph decode.
 
-## Chat with North Mini Code
+## Examples
+
+### Chat with North Mini Code
 
 Run on a host with the CUDA toolkit installed.
 
@@ -34,7 +36,7 @@ cargo run --locked --release --features chat-tui --bin chat -- \
 
 See [chat options](CHAT.md) and [model compatibility](GGUF-COMPATIBILITY.md).
 
-## Train a LoRA adapter
+### Train a LoRA adapter
 
 [`examples/north_lora.rs`](examples/north_lora.rs) trains North Mini Code to
 route deployment incidents using a fictional project's runbook codes. The six
@@ -61,7 +63,7 @@ cargo run --locked --release --features gguf-train --bin gguf-train -- \
 
 This writes the adapter to `north-run/adapter.gguf`.
 
-## Library example
+### Library example
 
 [`examples/north.rs`](examples/north.rs) loads North, renders a chat prompt,
 and generates a short reply through the shared text session interface.
