@@ -1,6 +1,6 @@
 use super::bytes::{read_u32_le, rounded_right};
 use super::{GGMLType, GgufFormat};
-use crate::quantized_format::QuantFormat;
+use crate::quantized_format::{QuantDecode, QuantFormat};
 use cubecl::prelude::*;
 
 /// Type marker for the GGUF `I64` layout.
@@ -11,7 +11,7 @@ impl GgufFormat for I64 {
 }
 
 #[cube]
-impl QuantFormat for I64 {
+impl QuantDecode for I64 {
     fn dequantize<T: Float>(
         raw: &Tensor<u8>,
         _tables: ComptimeOption<&Tensor<u32>>,
@@ -40,5 +40,15 @@ impl QuantFormat for I64 {
             ((top + 158) << 23) + q
         };
         T::cast_from(f32::reinterpret(sign | bits))
+    }
+}
+
+impl QuantFormat for I64 {
+    const BLOCK_LAYOUT: (usize, usize) = (1, 8);
+
+    fn quantize(values: &[f32], output: &mut [u8]) -> anyhow::Result<()> {
+        let (values, output) = super::encode::block::<1, 8>(values, output)?;
+        *output = (values[0] as i64).to_le_bytes();
+        Ok(())
     }
 }

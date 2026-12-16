@@ -6,7 +6,7 @@ use super::{
     bytes::read_u32_le,
     tables::{lookup_byte, sign_pattern, signed_grid_value, signed_grid4},
 };
-use crate::quantized_format::QuantFormat;
+use crate::quantized_format::{QuantDecode, QuantFormat};
 use cubecl::prelude::*;
 
 /// Type marker for the GGUF `IQ3_XXS` layout.
@@ -24,7 +24,7 @@ impl GgufFormat for IQ3_S {
 }
 
 #[cube]
-impl QuantFormat for IQ3_XXS {
+impl QuantDecode for IQ3_XXS {
     fn dequantize<T: Float>(
         raw: &Tensor<u8>,
         tables: ComptimeOption<&Tensor<u32>>,
@@ -60,7 +60,7 @@ pub(super) fn decode_xxs_quartet<T: Float>(
 }
 
 #[cube]
-impl QuantFormat for IQ3_S {
+impl QuantDecode for IQ3_S {
     fn dequantize<T: Float>(
         raw: &Tensor<u8>,
         tables: ComptimeOption<&Tensor<u32>>,
@@ -77,5 +77,72 @@ impl QuantFormat for IQ3_S {
         let factor = read_f16_le(raw, block) * f32::cast_from(1 + 2 * scale);
         let value = factor * f32::cast_from(lookup_byte(tables, comptime!(IQ3S) + code, lane % 4));
         T::cast_from(select((signs >> (lane % 8)) & 1 == 0, value, -value))
+    }
+}
+
+impl QuantFormat for IQ3_XXS {
+    const BLOCK_LAYOUT: (usize, usize) = (256, 98);
+
+    fn quantize(values: &[f32], output: &mut [u8]) -> anyhow::Result<()> {
+        let (values, output) = super::encode::block::<256, 98>(values, output)?;
+        use super::encode::{max_abs, odd_base, odd_code, signed_grid, store_half};
+        use crate::loader::iq_tables::IQ3XXS_GRID;
+        let scales: [f32; 8] =
+            std::array::from_fn(|group| max_abs(&values[group * 32..(group + 1) * 32]) / 62.0);
+        let base = store_half(output, 0, odd_base(&scales, 15, 0.25))?;
+        for (group, values) in values.chunks_exact(32).enumerate() {
+            let code = odd_code(scales[group], base, 15, 0.25);
+            let scale = base * f32::from(2 * code + 1) * 0.25;
+            let mut metadata = u32::from(code) << 28;
+            for (octet, values) in values.chunks_exact(8).enumerate() {
+                let (first, lo) =
+                    signed_grid(&values[..4], &IQ3XXS_GRID, u32::to_le_bytes, scale, false);
+                let (second, hi) =
+                    signed_grid(&values[4..], &IQ3XXS_GRID, u32::to_le_bytes, scale, false);
+                let mut signs = lo | (hi << 4);
+                if signs.count_ones() % 2 != 0 {
+                    let lane = values
+                        .iter()
+                        .enumerate()
+                        .min_by(|(_, a), (_, b)| a.abs().total_cmp(&b.abs()))
+                        .unwrap()
+                        .0;
+                    signs ^= 1 << lane;
+                }
+                let offset = 2 + group * 8 + octet * 2;
+                output[offset] = first as u8;
+                output[offset + 1] = second as u8;
+                metadata |= u32::from(signs & 127) << (7 * octet);
+            }
+            output[66 + group * 4..70 + group * 4].copy_from_slice(&metadata.to_le_bytes());
+        }
+        Ok(())
+    }
+}
+
+impl QuantFormat for IQ3_S {
+    const BLOCK_LAYOUT: (usize, usize) = (256, 110);
+
+    fn quantize(values: &[f32], output: &mut [u8]) -> anyhow::Result<()> {
+        let (values, output) = super::encode::block::<256, 110>(values, output)?;
+        use super::encode::{max_abs, odd_base, odd_code, signed_grid, store_half};
+        use crate::loader::extra_grids::IQ3S;
+        let scales: [f32; 8] =
+            std::array::from_fn(|group| max_abs(&values[group * 32..(group + 1) * 32]) / 15.0);
+        output.fill(0);
+        let base = store_half(output, 0, odd_base(&scales, 15, 1.0))?;
+        for (group, values) in values.chunks_exact(32).enumerate() {
+            let code = odd_code(scales[group], base, 15, 1.0);
+            let scale = base * f32::from(2 * code + 1);
+            output[106 + group / 2] |= code << (4 * (group % 2));
+            for (quartet, values) in values.chunks_exact(4).enumerate() {
+                let (index, signs) = signed_grid(values, &IQ3S, u32::to_le_bytes, scale, false);
+                let slot = group * 8 + quartet;
+                output[2 + slot] = index as u8;
+                output[66 + group] |= ((index >> 8) as u8) << quartet;
+                output[74 + slot / 2] |= signs << (4 * (slot % 2));
+            }
+        }
+        Ok(())
     }
 }

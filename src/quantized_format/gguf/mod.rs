@@ -16,6 +16,7 @@ mod bf16;
 pub(crate) mod block_dot;
 mod bytes;
 mod decode;
+mod encode;
 mod f16;
 mod f32;
 mod f64;
@@ -51,6 +52,7 @@ mod tests;
 
 pub use bf16::BF16;
 pub(crate) use decode::{decode_aligned_quartet, dequantize_f32};
+pub use encode::quantize_bf16_rows;
 pub use f8::F8_E4M3;
 pub use f16::F16;
 pub(crate) use f32::AlignedF32;

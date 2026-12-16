@@ -190,7 +190,8 @@ impl Weights {
     }
     pub(super) fn q4_0(&self, key: &str, columns: usize) -> Result<Vec<u8>> {
         let raw = self.raw(key, Dtype::BF16)?;
-        let pack = || crate::quantize::q4_0_from_bf16(raw, columns);
+        use crate::quantized_format::gguf::{Q4_0, quantize_bf16_rows};
+        let pack = || quantize_bf16_rows::<Q4_0>(raw, columns);
         let Some(cache) = &self.packed else {
             return pack();
         };

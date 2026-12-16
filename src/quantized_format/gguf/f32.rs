@@ -1,5 +1,5 @@
 use super::{GGMLType, GgufFormat, bytes::read_u32_le};
-use crate::quantized_format::QuantFormat;
+use crate::quantized_format::{QuantDecode, QuantFormat};
 use cubecl::prelude::*;
 
 /// Type marker for the GGUF `F32` layout.
@@ -10,7 +10,7 @@ impl GgufFormat for F32 {
 }
 
 #[cube]
-impl QuantFormat for F32 {
+impl QuantDecode for F32 {
     fn dequantize<T: Float>(
         raw: &Tensor<u8>,
         _tables: ComptimeOption<&Tensor<u32>>,
@@ -24,7 +24,7 @@ impl QuantFormat for F32 {
 pub(crate) struct AlignedF32;
 
 #[cube]
-impl QuantFormat for AlignedF32 {
+impl QuantDecode for AlignedF32 {
     fn dequantize<T: Float>(
         raw: &Tensor<u8>,
         _tables: ComptimeOption<&Tensor<u32>>,
@@ -35,5 +35,23 @@ impl QuantFormat for AlignedF32 {
             .as_vectorized()
             .with_vector_size::<Const<4>>();
         T::cast_from(f32::reinterpret(u32::reinterpret(bytes[index])))
+    }
+}
+
+impl QuantFormat for F32 {
+    const BLOCK_LAYOUT: (usize, usize) = (1, 4);
+
+    fn quantize(values: &[f32], output: &mut [u8]) -> anyhow::Result<()> {
+        let (values, output) = super::encode::block::<1, 4>(values, output)?;
+        *output = (values[0]).to_le_bytes();
+        Ok(())
+    }
+}
+
+impl QuantFormat for AlignedF32 {
+    const BLOCK_LAYOUT: (usize, usize) = F32::BLOCK_LAYOUT;
+
+    fn quantize(values: &[f32], output: &mut [u8]) -> anyhow::Result<()> {
+        F32::quantize(values, output)
     }
 }

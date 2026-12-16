@@ -1,6 +1,6 @@
 //! Specialize a GGUF decoder when the file supplied the format ID.
 use super::*;
-use crate::quantized_format::QuantFormat;
+use crate::quantized_format::{QuantDecode, QuantFormat};
 use cubecl::prelude::*;
 
 #[cube]

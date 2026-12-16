@@ -3,7 +3,7 @@ use super::{
     GGMLType, GgufFormat,
     bytes::{read_f16_le, read_u32_le},
 };
-use crate::quantized_format::QuantFormat;
+use crate::quantized_format::{QuantDecode, QuantFormat};
 use cubecl::prelude::*;
 
 /// Type marker for the GGUF `Q6_K` layout.
@@ -43,7 +43,7 @@ impl GgufFormat for Q6_K {
 }
 
 #[cube]
-impl QuantFormat for Q6_K {
+impl QuantDecode for Q6_K {
     fn dequantize<T: Float>(
         raw: &Tensor<u8>,
         _tables: ComptimeOption<&Tensor<u32>>,
@@ -54,7 +54,7 @@ impl QuantFormat for Q6_K {
 }
 
 #[cube]
-impl QuantFormat for Q6_KPairAligned {
+impl QuantDecode for Q6_KPairAligned {
     fn dequantize<T: Float>(
         raw: &Tensor<u8>,
         _tables: ComptimeOption<&Tensor<u32>>,
@@ -187,4 +187,43 @@ pub(super) fn decode_quartet<T: Float>(
         values.insert(i, T::cast_from(scale * f32::cast_from(code)));
     }
     values
+}
+
+impl QuantFormat for Q6_K {
+    const BLOCK_LAYOUT: (usize, usize) = (256, 210);
+
+    fn quantize(values: &[f32], output: &mut [u8]) -> anyhow::Result<()> {
+        let (values, output) = super::encode::block::<256, 210>(values, output)?;
+        use super::encode::{code, max_abs, ratio, store_half};
+        let scales: [f32; 16] =
+            std::array::from_fn(|group| max_abs(&values[16 * group..16 * (group + 1)]) / 31.0);
+        output.fill(0);
+        let base = store_half(output, 208, max_abs(&scales) / 127.0)?;
+        for (group, &scale) in scales.iter().enumerate() {
+            output[192 + group] = code(scale, base, 127);
+        }
+        for (index, &value) in values.iter().enumerate() {
+            let scale = base * f32::from(output[192 + index / 16]);
+            let code = (ratio(value, scale).round().clamp(-32.0, 31.0) + 32.0) as u8;
+            let half = index / 128;
+            let group = index % 128 / 32;
+            let lane = index % 32;
+            output[half * 64 + (group % 2) * 32 + lane] |= (code & 15) << (4 * (group / 2));
+            output[128 + half * 32 + lane] |= (code >> 4) << (2 * group);
+        }
+        Ok(())
+    }
+}
+
+impl QuantFormat for Q6_KPairAligned {
+    const BLOCK_LAYOUT: (usize, usize) = (512, 420);
+
+    fn quantize(values: &[f32], output: &mut [u8]) -> anyhow::Result<()> {
+        let (values, output) = super::encode::block::<512, 420>(values, output)?;
+        for (source, block) in values.chunks_exact(256).zip(output.chunks_exact_mut(210)) {
+            Q6_K::quantize(source, block)?;
+        }
+        align_q6_k_pairs(output);
+        Ok(())
+    }
 }

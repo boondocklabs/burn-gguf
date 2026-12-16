@@ -20,6 +20,10 @@ turnsense-text = ["dep:tokenizers"]
 gguf-train = ["burn/train", "burn/tui", "dep:tokenizers"]
 
 [[bin]]
+name = "quantize"
+path = "src/bin/quantize/main.rs"
+
+[[bin]]
 name = "chat"
 path = "src/bin/chat/main.rs"
 required-features = ["chat-tui"]
@@ -37,6 +41,8 @@ ane = { git = "https://github.com/computer-graphics-tools/ane", rev = "ffcb30fe6
 [dependencies]
 libloading = "0.8.9"
 anyhow = "1.0.103"
+clap = { version = "4.5", features = ["derive"] }
+rayon = "1.11"
 # Cargo.lock preserves the tested Burn revision. Keep these sources aligned
 # with applications using Burn tensors across the public API.
 burn = { git = "https://github.com/tracel-ai/burn.git", rev = "3d5e8423ed5c7770bf54ee6a6e4518421934cae8", features = ["extension", "fusion"] }

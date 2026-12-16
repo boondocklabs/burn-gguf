@@ -10,7 +10,7 @@ pub(super) use crate::quantized_format::gguf::{
     iq4::iq4_value,
     tables::{IQ2XXS, IQ3XXS, sign_pattern},
 };
-use crate::quantized_format::{QuantFormat, gguf::*};
+use crate::quantized_format::{QuantDecode, gguf::*};
 use cubecl::{
     CubeTuneId,
     prelude::*,

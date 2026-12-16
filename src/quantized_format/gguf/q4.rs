@@ -5,7 +5,7 @@ use super::{
     GGMLType, GgufFormat,
     k_quants::{read_group_nibble, read_scale_min},
 };
-use crate::quantized_format::QuantFormat;
+use crate::quantized_format::{QuantDecode, QuantFormat};
 use cubecl::prelude::*;
 
 /// Type marker for the GGUF `Q4_0` layout.
@@ -31,7 +31,7 @@ impl GgufFormat for Q4_K {
 }
 
 #[cube]
-impl QuantFormat for Q4_K {
+impl QuantDecode for Q4_K {
     fn dequantize<T: Float>(
         raw: &Tensor<u8>,
         _tables: ComptimeOption<&Tensor<u32>>,
@@ -49,7 +49,7 @@ impl QuantFormat for Q4_K {
 }
 
 #[cube]
-impl QuantFormat for Q4_0 {
+impl QuantDecode for Q4_0 {
     fn dequantize<T: Float>(
         raw: &Tensor<u8>,
         _tables: ComptimeOption<&Tensor<u32>>,
@@ -64,7 +64,7 @@ impl QuantFormat for Q4_0 {
 }
 
 #[cube]
-impl QuantFormat for Q4_1 {
+impl QuantDecode for Q4_1 {
     fn dequantize<T: Float>(
         raw: &Tensor<u8>,
         _tables: ComptimeOption<&Tensor<u32>>,
@@ -83,7 +83,7 @@ impl QuantFormat for Q4_1 {
 pub(crate) struct InterleavedQ4<const BLOCKS: usize>;
 
 #[cube]
-impl<const BLOCKS: usize> QuantFormat for InterleavedQ4<BLOCKS> {
+impl<const BLOCKS: usize> QuantDecode for InterleavedQ4<BLOCKS> {
     fn dequantize<T: Float>(
         raw: &Tensor<u8>,
         _tables: ComptimeOption<&Tensor<u32>>,
@@ -154,4 +154,62 @@ pub(super) fn decode_quartet<T: Float>(raw: &Tensor<u8>, index: usize) -> Vector
         values.insert(i, T::cast_from(scale * f32::cast_from(code) - min));
     }
     values
+}
+
+impl QuantFormat for Q4_0 {
+    const BLOCK_LAYOUT: (usize, usize) = (32, 18);
+
+    fn quantize(values: &[f32], output: &mut [u8]) -> anyhow::Result<()> {
+        let (values, output) = super::encode::block::<32, 18>(values, output)?;
+        use super::encode::{nibble, peak, store_half};
+        let scale = peak(values) / -8.0;
+        store_half(output, 0, scale)?;
+        let inverse = if scale == 0.0 { 0.0 } else { scale.recip() };
+        output[2..].fill(0);
+        for (lane, &value) in values.iter().enumerate() {
+            let code = ((value * inverse + 8.5) as u8).min(15);
+            nibble(&mut output[2..], lane, 16, code);
+        }
+        Ok(())
+    }
+}
+
+impl QuantFormat for Q4_1 {
+    const BLOCK_LAYOUT: (usize, usize) = (32, 20);
+
+    fn quantize(values: &[f32], output: &mut [u8]) -> anyhow::Result<()> {
+        let (values, output) = super::encode::block::<32, 20>(values, output)?;
+        super::encode::pack_q4_q5(values, output, 4, true)?;
+        Ok(())
+    }
+}
+
+impl QuantFormat for Q4_K {
+    const BLOCK_LAYOUT: (usize, usize) = (256, 144);
+
+    fn quantize(values: &[f32], output: &mut [u8]) -> anyhow::Result<()> {
+        let (values, output) = super::encode::block::<256, 144>(values, output)?;
+        super::encode::pack_k_affine(values, output, 4)?;
+        Ok(())
+    }
+}
+
+impl<const BLOCKS: usize> QuantFormat for InterleavedQ4<BLOCKS> {
+    const BLOCK_LAYOUT: (usize, usize) = (32 * BLOCKS, 18 * BLOCKS);
+
+    fn quantize(values: &[f32], output: &mut [u8]) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            (values.len(), output.len()) == Self::BLOCK_LAYOUT,
+            "invalid interleaved Q4_0 block"
+        );
+        let mut packed = [0; 18];
+        for (block, values) in values.chunks_exact(32).enumerate() {
+            Q4_0::quantize(values, &mut packed)?;
+            output[2 * block..2 * block + 2].copy_from_slice(&packed[..2]);
+            for (lane, &value) in packed[2..].iter().enumerate() {
+                output[2 * BLOCKS + BLOCKS * lane + block] = value;
+            }
+        }
+        Ok(())
+    }
 }

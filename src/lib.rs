@@ -7,7 +7,6 @@ pub mod loader;
 pub mod metal_upload;
 pub mod model;
 pub mod packed;
-pub mod quantize;
 pub mod quantized_format;
 #[cfg(feature = "sampling")]
 pub mod sampling;

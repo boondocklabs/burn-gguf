@@ -1,4 +1,4 @@
-//! Format types and device decoding contracts for packed quantized weights.
+//! Host encoding and device decoding contracts for packed quantized weights.
 
 pub mod gguf;
 mod packed_tensor;
@@ -7,12 +7,22 @@ pub use packed_tensor::{PackedTensor, PackedTensorLaunch};
 
 use cubecl::prelude::*;
 
-/// A packed layout that device code can decode into a floating-point value.
+/// A packed layout with a host encoder and device decoder.
 ///
 /// Kernel code chooses the decode type independently of its accumulator type.
 /// Device-specific repacks can implement this trait as well as on-disk formats.
+pub trait QuantFormat: 'static + Send + Sync + QuantFormatRange + QuantDecode {
+    /// Number of input values and output bytes for one block.
+    const BLOCK_LAYOUT: (usize, usize);
+
+    /// Encode exactly one block of finite FP32 values into little-endian bytes.
+    /// Use the format's block layout to size both slices.
+    fn quantize(values: &[f32], output: &mut [u8]) -> anyhow::Result<()>;
+}
+
+/// Scalar device decoding, expanded independently of the Rust host encoder.
 #[cube]
-pub trait QuantFormat: 'static + Send + Sync + QuantFormatRange {
+pub trait QuantDecode {
     /// Decode the value at a logical element index in the packed tensor.
     ///
     /// `raw` contains packed bytes. Pass `Some` with the lookup data for

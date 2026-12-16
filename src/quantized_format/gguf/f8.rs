@@ -1,6 +1,6 @@
 use super::bytes::byte;
 use super::{GGMLType, GgufFormat};
-use crate::quantized_format::QuantFormat;
+use crate::quantized_format::{QuantDecode, QuantFormat};
 use cubecl::prelude::*;
 
 /// Type marker for the GGUF `F8_E4M3` layout.
@@ -22,7 +22,7 @@ pub(super) fn e4m3_magnitude(bits: usize) -> f32 {
 }
 
 #[cube]
-impl QuantFormat for F8_E4M3 {
+impl QuantDecode for F8_E4M3 {
     fn dequantize<T: Float>(
         raw: &Tensor<u8>,
         _tables: ComptimeOption<&Tensor<u32>>,
@@ -36,5 +36,15 @@ impl QuantFormat for F8_E4M3 {
             f32::reinterpret(0x7fc00000u32),
             value,
         ))
+    }
+}
+
+impl QuantFormat for F8_E4M3 {
+    const BLOCK_LAYOUT: (usize, usize) = (1, 1);
+
+    fn quantize(values: &[f32], output: &mut [u8]) -> anyhow::Result<()> {
+        let (values, output) = super::encode::block::<1, 1>(values, output)?;
+        output[0] = super::encode::e4m3_code(values[0]);
+        Ok(())
     }
 }

@@ -5,7 +5,7 @@ use super::{
     GGMLType, GgufFormat,
     k_quants::{read_group_nibble, read_scale_min},
 };
-use crate::quantized_format::QuantFormat;
+use crate::quantized_format::{QuantDecode, QuantFormat};
 use cubecl::prelude::*;
 
 /// Type marker for the GGUF `Q5_0` layout.
@@ -30,7 +30,7 @@ impl GgufFormat for Q5_K {
 }
 
 #[cube]
-impl QuantFormat for Q5_K {
+impl QuantDecode for Q5_K {
     fn dequantize<T: Float>(
         raw: &Tensor<u8>,
         _tables: ComptimeOption<&Tensor<u32>>,
@@ -52,7 +52,7 @@ impl QuantFormat for Q5_K {
 }
 
 #[cube]
-impl QuantFormat for Q5_0 {
+impl QuantDecode for Q5_0 {
     fn dequantize<T: Float>(
         raw: &Tensor<u8>,
         _tables: ComptimeOption<&Tensor<u32>>,
@@ -69,7 +69,7 @@ impl QuantFormat for Q5_0 {
 }
 
 #[cube]
-impl QuantFormat for Q5_1 {
+impl QuantDecode for Q5_1 {
     fn dequantize<T: Float>(
         raw: &Tensor<u8>,
         _tables: ComptimeOption<&Tensor<u32>>,
@@ -82,5 +82,35 @@ impl QuantFormat for Q5_1 {
         let code = code | (high << 4);
         let scale = read_f16_le(raw, block);
         T::cast_from(scale * f32::cast_from(code) + read_f16_le(raw, block + 2))
+    }
+}
+
+impl QuantFormat for Q5_0 {
+    const BLOCK_LAYOUT: (usize, usize) = (32, 22);
+
+    fn quantize(values: &[f32], output: &mut [u8]) -> anyhow::Result<()> {
+        let (values, output) = super::encode::block::<32, 22>(values, output)?;
+        super::encode::pack_q4_q5(values, output, 5, false)?;
+        Ok(())
+    }
+}
+
+impl QuantFormat for Q5_1 {
+    const BLOCK_LAYOUT: (usize, usize) = (32, 24);
+
+    fn quantize(values: &[f32], output: &mut [u8]) -> anyhow::Result<()> {
+        let (values, output) = super::encode::block::<32, 24>(values, output)?;
+        super::encode::pack_q4_q5(values, output, 5, true)?;
+        Ok(())
+    }
+}
+
+impl QuantFormat for Q5_K {
+    const BLOCK_LAYOUT: (usize, usize) = (256, 176);
+
+    fn quantize(values: &[f32], output: &mut [u8]) -> anyhow::Result<()> {
+        let (values, output) = super::encode::block::<256, 176>(values, output)?;
+        super::encode::pack_k_affine(values, output, 5)?;
+        Ok(())
     }
 }

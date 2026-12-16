@@ -1,6 +1,6 @@
 use super::bytes::{byte, nibble};
 use super::{GGMLType, GgufFormat};
-use crate::quantized_format::QuantFormat;
+use crate::quantized_format::{QuantDecode, QuantFormat};
 use cubecl::prelude::*;
 
 /// Type marker for the GGUF `MXFP4` layout.
@@ -28,7 +28,7 @@ pub(super) fn e2m1_units(code: usize) -> f32 {
 }
 
 #[cube]
-impl QuantFormat for MXFP4 {
+impl QuantDecode for MXFP4 {
     fn dequantize<T: Float>(
         raw: &Tensor<u8>,
         _tables: ComptimeOption<&Tensor<u32>>,
@@ -53,5 +53,23 @@ impl QuantFormat for MXFP4 {
             f32::reinterpret(u32::cast_from((exponent - 1) << 23)) * e2m1_units(code)
         };
         T::cast_from(value)
+    }
+}
+
+impl QuantFormat for MXFP4 {
+    const BLOCK_LAYOUT: (usize, usize) = (32, 17);
+
+    fn quantize(values: &[f32], output: &mut [u8]) -> anyhow::Result<()> {
+        let (values, output) = super::encode::block::<32, 17>(values, output)?;
+        use super::encode::{max_abs, pack_e2m1};
+        let peak = max_abs(values);
+        let exponent = if peak == 0.0 {
+            0
+        } else {
+            ((f64::from(peak) / 12.0).log2().ceil() as i32 + 128).clamp(0, 254)
+        };
+        output[0] = exponent as u8;
+        pack_e2m1(values, &mut output[1..], 2.0f64.powi(exponent - 128) as f32);
+        Ok(())
     }
 }
