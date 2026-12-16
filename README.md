@@ -14,12 +14,12 @@ workflows. Both use your own GGUF and tokenizer files.
 
 ## North Mini Code performance
 
-![North Mini Code prefill and steady decode at 4K and 8K on an RTX 4090. burn-gguf reaches 13,762 and 12,516 tokens per second in prefill and 218.3 and 208.4 in decode. The chart compares llama.cpp, vLLM, and SGLang.](docs/images/north-mini-code-4090.png)
+![Grouped bars comparing burn-gguf, llama.cpp, vLLM, and SGLang prefill and steady decode throughput at 1K, 4K, 8K, and 16K prompts on an RTX 4090.](docs/images/north-mini-code-4090.png)
 
-Warm-run medians at 4K and 8K prompt lengths. burn-gguf and llama.cpp use
+Warm-run medians at 1K, 4K, 8K, and 16K prompt lengths. burn-gguf and llama.cpp use
 Q4_K_M weights. vLLM and SGLang use W4A16 Marlin. On supported GPUs, burn-gguf
 chat automatically selects the benchmark's FP8 dense prefill and Q8 experts.
-See the [benchmark setup](BENCHMARKS.md#north-mini-code-on-rtx-4090).
+See the [benchmark setup and full results](BENCHMARKS.md#north-mini-code-on-rtx-4090).
 
 ## Examples
 

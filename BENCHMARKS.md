@@ -16,10 +16,11 @@ backends are compiled. Use a Criterion filter for the kernel under study.
 
 ## North Mini Code on RTX 4090
 
-The [README chart](README.md#north-mini-code-performance) compares one request
-at a time with fixed 4,096- and 8,192-token prompts, 1,024-token prefill chunks,
-and CUDA graph decode. Each warm run feeds the same 104 decode tokens and
-times the last 96 steps, including logits readback. Bars show warm-run medians.
+The [README chart](README.md#north-mini-code-performance) shows warm-run
+medians at 1,024, 4,096, 8,192, and 16,384 prompt tokens. Each engine runs one
+request at a time with fixed prompt tokens, 1,024-token prefill chunks, and CUDA
+graph decode. Each warm run feeds the same 104 decode tokens and times the
+last 96 steps, including logits readback.
 The TUI screenshot uses a separate, short interactive prompt.
 
 | Engine | Tested configuration |
