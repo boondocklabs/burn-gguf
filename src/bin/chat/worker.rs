@@ -61,6 +61,14 @@ fn reply_budget(
     );
     Ok(requested.unwrap_or(remaining).min(remaining))
 }
+
+fn decode_progress(tokens: usize, steady_rate: Option<f64>) -> String {
+    match steady_rate {
+        Some(rate) => format!("{tokens} tokens · {rate:.1} tok/s (steady)"),
+        None => format!("{tokens} tokens"),
+    }
+}
+
 pub fn run(
     cfg: Config,
     rx: Receiver<Request>,
@@ -260,7 +268,6 @@ pub fn run(
             };
             consumed.extend_from_slice(&ids[reuse..]);
             let ttft = start.elapsed();
-            let decode_start = Instant::now();
             let mut generated = Vec::new();
             let sampling = cfg.sampling.description();
             let _ = tx.send(Event::Status(format!("Generating · {sampling}")));
@@ -307,12 +314,8 @@ pub fn run(
                     return Ok(());
                 }
                 if last_progress.elapsed().as_millis() >= 500 {
-                    let rate = generated.len().saturating_sub(1) as f64
-                        / decode_start.elapsed().as_secs_f64().max(1e-9);
-                    let _ = tx.send(Event::Status(format!(
-                        "{} tokens · {rate:.1} tok/s · {sampling}",
-                        generated.len()
-                    )));
+                    let progress = decode_progress(generated.len(), session.steady_decode_rate());
+                    let _ = tx.send(Event::Status(format!("{progress} · {sampling}")));
                     last_progress = Instant::now();
                 }
                 if step + 1 == max_tokens {
@@ -321,11 +324,10 @@ pub fn run(
                 logits = session.decode(id)?;
                 consumed.push(id);
             }
+            let progress = decode_progress(generated.len(), session.steady_decode_rate());
             if session.supports_continuation() && !cancel.load(Ordering::Relaxed) {
                 cached = Some(CachedTurn { session, consumed });
             }
-            let rate = generated.len().saturating_sub(1) as f64
-                / decode_start.elapsed().as_secs_f64().max(1e-9);
             let budget_status = thinking_budget
                 .as_ref()
                 .map(|b| {
@@ -338,8 +340,7 @@ pub fn run(
                 })
                 .unwrap_or_default();
             let _ = tx.send(Event::Status(format!(
-                "{} tokens · {rate:.1} tok/s · TTFT {:.2}s · {reuse} cached · {reason}{budget_status}",
-                generated.len(),
+                "{progress} · TTFT {:.2}s · {reuse} cached · {reason}{budget_status}",
                 ttft.as_secs_f64()
             )));
             Ok(())
@@ -359,6 +360,16 @@ pub fn run(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn decode_progress_displays_only_measured_steady_rate() {
+        assert_eq!(decode_progress(3, None), "3 tokens");
+        assert_eq!(
+            decode_progress(5, Some(211.42)),
+            "5 tokens · 211.4 tok/s (steady)"
+        );
+    }
+
     #[test]
     fn only_exact_matching_prefix_is_reused() {
         assert_eq!(prefix_to_reuse(&[1, 2], &[1, 2, 3]), 2);

@@ -35,6 +35,8 @@ pub struct NorthDecodeSession<'a> {
     bound: usize,
     context_hint: usize,
     warmups_done: usize,
+    steady_replays: usize,
+    steady_replay_seconds: f64,
     pub captures: usize,
     pub replays: usize,
     pub warmup_tokens: usize,
@@ -57,6 +59,8 @@ impl<'a> NorthDecodeSession<'a> {
             bound: 0,
             context_hint: 0,
             warmups_done: 0,
+            steady_replays: 0,
+            steady_replay_seconds: 0.0,
             captures: 0,
             replays: 0,
             warmup_tokens: 0,
@@ -124,7 +128,8 @@ impl<'a> NorthDecodeSession<'a> {
             self.warmup_tokens += 1;
             return Ok(data);
         }
-        if self.graph.is_none() {
+        let first_replay = self.graph.is_none();
+        if first_replay {
             let capture_start = std::time::Instant::now();
             let (graph, logits) = self.capture_step()?;
             self.logits = Some(logits);
@@ -149,9 +154,20 @@ impl<'a> NorthDecodeSession<'a> {
             .clone()
             .try_to_data()?
             .try_to_vec::<f32>()?;
-        self.replay_seconds +=
+        let replay_seconds =
             step_start.elapsed().as_secs_f64() - (self.setup_seconds - setup_before);
+        self.replay_seconds += replay_seconds;
+        // The first replay can still wait on the executable's graph upload.
+        if !first_replay {
+            self.steady_replays += 1;
+            self.steady_replay_seconds += replay_seconds;
+        }
         Ok(data)
+    }
+
+    fn steady_decode_rate(&self) -> Option<f64> {
+        (self.steady_replay_seconds > 0.0)
+            .then(|| self.steady_replays as f64 / self.steady_replay_seconds)
     }
 
     fn capture_step(&self) -> anyhow::Result<(BackendGraph<Dispatch>, Tensor<3>)> {
@@ -248,6 +264,7 @@ mod tests {
                 .try_to_vec::<f32>()
                 .unwrap();
             assert_eq!(graph.step(token).unwrap(), expected);
+            assert_eq!(graph.steady_decode_rate().is_some(), step >= 3);
         }
         assert_eq!(graph.captures, 1);
         assert_eq!(graph.replays, 22);
@@ -282,6 +299,7 @@ mod tests {
             }
             assert_eq!(short.captures, 0);
             assert_eq!(short.warmup_tokens, length);
+            assert_eq!(short.steady_decode_rate(), None);
         }
         // Start one token before a bucket boundary, so the next bucket needs
         // its own warm-up with the resized cache.
@@ -321,6 +339,7 @@ mod tests {
             }
             assert_eq!(boundary.captures, 1);
             assert_eq!(boundary.warmup_tokens, 3);
+            assert_eq!(boundary.steady_decode_rate(), None);
         }
         // Share the initial cache to exercise the session's ownership detach.
         let context_hint = std::env::var("NORTH_TEST_GRAPH_CONTEXT")
@@ -388,6 +407,7 @@ mod tests {
         assert_eq!(graph.captures, expected_captures);
         assert_eq!(graph.warmup_tokens, expected_warmups);
         assert_eq!(graph.replays + graph.warmup_tokens, steps);
+        assert_eq!(graph.steady_replays, graph.replays - graph.captures);
     }
 }
 
@@ -447,5 +467,9 @@ impl TextSession for NorthGraphSession<'_> {
             );
         }
         self.decoder.as_mut().unwrap().step(token)
+    }
+
+    fn steady_decode_rate(&self) -> Option<f64> {
+        self.decoder.as_ref()?.steady_decode_rate()
     }
 }

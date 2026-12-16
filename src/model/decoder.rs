@@ -98,6 +98,12 @@ pub trait TextSession {
 
     /// Append one generated token and read back next-token logits.
     fn decode(&mut self, token: u32) -> anyhow::Result<Vec<f32>>;
+
+    /// Average steady decode throughput for this session, in tokens per second.
+    /// Returns `None` until there is a measurement that excludes backend setup.
+    fn steady_decode_rate(&self) -> Option<f64> {
+        None
+    }
 }
 
 pub(super) fn validate_chunk(

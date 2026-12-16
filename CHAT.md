@@ -22,6 +22,11 @@ In the interactive terminal, Enter sends a message, Alt-Enter inserts a
 newline, Esc stops the current reply, Ctrl-N starts a new conversation, and
 Ctrl-C exits. F2 toggles thinking for models that support it.
 
+For North Mini Code on CUDA, the footer's steady decode rate measures graph
+replays after warm-up, compilation, autotuning, and the first replay of each
+capture. The rate appears once a steady sample is available. Time to first
+token (TTFT) is reported separately.
+
 ![North Mini Code Q4_K_M in the chat TUI on an RTX 4090. The warmed reply shows 211.4 tokens per second and 0.10 seconds to first token.](docs/images/chat-tui-4090.png)
 
 You can also select a Hub checkpoint with `OWNER/REPO:QUANT` or specify
