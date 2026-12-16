@@ -27,7 +27,7 @@ replays after warm-up, compilation, autotuning, and the first replay of each
 capture. The rate appears once a steady sample is available. Time to first
 token (TTFT) is reported separately.
 
-![North Mini Code Q4_K_M in the chat TUI on an RTX 4090. The warmed reply shows 211.4 tokens per second and 0.10 seconds to first token.](docs/images/chat-tui-4090.png)
+![North Mini Code Q4_K_M in the chat TUI on an RTX 4090. The warmed reply shows 253.3 steady tokens per second, 0.09 seconds to first token, and zero cached prompt tokens.](docs/images/chat-tui-4090.png)
 
 You can also select a Hub checkpoint with `OWNER/REPO:QUANT` or specify
 `--hf-repo OWNER/REPO --hf-file FILE.gguf`. Use `--offline` to require cached
