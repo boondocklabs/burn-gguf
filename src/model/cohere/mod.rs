@@ -337,15 +337,10 @@ impl NorthMoe {
         q8: bool,
     ) -> anyhow::Result<()> {
         let mode = self.tensor_cores.expert_mode();
-        let projection = |name: &str| -> anyhow::Result<_> {
-            Ok(loader.tensor_gpu_typed(
-                &format!("blk.{layer}.ffn_{name}_exps.weight"),
-                device,
-                mode,
-                q8,
-            )?)
-        };
-        self.load_experts(projection("gate")?, projection("up")?, projection("down")?);
+        let requests = ["gate", "up", "down"]
+            .map(|name| (format!("blk.{layer}.ffn_{name}_exps.weight"), mode));
+        let [gate, up, down] = loader.tensor_gpu_batch(requests, device, q8)?;
+        self.load_experts(gate, up, down);
         Ok(())
     }
 
@@ -773,11 +768,9 @@ impl NorthMiniCode {
     ) -> anyhow::Result<()> {
         let q8_activations = self.q8_activations;
         let mode = self.execution.tensor_cores.projection_mode();
-        let projection = |name: &str| -> anyhow::Result<PackedWeight> {
-            Ok(loader.tensor_gpu_typed(name, device, mode, q8_activations)?)
-        };
         if load_io {
-            let token_embd = projection("token_embd.weight")?;
+            let token_embd =
+                loader.tensor_gpu_typed("token_embd.weight", device, mode, q8_activations)?;
             // Shared GPU storage for the tied embedding/output matrix.
             self.tok_embeddings.load(token_embd.clone());
             // The vocabulary projection already exposes enough output blocks.
@@ -797,47 +790,46 @@ impl NorthMiniCode {
                 device,
             );
 
-            block
-                .attn
-                .q_proj
-                .load(projection(&format!("blk.{i}.attn_q.weight"))?);
-
-            block
-                .attn
-                .k_proj
-                .load(projection(&format!("blk.{i}.attn_k.weight"))?);
-
-            block
-                .attn
-                .v_proj
-                .load(projection(&format!("blk.{i}.attn_v.weight"))?);
-
-            block
-                .attn
-                .o_proj
-                .load(projection(&format!("blk.{i}.attn_output.weight"))?);
-
-            if let Some(dense) = block.dense.as_mut() {
-                dense
-                    .gate
-                    .load(projection(&format!("blk.{i}.ffn_gate.weight"))?);
-
-                dense
-                    .up
-                    .load(projection(&format!("blk.{i}.ffn_up.weight"))?);
-
-                dense
-                    .down
-                    .load(projection(&format!("blk.{i}.ffn_down.weight"))?);
+            let weight = |name| (format!("blk.{i}.{name}.weight"), mode);
+            let [q, k, v, o] = ["attn_q", "attn_k", "attn_v", "attn_output"].map(weight);
+            let [query, key, value, output] = if let Some(dense) = block.dense.as_mut() {
+                let [gate, up, down] = ["ffn_gate", "ffn_up", "ffn_down"].map(weight);
+                let [query, key, value, output, gate, up, down] = loader.tensor_gpu_batch(
+                    [q, k, v, o, gate, up, down],
+                    device,
+                    q8_activations,
+                )?;
+                dense.gate.load(gate);
+                dense.up.load(up);
+                dense.down.load(down);
+                [query, key, value, output]
             } else {
                 let moe = block.moe.as_mut().expect("nonzero layers should be MoE");
-
-                moe.router
-                    .load(projection(&format!("blk.{i}.ffn_gate_inp.weight"))?);
+                let router = weight("ffn_gate_inp");
                 if resident_experts {
-                    moe.load_experts_from_gguf(loader, i, device, self.q8_activations)?;
+                    let expert_mode = self.execution.tensor_cores.expert_mode();
+                    let [gate, up, down] = ["ffn_gate_exps", "ffn_up_exps", "ffn_down_exps"]
+                        .map(|name| (format!("blk.{i}.{name}.weight"), expert_mode));
+                    let [query, key, value, output, router, gate, up, down] = loader
+                        .tensor_gpu_batch(
+                            [q, k, v, o, router, gate, up, down],
+                            device,
+                            q8_activations,
+                        )?;
+                    moe.router.load(router);
+                    moe.load_experts(gate, up, down);
+                    [query, key, value, output]
+                } else {
+                    let [query, key, value, output, router] =
+                        loader.tensor_gpu_batch([q, k, v, o, router], device, q8_activations)?;
+                    moe.router.load(router);
+                    [query, key, value, output]
                 }
-            }
+            };
+            block.attn.q_proj.load(query);
+            block.attn.k_proj.load(key);
+            block.attn.v_proj.load(value);
+            block.attn.o_proj.load(output);
             // Avoid queueing a second model-sized copy of uploads on unified memory.
             #[cfg(feature = "metal")]
             if crate::target::Target::of(device) == crate::target::Target::Metal {

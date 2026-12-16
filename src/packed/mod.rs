@@ -301,7 +301,11 @@ impl PackedWeight {
             TensorData::from_bytes(payload(), [len], DType::U8),
             |data| Tensor::<1, Int>::from_data(data, (device, DType::U8)),
         );
-        Ok(Self {
+        Ok(Self::from_storage(desc, storage))
+    }
+
+    fn from_storage(desc: WeightDesc, storage: Tensor<1, Int>) -> Self {
+        Self {
             storage,
             coordinates: None,
             prefill_fp8: None,
@@ -309,7 +313,7 @@ impl PackedWeight {
             q8_activations: false,
             typed_kernels: false,
             tensor_cores: TensorCoreMode::Off,
-        })
+        }
     }
 
     #[cfg(all(feature = "metal", target_os = "macos", target_arch = "aarch64"))]
@@ -320,15 +324,7 @@ impl PackedWeight {
         });
         let storage =
             Tensor::from_dispatch(Dispatch::gguf_blit_upload(storage.into_dispatch(), job));
-        Self {
-            storage,
-            coordinates: None,
-            prefill_fp8: None,
-            desc,
-            q8_activations: false,
-            typed_kernels: false,
-            tensor_cores: TensorCoreMode::Off,
-        }
+        Self::from_storage(desc, storage)
     }
 
     /// Round each block of 32 activation values to signed 8-bit precision

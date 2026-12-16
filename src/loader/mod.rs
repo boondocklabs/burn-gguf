@@ -36,6 +36,14 @@ pub struct GgufLoader {
     index: HashMap<String, usize>,
 }
 
+fn prefer_int8_layout(mode: TensorCoreMode, q8_activations: bool) -> bool {
+    !q8_activations
+        && matches!(
+            mode,
+            TensorCoreMode::QuantizedPrefill | TensorCoreMode::Fp8Prefill
+        )
+}
+
 impl GgufLoader {
     /// Borrow a tensor's original packed payload directly from the memory map.
     /// The bytes remain valid for the loader's lifetime and are not dequantized.
@@ -58,14 +66,35 @@ impl GgufLoader {
         mode: TensorCoreMode,
         q8_activations: bool,
     ) -> Result<PackedWeight, EngineError> {
-        let prefer_int8_layout = matches!(
-            mode,
-            TensorCoreMode::QuantizedPrefill | TensorCoreMode::Fp8Prefill
-        ) && !q8_activations;
         Ok(self
-            .upload_packed(name, device, prefer_int8_layout)?
+            .upload_packed(name, device, prefer_int8_layout(mode, q8_activations))?
             .with_q8_activations(q8_activations)
             .with_typed_kernels(mode))
+    }
+
+    /// Upload a layer's packed weights together, then configure each projection.
+    pub(crate) fn tensor_gpu_batch<const N: usize>(
+        &self,
+        requests: [(String, TensorCoreMode); N],
+        device: &burn::tensor::Device,
+        q8_activations: bool,
+    ) -> anyhow::Result<[PackedWeight; N]> {
+        let weights = requests
+            .iter()
+            .map(|(name, mode)| {
+                let (range, desc) = self.packed_source(name)?;
+                Ok((range, desc, prefer_int8_layout(*mode, q8_activations)))
+            })
+            .collect::<Result<_, EngineError>>()?;
+        let weights: [PackedWeight; N] = PackedWeight::from_mappings(&self.mmap, weights, device)?
+            .try_into()
+            .expect("one packed weight per request");
+        let mut modes = requests.into_iter().map(|(_, mode)| mode);
+        Ok(weights.map(|weight| {
+            weight
+                .with_q8_activations(q8_activations)
+                .with_typed_kernels(modes.next().unwrap())
+        }))
     }
 
     fn upload_packed(
@@ -74,10 +103,18 @@ impl GgufLoader {
         device: &burn::tensor::Device,
         prefer_int8_layout: bool,
     ) -> Result<PackedWeight, EngineError> {
+        let (range, desc) = self.packed_source(name)?;
+        PackedWeight::from_mapping(&self.mmap, range, desc, device, prefer_int8_layout)
+    }
+
+    fn packed_source(
+        &self,
+        name: &str,
+    ) -> Result<(std::ops::Range<usize>, WeightDesc), EngineError> {
         let source = self.tensor_info(name)?;
         let range = self.tensor_range(source)?;
         let desc = WeightDesc::new(range.len(), &burn_shape(&source.shape)?, source.kind)?;
-        PackedWeight::from_mapping(&self.mmap, range, desc, device, prefer_int8_layout)
+        Ok((range, desc))
     }
     pub fn open(path: &str) -> anyhow::Result<Self> {
         info!("Opening GGUF: {}", path);

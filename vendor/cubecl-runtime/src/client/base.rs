@@ -1,6 +1,6 @@
 use super::{
     buffer_creator::{BufferCreator, bytes_of},
-    call::exclusive_failed,
+    call::{exclusive_failed, on_stream},
     capturer::{CaptureStage, GraphCapturer},
     collective_queuer::CollectiveQueuer,
     graph::Graph,
@@ -557,6 +557,14 @@ impl Client {
         I: Iterator<Item = &'a mut Bytes>,
     {
         BufferCreator::new(self).stage(bytes, file_only);
+    }
+
+    /// Reserves writable host staging memory whose contents the caller fills.
+    /// Returns `None` if the backend supplies no buffer. Staging errors propagate.
+    pub fn staging_buffer(&self, size: usize) -> Result<Option<Bytes>, ServerError> {
+        on_stream(self, |server, stream_id| {
+            Ok(server.staging(&[size], stream_id)?.pop())
+        })
     }
 
     /// What kernels launched through this client can do with memory `peer`
