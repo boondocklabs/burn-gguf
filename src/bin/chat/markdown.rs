@@ -51,6 +51,7 @@ impl TranscriptMessage {
     }
 }
 
+#[derive(Clone)]
 struct ChatStyles;
 
 impl StyleSheet for ChatStyles {
