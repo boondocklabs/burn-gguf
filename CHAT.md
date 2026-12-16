@@ -22,6 +22,9 @@ In the interactive terminal, Enter sends a message, Alt-Enter inserts a
 newline, Esc stops the current reply, Ctrl-N starts a new conversation, and
 Ctrl-C exits. F2 toggles thinking for models that support it.
 
+Assistant replies render Markdown with headings, lists, tables, links, and
+code blocks. Use `--prompt` to print the original Markdown to standard output.
+
 For North Mini Code on CUDA, the footer's steady decode rate measures graph
 replays after warm-up, compilation, autotuning, and the first replay of each
 capture. The rate appears once a steady sample is available. Time to first

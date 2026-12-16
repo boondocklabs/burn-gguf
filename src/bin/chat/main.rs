@@ -1,6 +1,7 @@
 //! Terminal chat and single-prompt inference for GGUF models.
 mod budget;
 mod hub;
+mod markdown;
 mod worker;
 use burn_gguf::{GenerationOptions, ModelCapabilities, PrefillPrecision, sampling};
 use crossterm::{
@@ -10,6 +11,7 @@ use crossterm::{
     },
     execute,
 };
+use markdown::TranscriptMessage;
 use ratatui::{
     layout::{Constraint, Layout},
     style::{Color, Style},
@@ -161,7 +163,7 @@ impl Config {
 struct App {
     capabilities: ModelCapabilities,
     generation: GenerationOptions,
-    history: Vec<Message>,
+    history: Vec<TranscriptMessage>,
     input: String,
     cursor: usize,
     ready: bool,
@@ -192,12 +194,13 @@ impl App {
         if self
             .history
             .last()
+            .map(|entry| &entry.message)
             .is_some_and(|m| m.assistant && m.text.is_empty() && m.reasoning.is_empty())
         {
             self.history.pop();
         }
     }
-    fn draw(&self, frame: &mut ratatui::Frame) {
+    fn draw(&mut self, frame: &mut ratatui::Frame) {
         let height = frame.area().height;
         let input_height = (self.input.lines().count().min(6) as u16 + 2)
             .clamp(3, 8)
@@ -208,11 +211,13 @@ impl App {
             Constraint::Length(2),
         ])
         .split(frame.area());
+        let transcript_width = areas[0].width.saturating_sub(2);
         let mut lines = Vec::new();
         if self.history.is_empty() {
             lines.push(Line::from("Ask a question to start a conversation."));
         }
-        for m in &self.history {
+        for entry in &mut self.history {
+            let m = &entry.message;
             lines.push(Line::styled(
                 if m.assistant { "Assistant" } else { "You" },
                 Style::default().fg(if m.assistant {
@@ -233,7 +238,7 @@ impl App {
                 );
                 lines.push(Line::from(""));
             }
-            lines.extend(clean(&m.text).lines().map(|s| Line::from(s.to_owned())));
+            lines.extend(entry.display_lines(transcript_width));
             lines.push(Line::from(""));
         }
         if !self.history.is_empty() {
@@ -257,7 +262,7 @@ impl App {
                         .unwrap_or_else(|| "unlimited".into())
                 )));
         let content_height = transcript
-            .line_count(areas[0].width.saturating_sub(2))
+            .line_count(transcript_width)
             .min(u16::MAX as usize) as u16;
         // line_count includes the block's top and bottom borders.
         let bottom = content_height.saturating_sub(areas[0].height);
@@ -372,11 +377,9 @@ fn main() -> anyhow::Result<()> {
                         app.status = format!("Ready · {context} token context · {sampling}");
                     }
                     Ok(worker::Event::Text(s)) => {
-                        if let Some(m) = app.history.last_mut() {
-                            if m.assistant {
-                                m.text = s.text;
-                                m.reasoning = s.reasoning;
-                            }
+                        if let Some(entry) = app.history.last_mut().filter(|e| e.message.assistant)
+                        {
+                            entry.update(s);
                         }
                     }
                     Ok(worker::Event::Done) => {
@@ -446,21 +449,27 @@ fn main() -> anyhow::Result<()> {
                             if app.ready && !app.busy && !app.input.trim().is_empty() =>
                         {
                             cancel.store(false, Ordering::Relaxed);
-                            app.history.push(Message {
-                                assistant: false,
-                                text: std::mem::take(&mut app.input),
-                                reasoning: String::new(),
-                            });
+                            app.history.push(
+                                Message {
+                                    assistant: false,
+                                    text: std::mem::take(&mut app.input),
+                                    reasoning: String::new(),
+                                }
+                                .into(),
+                            );
                             app.cursor = 0;
                             requests.send(Request::Generate {
-                                history: app.history.clone(),
+                                history: app.history.iter().map(|e| e.message.clone()).collect(),
                                 options: app.generation,
                             })?;
-                            app.history.push(Message {
-                                assistant: true,
-                                text: String::new(),
-                                reasoning: String::new(),
-                            });
+                            app.history.push(
+                                Message {
+                                    assistant: true,
+                                    text: String::new(),
+                                    reasoning: String::new(),
+                                }
+                                .into(),
+                            );
                             app.busy = true;
                             app.scroll = 0;
                             app.status = "Generating…".into();
@@ -563,11 +572,14 @@ mod tests {
             status: "Ready".into(),
             ..Default::default()
         };
-        a.history.push(Message {
-            assistant: true,
-            reasoning: String::new(),
-            text: (0..100).map(|i| format!("line {i:03} 猫\n")).collect(),
-        });
+        a.history.push(
+            Message {
+                assistant: true,
+                reasoning: String::new(),
+                text: (0..100).map(|i| format!("line {i:03} 猫\n\n")).collect(),
+            }
+            .into(),
+        );
         for (w, h) in [(80, 24), (20, 8), (1, 1)] {
             a.scroll = 0;
             let mut t = Terminal::new(TestBackend::new(w, h)).unwrap();
