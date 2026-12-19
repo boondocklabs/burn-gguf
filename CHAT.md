@@ -26,8 +26,10 @@ Assistant replies render Markdown with headings, lists, tables, links, and
 code blocks. Use `--prompt` to print the original Markdown to standard output.
 
 North Mini Code uses CubeCL graph replay on both CUDA and native Metal when
-shared attention is available. Graph sessions start each turn with a fresh KV
-cache. The footer reports steady decode speed after warm-up, compilation,
+shared attention is available. Chat reuses the KV cache for matching prompt
+tokens across turns and captures a new graph for the next reply. If a prompt
+edit needs keys already evicted by a sliding window, chat rebuilds the cache.
+The footer reports steady decode speed after warm-up, compilation,
 autotuning, and the first replay of each capture. It reports time to first
 token (TTFT) separately.
 

@@ -574,8 +574,8 @@ impl super::decoder::DecoderModel for NorthMiniCode {
         NorthMiniCode::prefill_chunk_size(self, prompt_tokens)
     }
 
-    fn supports_continuation(&self, device: &Device) -> bool {
-        !self.uses_graphs(device)
+    fn supports_continuation(&self, _device: &Device) -> bool {
+        true
     }
 
     fn rewind_cache(&self, cache: &mut Self::Cache, position: usize) -> bool {
@@ -587,10 +587,13 @@ impl super::decoder::DecoderModel for NorthMiniCode {
         device: Device,
         end_position: usize,
     ) -> Box<dyn super::decoder::TextSession + '_> {
-        if self.supports_continuation(&device) {
-            super::decoder::cached_session(self, device)
+        if self.uses_graphs(&device) {
+            Box::new(
+                decode::NorthDecodeSession::new(self, self.new_cache(), &device)
+                    .with_context_hint(end_position),
+            )
         } else {
-            decode::graph_session(self, device, end_position)
+            super::decoder::cached_session(self, device)
         }
     }
 }
@@ -751,11 +754,12 @@ impl NorthMiniCode {
         cache: &mut NorthCache,
         positions: Tensor<1, Int>,
         bound: usize,
+        detach: bool,
     ) {
         for (layer, past) in self.layers.iter().zip(&mut cache.layers) {
             layer
                 .attn
-                .prepare_graph_cache(past, positions.clone(), cache.position, bound);
+                .prepare_graph_cache(past, positions.clone(), cache.position, bound, detach);
         }
     }
     pub fn load_gguf(&mut self, loader: &GgufLoader, device: &Device) -> anyhow::Result<()> {

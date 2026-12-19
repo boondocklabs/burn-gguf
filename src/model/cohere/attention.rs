@@ -444,6 +444,7 @@ impl NorthAttention {
         positions: Tensor<1, Int>,
         position: usize,
         bound: usize,
+        detach: bool,
     ) {
         let cache = cache.as_mut().expect("prefill before graph decode");
         let keys = if self.window == 0 {
@@ -451,7 +452,7 @@ impl NorthAttention {
         } else {
             bound.min(self.window)
         };
-        if cache.graph_position.is_none() || cache.capacity < keys {
+        if detach || cache.capacity < keys {
             // Detach snapshots before entering the session's private mutation path.
             let capacity = cache.capacity.max(keys.next_power_of_two());
             (cache.k, cache.v) =
