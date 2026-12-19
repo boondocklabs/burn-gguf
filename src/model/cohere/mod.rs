@@ -627,7 +627,7 @@ impl NorthMiniCode {
         cfg.q8_activations = options.q8_activations;
         cfg.kv_cache_f16 = options.kv_f16;
         cfg.execution.tensor_cores = tensor_cores;
-        let mut model = Self::new(cfg, device);
+        let mut model = Self::try_new(cfg, device)?;
         model.load_gguf(loader, device)?;
         Ok(model)
     }
@@ -642,8 +642,24 @@ impl NorthMiniCode {
             })
     }
 
+    fn ensure_cubecl(device: &Device) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            crate::target::Target::of(device) != crate::target::Target::Unsupported,
+            "North Mini Code requires a supported CubeCL device"
+        );
+        Ok(())
+    }
+
+    /// Initialize North on a supported CubeCL device.
+    ///
+    /// Panics if the device is unsupported.
     pub fn new(cfg: NorthConfig, device: &Device) -> Self {
-        Self {
+        Self::try_new(cfg, device).expect("initialize North Mini Code")
+    }
+
+    fn try_new(cfg: NorthConfig, device: &Device) -> anyhow::Result<Self> {
+        Self::ensure_cubecl(device)?;
+        Ok(Self {
             tok_embeddings: PackedEmbedding::new(cfg.vocab_size, cfg.hidden_size),
             layers: (0..cfg.num_layers)
                 .map(|i| NorthBlock::new(&cfg, i, device))
@@ -657,7 +673,7 @@ impl NorthMiniCode {
             execution: cfg.execution,
             context: 8192,
             vocab: cfg.vocab_size,
-        }
+        })
     }
 
     pub(crate) fn prefill_chunk_size(&self, prompt_tokens: usize) -> usize {
@@ -766,6 +782,7 @@ impl NorthMiniCode {
         resident_experts: bool,
         load_io: bool,
     ) -> anyhow::Result<()> {
+        Self::ensure_cubecl(device)?;
         let q8_activations = self.q8_activations;
         let mode = self.execution.tensor_cores.projection_mode();
         if load_io {

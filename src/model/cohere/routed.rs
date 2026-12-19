@@ -48,7 +48,7 @@ impl RoutedNorth {
     }
 
     pub fn load(loader: &GgufLoader, device: &Device) -> Result<Self> {
-        let mut model = NorthMiniCode::new(NorthConfig::from_gguf(loader)?, device);
+        let mut model = NorthMiniCode::try_new(NorthConfig::from_gguf(loader)?, device)?;
         model.load_weights(loader, device, false, true)?;
         Ok(Self {
             attention_dispatch: None,
@@ -69,7 +69,7 @@ impl RoutedNorth {
             "invalid North prefix length"
         );
         cfg.num_layers = end;
-        let mut model = NorthMiniCode::new(cfg, device);
+        let mut model = NorthMiniCode::try_new(cfg, device)?;
         model.load_weights(loader, device, false, false)?;
         Ok(Self {
             attention_dispatch: None,

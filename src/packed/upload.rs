@@ -23,6 +23,22 @@ impl PackedWeight {
     pub(crate) fn from_mapping(
         mapping: &bytes::Bytes,
         range: Range<usize>,
+        desc: WeightDesc,
+        device: &Device,
+        prefer_int8_layout: bool,
+    ) -> Result<Self, EngineError> {
+        #[cfg(all(feature = "metal", target_os = "macos", target_arch = "aarch64"))]
+        if let Some(weight) =
+            crate::metal_upload::try_upload(mapping.clone(), range.clone(), desc, device)
+        {
+            return Ok(weight);
+        }
+        Self::from_cube_mapping(mapping, range, desc, device, prefer_int8_layout)
+    }
+
+    pub(crate) fn from_cube_mapping(
+        mapping: &bytes::Bytes,
+        range: Range<usize>,
         mut desc: WeightDesc,
         device: &Device,
         prefer_int8_layout: bool,
@@ -39,12 +55,6 @@ impl PackedWeight {
                 align_q6_k_pairs(&mut bytes);
                 Bytes::from_elems(bytes)
             });
-        }
-        #[cfg(all(feature = "metal", target_os = "macos", target_arch = "aarch64"))]
-        if let Some(weight) =
-            crate::metal_upload::try_upload(mapping.clone(), range.clone(), desc, device)
-        {
-            return Ok(weight);
         }
         // A queued WGPU upload can outlive the loader. The shared slice owns
         // the read-only file mapping until the transfer finishes.
@@ -77,7 +87,7 @@ impl PackedWeight {
                 return weights
                     .into_iter()
                     .map(|(range, desc, int8)| {
-                        Ok(Self::from_mapping(mapping, range, desc, device, int8)?)
+                        Ok(Self::from_cube_mapping(mapping, range, desc, device, int8)?)
                     })
                     .collect();
             }

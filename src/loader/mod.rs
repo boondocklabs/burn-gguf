@@ -66,10 +66,16 @@ impl GgufLoader {
         mode: TensorCoreMode,
         q8_activations: bool,
     ) -> Result<PackedWeight, EngineError> {
-        Ok(self
-            .upload_packed(name, device, prefer_int8_layout(mode, q8_activations))?
-            .with_q8_activations(q8_activations)
-            .with_typed_kernels(mode))
+        let (range, desc) = self.packed_source(name)?;
+        Ok(PackedWeight::from_cube_mapping(
+            &self.mmap,
+            range,
+            desc,
+            device,
+            prefer_int8_layout(mode, q8_activations),
+        )?
+        .with_q8_activations(q8_activations)
+        .with_typed_kernels(mode))
     }
 
     /// Upload a layer's packed weights together, then configure each projection.

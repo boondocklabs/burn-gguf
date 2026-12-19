@@ -1,8 +1,5 @@
 use super::{Config, budget::ThinkingBudget, sampling::Sampler};
-#[cfg(not(any(
-    all(target_os = "macos", target_arch = "aarch64", feature = "metal"),
-    all(target_os = "linux", feature = "vulkan")
-)))]
+#[cfg(not(all(target_os = "linux", feature = "vulkan")))]
 use burn::tensor::Device;
 pub use burn_gguf::ChatMessage as Message;
 use burn_gguf::{
@@ -101,7 +98,11 @@ pub fn run(
         #[cfg(all(target_os = "macos", not(feature = "metal")))]
         anyhow::bail!("build the Mac TUI with --features chat-tui,metal");
         #[cfg(all(target_os = "macos", target_arch = "aarch64", feature = "metal"))]
-        let device = burn_gguf::metal_upload::loading_device();
+        let (device, use_metal_upload) = if loader.model().model_family() == "cohere2moe" {
+            (Device::metal(), false)
+        } else {
+            (burn_gguf::metal_upload::loading_device(), true)
+        };
         #[cfg(all(target_os = "macos", not(target_arch = "aarch64"), feature = "metal"))]
         let device = Device::wgpu_msl(burn::tensor::DeviceKind::DefaultDevice);
         #[cfg(all(target_os = "linux", feature = "vulkan"))]
@@ -135,7 +136,9 @@ pub fn run(
         }?;
         device.sync()?;
         #[cfg(all(target_os = "macos", target_arch = "aarch64", feature = "metal"))]
-        burn_gguf::metal_upload::finish(&device)?;
+        if use_metal_upload {
+            burn_gguf::metal_upload::finish(&device)?;
+        }
         let tokenizer = tokenizer_task
             .join()
             .map_err(|_| anyhow::anyhow!("tokenizer loader panicked"))??;
