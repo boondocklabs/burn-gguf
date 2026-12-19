@@ -1,7 +1,7 @@
 //! Q6_K decode with paired nibble and high-bit reuse. The original GGUF
 //! allocation is borrowed as aligned u16 words; no weight conversion occurs.
 use burn::tensor::{DType, Shape};
-use burn_cubecl::{CubeDevice, kernel::into_contiguous, tensor::CubeTensor};
+use burn_cubecl::{kernel::into_contiguous, tensor::CubeTensor};
 use cubecl::prelude::*;
 use half::f16;
 
@@ -14,7 +14,6 @@ pub(super) fn launch(
     shape: Shape,
 ) -> CubeTensor {
     input.assert_is_on_same_device(&packed);
-    assert!(matches!(input.device, CubeDevice::Wgpu(_)));
     assert_eq!(input.dtype, DType::F32);
     assert_eq!(packed.dtype, DType::U8);
     assert_eq!(input.meta.num_elements(), columns);

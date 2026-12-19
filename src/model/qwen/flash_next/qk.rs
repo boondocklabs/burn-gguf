@@ -81,7 +81,7 @@ impl FlashAttentionInput for CubeBackend {
         let q = allocate([Q_HEADS, WIDTH]);
         let key = allocate([K_HEADS, WIDTH]);
         let gate = allocate([1, Q_HEADS * WIDTH]);
-        // CUDA warps own full heads. Partial final blocks have no work after head 25.
+        // Each 32-lane plane owns a head. Partial final blocks have no work after head 25.
         unsafe {
             flash_qk_epilogue::launch_unchecked(
                 &qg.client,
@@ -131,5 +131,49 @@ fn flash_qk_epilogue(
         let scale = Vector::<f32, Const<4>>::new(scale);
         key[base] = (lo * scale) * k_weight[lane];
         key[base + 32] = (hi * scale) * k_weight[lane + 32];
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use burn::tensor::{Device, TensorData};
+
+    #[test]
+    #[ignore = "requires 32-lane CubeCL planes"]
+    fn fused_heads_match_separate_normalization_and_gate() {
+        let device = Device::default();
+        assert_eq!(crate::kernel::capabilities::row_plane(&device), Some(32));
+        let input = |rows: usize, cols: usize, seed: usize| {
+            let values = (0..rows * cols)
+                .map(|i: usize| ((i * seed % 113) as f32 - 56.0) / 37.0)
+                .collect::<Vec<_>>();
+            BurnTensor::<2>::from_data(TensorData::new(values, [rows, cols]), &device)
+        };
+        let qg = input(Q_HEADS, 2 * WIDTH, 17);
+        let k = input(K_HEADS, WIDTH, 29);
+        let qw = input(1, WIDTH, 13);
+        let kw = input(1, WIDTH, 5);
+        let (query, key, gate) = prepare(
+            qg.clone().reshape([1, Q_HEADS, 2 * WIDTH]),
+            k.clone().reshape([1, K_HEADS * WIDTH]),
+            qw.clone(),
+            kw.clone(),
+        );
+        let q = qg.clone().slice([0..Q_HEADS, 0..WIDTH]);
+        let expected_gate = qg
+            .slice([0..Q_HEADS, WIDTH..2 * WIDTH])
+            .reshape([1, Q_HEADS * WIDTH]);
+        assert_eq!(
+            gate.into_data().as_bytes(),
+            expected_gate.into_data().as_bytes()
+        );
+        for (actual, expected) in [
+            (query, super::super::rms(q, &qw)),
+            (key, super::super::rms(k, &kw)),
+        ] {
+            let error: f32 = (actual - expected).abs().max().into_scalar();
+            assert!(error < 1e-5, "maximum normalization error {error}");
+        }
     }
 }

@@ -4,12 +4,19 @@ use burn::{
     backend::{Dispatch, backend_extension, tensor::FloatTensor},
     tensor::{DType, Shape, Tensor as BurnTensor},
 };
-use burn_cubecl::{CubeBackend, CubeDevice, kernel::into_contiguous, tensor::CubeTensor};
+use burn_cubecl::{CubeBackend, kernel::into_contiguous, tensor::CubeTensor};
 use cubecl::prelude::*;
 use half::f16;
 
+pub(crate) fn supported(client: &cubecl::client::Client) -> bool {
+    use crate::kernel::capabilities::{fixed_plane, workgroup};
+    fixed_plane(client) == Some(32)
+        && workgroup(client, 128, (128 + 4 + 4) * 4)
+        && client.features().supports_type(cubecl::ir::FloatKind::F16)
+}
+
 /// q: [1, kv_heads, query_heads_per_kv, 1, 128]; k/v: [1, kv_heads, capacity, 128].
-/// Inputs must be on Metal, with F32 queries and F16 K/V. The caller selects
+/// Inputs require a 32-lane plane, with F32 queries and F16 K/V. The caller selects
 /// this operator only for inference; the generic path retains autodiff support.
 pub fn decode_attention(
     q: BurnTensor<5>,
@@ -25,7 +32,7 @@ pub fn decode_attention(
     assert_eq!(k.dims(), v.dims());
     assert_eq!((k.dims()[0], k.dims()[1], k.dims()[3]), (1, kv_heads, dim));
     assert!(seq > 0 && seq <= total && total <= k.dims()[2]);
-    BurnTensor::from_dispatch(Dispatch::metal_decode_attention(
+    BurnTensor::from_dispatch(Dispatch::partitioned_decode_attention(
         q.into_dispatch(),
         k.into_dispatch(),
         v.into_dispatch(),
@@ -34,9 +41,9 @@ pub fn decode_attention(
 }
 
 #[backend_extension(Cube, Fusion)]
-pub trait MetalAttentionBackend: burn::backend::Backend {
+pub trait PartitionedAttentionBackend: burn::backend::Backend {
     #[fusion(dtype = DType::F32, shape = Shape::new([q[0], q[1], q[2], q[3], q[4]]))]
-    fn metal_decode_attention(
+    fn partitioned_decode_attention(
         q: FloatTensor<Self>,
         k: FloatTensor<Self>,
         v: FloatTensor<Self>,
@@ -44,8 +51,8 @@ pub trait MetalAttentionBackend: burn::backend::Backend {
     ) -> FloatTensor<Self>;
 }
 
-impl MetalAttentionBackend for CubeBackend {
-    fn metal_decode_attention(
+impl PartitionedAttentionBackend for CubeBackend {
+    fn partitioned_decode_attention(
         q: CubeTensor,
         k: CubeTensor,
         v: CubeTensor,
@@ -53,7 +60,7 @@ impl MetalAttentionBackend for CubeBackend {
     ) -> CubeTensor {
         q.assert_is_on_same_device(&k);
         q.assert_is_on_same_device(&v);
-        assert!(matches!(q.device, CubeDevice::Wgpu(_)));
+        assert!(supported(&q.client));
         assert_eq!(q.dtype, DType::F32);
         assert_eq!(k.dtype, DType::F16);
         assert_eq!(v.dtype, DType::F16);
@@ -278,12 +285,12 @@ fn attention_merge(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use burn::tensor::{Device, DeviceKind, FloatDType, TensorData, activation};
+    use burn::tensor::{Device, FloatDType, TensorData, activation};
 
     #[test]
-    #[ignore = "requires Metal"]
-    fn metal_decode_attention_matches_reference() {
-        let d = Device::wgpu_msl(DeviceKind::DefaultDevice);
+    #[ignore = "requires 32-lane planes and F16"]
+    fn partitioned_decode_attention_matches_reference() {
+        let d = Device::default();
         let (kv, groups, dim) = (2, 3, 128);
         let qv = (0..kv * groups * dim)
             .map(|i| ((i * 17 % 113) as f32 - 56.) / 19.)

@@ -2,7 +2,9 @@
 use super::NorthMiniCode;
 use crate::model::adapter_checkpoint;
 use crate::{
-    model::training::{Lora, LoraConfig, LoraGradients, LoraStep, LoraTrainable, ensure_cuda},
+    model::training::{
+        Lora, LoraConfig, LoraGradients, LoraStep, LoraTrainable, ensure_training_device,
+    },
     packed::PackedWeight,
 };
 use anyhow::{Context, Result, ensure};
@@ -64,7 +66,7 @@ impl NorthMiniCode {
     }
 
     fn check_training_device(&self, device: &Device) -> Result<()> {
-        ensure_cuda(device)?;
+        ensure_training_device(device)?;
         ensure!(
             self.final_norm.gamma.val().device().without_autodiff()
                 == device.clone().without_autodiff(),
@@ -243,7 +245,7 @@ impl LoraTrainable for NorthMiniCode {
     }
 }
 
-#[cfg(all(test, feature = "cuda"))]
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::{loader::tests::f32_bytes, model::cohere::NorthConfig};
@@ -314,9 +316,9 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "requires CUDA; generated three-block North model"]
+    #[ignore = "requires CubeCL; generated three-block North model"]
     fn north_lora_full_model_backward_crosses_routed_moe() -> Result<()> {
-        let device = Device::cuda(0);
+        let device = Device::default();
         let mut model = tiny_model(&device)?;
         model.configure_lora(LoraConfig {
             rank: 4,
@@ -404,9 +406,9 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "requires CUDA; generated three-block North model"]
+    #[ignore = "requires CubeCL; generated three-block North model"]
     fn north_lora_long_sequence_matches_base_inference() -> Result<()> {
-        let device = Device::cuda(0);
+        let device = Device::default();
         let base = tiny_model(&device)?;
         let mut adapted = tiny_model(&device)?;
         adapted.configure_lora(LoraConfig {

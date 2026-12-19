@@ -1,5 +1,5 @@
 //! Compile-time GGUF layout for the two IQ XXS formats. Offsets are in bytes;
-//! the Metal path uses the same constants divided by two for its u16 loads.
+//! the SIMD32 path uses the same constants divided by two for its u16 loads.
 
 pub(super) const IQ2_XXS: u32 = 16;
 pub(super) const IQ3_XXS: u32 = 18;

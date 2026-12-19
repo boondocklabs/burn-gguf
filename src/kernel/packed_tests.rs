@@ -10,11 +10,11 @@ use burn::tensor::{DType, Shape};
 use burn_cubecl::tensor::CubeTensor;
 
 #[test]
-#[ignore = "requires CUDA"]
-fn parallel_expert_groups_cover_sparse_routes_cuda() {
+#[ignore = "requires CubeCL"]
+fn parallel_expert_groups_cover_sparse_routes() {
     const EXPERTS: usize = 128;
     const ROUTES_PER_GROUP: usize = 32;
-    let device = cubecl::Device::cuda(0).unwrap();
+    let device = capabilities::test_device();
     let client = device.client();
     let tensor = |values: &[i32]| {
         let bytes = values
@@ -88,50 +88,78 @@ fn parallel_expert_groups_cover_sparse_routes_cuda() {
 }
 
 #[test]
-#[ignore = "requires CUDA"]
-fn expert_output_reduction_matches_burn_cuda() {
+#[ignore = "requires CubeCL"]
+fn expert_output_reduction_matches_burn() {
     use burn::tensor::{Device, Tensor, TensorData};
 
     const SELECTED: usize = 8;
     const ROWS: usize = 2048;
-    let device = Device::cuda(0);
-    for tokens in [8, 32, 64] {
-        let data = (0..tokens * SELECTED * ROWS)
-            .map(|i| ((i * 43 % 173) as f32 - 86.0) / 107.0)
-            .collect::<Vec<_>>();
-        let weights = (0..tokens * SELECTED)
-            .map(|i| (i * 19 % 71) as f32 / 79.0)
-            .collect::<Vec<_>>();
-        let data = Tensor::<3>::from_data(TensorData::new(data, [tokens, SELECTED, ROWS]), &device);
-        let weights = Tensor::<2>::from_data(TensorData::new(weights, [tokens, SELECTED]), &device);
-        let expected = (data.clone() * weights.clone().unsqueeze_dim::<3>(2))
-            .sum_dim(1)
-            .into_data()
-            .try_to_vec::<f32>()
-            .unwrap();
-        let actual = combine_expert_outputs(data, weights)
-            .into_data()
-            .try_to_vec::<f32>()
-            .unwrap();
-        assert_eq!(actual.len(), expected.len());
-        for (i, (actual, expected)) in actual.into_iter().zip(expected).enumerate() {
-            assert_eq!(
-                actual, expected,
-                "expert reduction at {i} with {tokens} tokens"
+    let device = Device::default();
+    for tokens in [1, 8, 32, 64] {
+        // Binary fractions give exact products and sums in every reduction order.
+        // For other inputs check both reductions against an independent FP64 dot.
+        for (denom, weight_denom) in [(128.0, 128.0), (107.0, 79.0)] {
+            let data = (0..tokens * SELECTED * ROWS)
+                .map(|i| ((i * 43 % 173) as f32 - 86.0) / denom)
+                .collect::<Vec<_>>();
+            let weights = (0..tokens * SELECTED)
+                .map(|i| (i * 19 % 71) as f32 / weight_denom)
+                .collect::<Vec<_>>();
+            let x = Tensor::<3>::from_data(
+                TensorData::new(data.clone(), [tokens, SELECTED, ROWS]),
+                &device,
             );
+            let w = Tensor::<2>::from_data(
+                TensorData::new(weights.clone(), [tokens, SELECTED]),
+                &device,
+            );
+            let burn = (x.clone() * w.clone().unsqueeze_dim::<3>(2))
+                .sum_dim(1)
+                .into_data()
+                .try_to_vec::<f32>()
+                .unwrap();
+            let actual = combine_expert_outputs(x, w)
+                .into_data()
+                .try_to_vec::<f32>()
+                .unwrap();
+            assert_eq!(actual.len(), tokens * ROWS);
+            assert_eq!(burn.len(), actual.len());
+            for (i, (a, b)) in actual.into_iter().zip(burn).enumerate() {
+                let first = i / ROWS * SELECTED;
+                let mut reference = 0.0;
+                let mut norm = 0.0;
+                for j in first..first + SELECTED {
+                    let term = f64::from(data[j * ROWS + i % ROWS]) * f64::from(weights[j]);
+                    reference += term;
+                    norm += term.abs();
+                }
+                // At most SELECTED rounded operations along a dot product path.
+                let u = SELECTED as f64 * f64::from(f32::EPSILON) / 2.0;
+                let bound = if denom == 128.0 {
+                    0.0
+                } else {
+                    u / (1.0 - u) * norm
+                };
+                for value in [a, b] {
+                    assert!(
+                        (f64::from(value) - reference).abs() <= bound,
+                        "expert reduction at {i} with {tokens} tokens: {value} vs {reference} (bound {bound})"
+                    );
+                }
+            }
         }
     }
 }
 
 #[test]
-#[ignore = "requires CUDA"]
-fn packed_gather_and_routed_kernels_match_cpu_cuda() {
+#[ignore = "requires CubeCL"]
+fn packed_gather_and_routed_kernels_match_cpu() {
     const TOKENS: usize = 22;
     const SELECTED: usize = 2;
     const EXPERTS: usize = 3;
     const ROWS: usize = 5;
     const COLS: usize = 256;
-    let device = cubecl::Device::cuda(0).unwrap();
+    let device = capabilities::test_device();
     let client = device.client();
     let tensor = |shape, dtype, bytes: &[u8]| {
         CubeTensor::new_contiguous(
@@ -256,7 +284,8 @@ fn packed_gather_and_routed_kernels_match_cpu_cuda() {
         }
     };
     for tile in [1usize, 2, 4] {
-        let blocks = (ids.len() * ROWS.div_ceil(tile)).div_ceil(4);
+        let plane = capabilities::fixed_plane(&client).unwrap();
+        let blocks = (ids.len() * ROWS.div_ceil(tile)).div_ceil(128 / plane);
         let grid = CubeCount::Static(2, blocks.div_ceil(2) as u32, 1);
         let block = CubeDim::new_1d(128);
         let gate = new_output();

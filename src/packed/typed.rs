@@ -1,7 +1,7 @@
 use super::PackedMatmulPrecision;
 use burn::tensor::{DType, Shape};
 use burn_cubecl::tensor::CubeTensor;
-use cubecl::{CubeCount, CubeDim, client::Client, ir::features::Plane};
+use cubecl::{CubeCount, CubeDim, client::Client};
 
 use crate::{
     kernel::{
@@ -44,15 +44,9 @@ pub(super) fn supports(format: u32) -> bool {
 }
 
 pub(super) fn plane_size(client: &Client) -> Option<usize> {
-    let properties = client.properties();
-    let hardware = &properties.hardware;
-    let plane = hardware.plane_size_max as usize;
-    (plane > 0
-        && THREADS.is_multiple_of(plane)
-        && hardware.plane_size_min as usize == plane
-        && hardware.max_units_per_cube.min(hardware.max_cube_dim.0) as usize >= THREADS
-        && properties.features.plane.contains(Plane::Ops))
-    .then_some(plane)
+    use crate::kernel::capabilities::{fixed_plane, workgroup};
+    fixed_plane(client)
+        .filter(|&plane| THREADS.is_multiple_of(plane) && workgroup(client, THREADS as u32, 0))
 }
 
 enum Operation {
@@ -89,6 +83,26 @@ pub(super) fn launch(
     precision: PackedMatmulPrecision,
     q8_input: Option<CubeTensor>,
 ) -> CubeTensor {
+    // Prefer the existing 16x8x16 MMA path where available. Devices with
+    // 8x8x8 cooperative matrices can also project directly from packed weights.
+    if !embedding
+        && precision == PackedMatmulPrecision::F16
+        && !tensor_core::supports(&input.client)
+        && super::matrix8::supports_half(&input, &packed, format, rows)
+    {
+        return super::matrix8::launch(
+            input,
+            packed,
+            format,
+            rows,
+            columns,
+            expert,
+            shape,
+            matches!(format, 12 | 13),
+            false,
+            true,
+        );
+    }
     let operation = if embedding {
         Operation::Embedding
     } else {

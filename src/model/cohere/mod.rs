@@ -607,8 +607,9 @@ impl NorthMiniCode {
     ) -> anyhow::Result<Self> {
         anyhow::ensure!(
             !options.q8_activations
-                || crate::target::Target::of(device) == crate::target::Target::Cuda,
-            "North Q8 activation rounding currently requires CUDA"
+                || crate::kernel::capabilities::client(device)
+                    .is_some_and(|c| crate::kernel::capabilities::workgroup(&c, 128, 0)),
+            "North Q8 activation rounding requires 128-thread CubeCL workgroups"
         );
         anyhow::ensure!(
             !options.q8_activations || tensor_cores != NorthTensorCores::Fp8Prefill,
@@ -634,7 +635,7 @@ impl NorthMiniCode {
 
     fn ensure_cubecl(device: &Device) -> anyhow::Result<()> {
         anyhow::ensure!(
-            crate::target::Target::of(device) != crate::target::Target::Unsupported,
+            crate::kernel::capabilities::client(device).is_some(),
             "North Mini Code requires a supported CubeCL device"
         );
         Ok(())

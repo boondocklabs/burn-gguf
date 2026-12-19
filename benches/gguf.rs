@@ -72,11 +72,9 @@ fn bench(c: &mut Criterion) {
         kernels::iq_tiles(c, device);
     }
     if all_kernels {
-        packed::bench(c, device, name == "cuda");
+        packed::bench(c, device);
         #[cfg(feature = "kernel-bench")]
-        if name == "cuda" || name == "metal" {
-            model_kernels::bench(c, device, name == "cuda");
-        }
+        model_kernels::bench(c, device);
     }
     if all_kernels || env::var_os("BURN_GGUF_BENCH_MODEL_LAYERS").is_some() {
         model_layers::bench(c, device);

@@ -202,36 +202,11 @@ impl<'a> NorthDecodeSession<'a> {
     }
 
     fn capture_step(&self) -> anyhow::Result<(BackendGraph<Dispatch>, Tensor<3>)> {
-        let dispatch = self.device.as_dispatch();
-        Dispatch::graph_prepare(dispatch)?;
-        let step = || {
-            // Planning and recording do not execute launches. They share the
-            // graph-bound storage, but only replay advances the live cache.
+        crate::model::decoder::capture_step(&self.device, || {
+            // Only replay advances the live cache.
             self.model
                 .forward_cached(self.token.clone(), &self.device, &mut self.cache.clone())
-        };
-        let capture = (|| {
-            // Match Burn's planning protocol. Hold each run's result until
-            // end_run accounts for its allocations, then drop it.
-            for run in 0..4 {
-                if run != 0 {
-                    Dispatch::graph_start_run(dispatch)?;
-                }
-                let output = step();
-                let settled = Dispatch::graph_end_run(dispatch)?;
-                drop(output);
-                if settled {
-                    break;
-                }
-            }
-            Dispatch::graph_start_capture(dispatch)?;
-            let output = step();
-            Ok((Dispatch::graph_stop_capture(dispatch)?, output))
-        })();
-        if capture.is_err() {
-            let _ = Dispatch::graph_stop_capture(dispatch);
-        }
-        capture
+        })
     }
 }
 

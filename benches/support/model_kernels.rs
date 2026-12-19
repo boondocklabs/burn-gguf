@@ -31,31 +31,31 @@ fn timed<R>(
     });
 }
 
-pub(super) fn bench(c: &mut Criterion, d: &Device, cuda: bool) {
-    if cuda {
-        cuda_attention(c, d);
+pub(super) fn bench(c: &mut Criterion, d: &Device) {
+    if op::supports_gqa(d, 128) {
+        attention(c, d);
+    }
+    if op::supports_recurrence(d, 64) {
         recurrence(c, d);
-    } else {
-        #[cfg(all(feature = "metal", target_os = "macos"))]
-        {
-            let mut g = c.benchmark_group("gpu/model_kernels/metal_attention");
-            let (kv, groups, dim) = (4, 4, 128);
-            let q = values([1, kv, groups, 1, dim], d, 1);
-            for keys in [64, 128, 512, 2048] {
-                let k = values([1, kv, keys, dim], d, 2).cast(FloatDType::F16);
-                let v = values([1, kv, keys, dim], d, 3).cast(FloatDType::F16);
-                timed(&mut g, d, format!("decode/{keys}"), || {
-                    op::decode_attention(q.clone(), k.clone(), v.clone(), keys)
-                });
-            }
-            g.finish();
+    }
+    if op::supports_partitioned(d) {
+        let mut g = c.benchmark_group("gpu/model_kernels/partitioned_attention");
+        let (kv, groups, dim) = (4, 4, 128);
+        let q = values([1, kv, groups, 1, dim], d, 1);
+        for keys in [64, 128, 512, 2048] {
+            let k = values([1, kv, keys, dim], d, 2).cast(FloatDType::F16);
+            let v = values([1, kv, keys, dim], d, 3).cast(FloatDType::F16);
+            timed(&mut g, d, format!("decode/{keys}"), || {
+                op::decode_attention(q.clone(), k.clone(), v.clone(), keys)
+            });
         }
+        g.finish();
     }
 }
 
-fn cuda_attention(c: &mut Criterion, d: &Device) {
+fn attention(c: &mut Criterion, d: &Device) {
     let (heads, kv, dim, capacity) = (16, 4, 128, 1024);
-    let mut g = c.benchmark_group("gpu/model_kernels/cuda_attention");
+    let mut g = c.benchmark_group("gpu/model_kernels/attention");
     let pos = Tensor::<1, Int>::from_data([511i32], d).cast(IntDType::I32);
     let token = Tensor::<2, Int>::from_data([[99i32]], d).cast(IntDType::I32);
     let q1 = values([1, 1, heads * dim], d, 1);
@@ -153,7 +153,7 @@ fn cuda_attention(c: &mut Criterion, d: &Device) {
 }
 
 fn recurrence(c: &mut Criterion, d: &Device) {
-    let mut g = c.benchmark_group("gpu/model_kernels/cuda_recurrence");
+    let mut g = c.benchmark_group("gpu/model_kernels/recurrence");
     let (kh, vh, dim, width) = (4, 8, 64, 4);
     let channels = (2 * kh + vh) * dim;
     let weights = values([channels, width], d, 2);

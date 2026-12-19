@@ -235,14 +235,14 @@ pub(super) fn try_launch(
     Some(output)
 }
 
-#[cfg(all(test, target_os = "macos"))]
+#[cfg(test)]
 mod tests {
     use crate::PackedWeight;
-    use burn::tensor::{Device, DeviceKind, Shape, Tensor, TensorData};
+    use burn::tensor::{Device, Shape, Tensor, TensorData};
     use half::f16;
 
     #[test]
-    #[ignore = "requires Metal and BURN_GGUF_METAL_Q8_FUSED=f32 or f16"]
+    #[ignore = "requires 8x8x8 cooperative matrices and BURN_GGUF_METAL_Q8_FUSED=f32 or f16"]
     fn q8_tile_gemm_matches_cpu() -> anyhow::Result<()> {
         let mode = std::env::var("BURN_GGUF_METAL_Q8_FUSED")?;
         assert!(matches!(mode.as_str(), "f32" | "f16"));
@@ -254,7 +254,7 @@ mod tests {
             }
         };
         let (tokens, rows, columns) = (128, 128, 128);
-        let device = Device::wgpu_msl(DeviceKind::DefaultDevice);
+        let device = Device::default();
         let mut raw = Vec::new();
         let mut expected_weights = Vec::new();
         for block in 0..2 * rows * columns / 32 {

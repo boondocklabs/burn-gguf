@@ -3,7 +3,8 @@
 //! Weights stay in their original GGUF byte layout, including per-block scales
 //! and IQ indices. Activations default to F32. Q8 activation emulation
 //! reconstructs the quantized values before projection.
-use crate::{error::EngineError, target::Target};
+use crate::error::EngineError;
+use crate::kernel::capabilities;
 use burn::{
     backend::{
         Dispatch, DispatchDevice, backend_extension,
@@ -13,19 +14,16 @@ use burn::{
     module::Module,
     tensor::{Bytes, DType, Device, FloatDType, Int, IntDType, Shape, Tensor, TensorData},
 };
-#[cfg(feature = "metal")]
-use burn_cubecl::CubeDevice;
 use burn_cubecl::{CubeBackend, kernel::into_contiguous, tensor::CubeTensor};
 mod autodiff;
 mod descriptor;
 pub(crate) use descriptor::WeightDesc;
 use descriptor::{Format, format_layout};
-#[cfg(any(feature = "metal", test))]
 mod iq;
-#[cfg(feature = "metal")]
-mod metal;
+mod matrix8;
 mod portable;
 mod shared_projection;
+mod simd32;
 #[cfg(feature = "kernel-bench")]
 #[doc(hidden)]
 pub use portable::kernel_launch;
@@ -173,7 +171,6 @@ impl PackedWeight {
     /// Upload Q4_0 weights with four or sixteen consecutive blocks interleaved. The GPU
     /// allocation has the same byte count as GGUF, and ordinary matmul can
     /// still decode it when the routed kernel is unavailable.
-    #[cfg(feature = "cuda")]
     pub fn from_q4_0_interleaved(
         bytes: &[u8],
         shape: Shape,
@@ -282,10 +279,12 @@ impl PackedWeight {
         device: &Device,
         payload: impl FnOnce() -> Bytes,
     ) -> Result<Self, EngineError> {
-        if Target::of(device) == Target::Unsupported {
+        if !capabilities::client(device).is_some_and(|c| {
+            capabilities::workgroup(&c, 128, 0)
+                && c.features().supports_type(cubecl::ir::UIntKind::U8)
+        }) {
             return Err(EngineError::InvalidTensorShape(
-                "packed GGUF weights require a supported CubeCL device (CUDA, Metal or WGPU)"
-                    .into(),
+                "packed GGUF weights require CubeCL byte storage and 128-thread workgroups".into(),
             ));
         }
         let len = desc.bytes();
@@ -345,16 +344,21 @@ impl PackedWeight {
         self.storage.dims()[0] + self.prefill_fp8.as_ref().map_or(0, |fp8| fp8.bytes())
     }
 
+    /// Whether the device can run packed forward and adjoint kernels.
+    pub fn supports_gradients(device: &Device) -> bool {
+        capabilities::row_plane(device).is_some()
+    }
+
     /// Enable Burn gradients without allocating a dense master-weight matrix.
     /// The expanded, zero-stride leaf has only one backing F32 value. Its
     /// gradient represents the dequantized F32 weight coordinates (STE).
-    /// First-order fixed-expert matmul and embedding gradients require CUDA.
+    /// First-order fixed-expert matmul and embedding gradients require fixed-width CubeCL planes.
     /// This does not make the packed encoding or checkpoint updates differentiable.
     pub fn require_grad(mut self) -> Self {
         self.prefill_fp8 = None;
         assert!(
-            Target::of(&self.storage.device()) == Target::Cuda,
-            "packed GGUF autograd requires CUDA"
+            Self::supports_gradients(&self.storage.device()),
+            "packed GGUF autograd requires fixed-width CubeCL planes"
         );
         assert!(!self.q8_activations, "training requires F32 activations");
         let device = self.storage.device().autodiff();
@@ -397,8 +401,8 @@ impl PackedWeight {
         );
         if self.coordinates.is_some() || x.is_autodiff() {
             assert!(
-                !x.is_tracked() || Target::of(&x.device()) == Target::Cuda,
-                "packed GGUF autograd requires CUDA"
+                !x.is_tracked() || Self::supports_gradients(&x.device()),
+                "packed GGUF autograd requires fixed-width CubeCL planes"
             );
             let coordinates = self
                 .coordinates
@@ -450,9 +454,12 @@ impl PackedWeight {
     /// A host-side size hint for callers that can batch several tokens before
     /// routing. This is determined by the kernel's workspace, not the model.
     pub(crate) fn routed_prefill_limit(&self, selected: usize) -> Option<usize> {
-        #[cfg(all(feature = "metal", target_os = "macos", target_arch = "aarch64"))]
-        if Target::of(&self.storage.device()) == Target::Metal && !portable::force() {
-            return metal::routed_iq::prefill_limit(self.desc, selected);
+        if !portable::force()
+            && simd32::routed_iq::supports(self.desc.format.id())
+            && capabilities::client(&self.storage.device())
+                .is_some_and(|c| simd32::supported(&c) && simd32::has_matrix(&c))
+        {
+            return simd32::routed_iq::prefill_limit(self.desc, selected);
         }
         if selected > 0
             && self.typed_kernels
@@ -657,21 +664,23 @@ impl PackedWeight {
                     .common(up.tensor_cores.precision(tokens)),
             ));
         }
-        let fused = match Target::of(&self.storage.device()) {
-            Target::Cuda => {
-                if portable::force() {
-                    tokens == 1
-                } else {
-                    self.desc.format == up.desc.format
-                        && !portable::extra_gpu(self.desc.format.id())
-                }
-            }
-            #[cfg(all(feature = "metal", target_os = "macos", target_arch = "aarch64"))]
-            Target::Metal => {
-                !portable::force()
-                    && metal::routed_iq::can_fuse(self.desc, up.desc, tokens, selected)
-            }
-            _ => false,
+        let fused = if portable::force() {
+            tokens == 1
+        } else if !self.q8_activations
+            && !up.q8_activations
+            && simd32::routed_iq::can_fuse(
+                self.desc.format.id(),
+                up.desc.format.id(),
+                self.desc.rows,
+                self.desc.experts,
+                tokens,
+                selected,
+            )
+            && capabilities::client(&self.storage.device()).is_some_and(|c| simd32::supported(&c))
+        {
+            true
+        } else {
+            self.desc.format == up.desc.format && !portable::extra_gpu(self.desc.format.id())
         };
         if !fused {
             return burn::tensor::activation::silu(self.routed_matmul(
@@ -1288,12 +1297,6 @@ fn launch_routed(
     lhs.assert_is_on_same_device(&packed);
     lhs.assert_is_on_same_device(&ids);
     assert_eq!(packed.dtype, DType::U8);
-    let target = Target::cube(&lhs.device);
-    assert_ne!(
-        target,
-        Target::Unsupported,
-        "unsupported packed expert target"
-    );
 
     let (block, block_bytes) = format_layout(format).unwrap();
     assert!(columns > 0 && columns % block == 0 && selected > 0 && selected <= experts);
@@ -1334,28 +1337,38 @@ fn launch_routed(
         );
     }
 
-    #[cfg(feature = "metal")]
-    if target == Target::Metal && !q8_activations {
-        if let Some((up, up_format)) = up {
-            return metal::routed_iq::launch_swiglu(
-                lhs, packed, up, ids, format, up_format, rows, columns, experts, shape,
-            );
-        }
-    }
-    #[cfg(feature = "metal")]
-    if cfg!(all(target_os = "macos", target_arch = "aarch64"))
-        && target == Target::Metal
-        && !q8_activations
+    let simd32 = !q8_activations
         && !portable::force()
+        && simd32::supported(&lhs.client)
+        && simd32::word_aligned(&packed, 2);
+    if simd32
+        && let Some((ref other, up_format)) = up
+        && simd32::routed_iq::can_fuse(format, up_format, rows, experts, tokens, selected)
+        && simd32::word_aligned(other, 2)
+    {
+        return simd32::routed_iq::launch_swiglu(
+            lhs,
+            packed,
+            other.clone(),
+            ids,
+            format,
+            up_format,
+            rows,
+            columns,
+            experts,
+            shape,
+        );
+    }
+    if simd32
         && up.is_none()
-        && metal::routed_iq::supports(format)
+        && simd32::routed_iq::supports(format)
         && tokens != 0
         && rows != 0
         && rows <= 4 * 65535
         && ids.meta.num_elements() <= 65535usize * 65535
-        && metal::routed_iq::enabled()
+        && simd32::routed_iq::enabled()
     {
-        return metal::routed_iq::launch(
+        return simd32::routed_iq::launch(
             lhs, packed, ids, format, rows, columns, experts, selected, expanded, shape,
         );
     }
@@ -1419,14 +1432,8 @@ fn launch(
     q8_activations: bool,
 ) -> CubeTensor {
     let embedding = matches!(operation, PackedOp::Embedding | PackedOp::TypedEmbedding);
-    let target = Target::cube(&input.device);
     input.assert_is_on_same_device(&packed);
     assert_eq!(packed.dtype, DType::U8);
-    assert_ne!(
-        target,
-        Target::Unsupported,
-        "unsupported packed projection target"
-    );
     let input = into_contiguous(input);
     let packed = into_contiguous(packed);
     let (block, block_bytes) = format_layout(format).expect("supported GGUF format");
@@ -1445,6 +1452,11 @@ fn launch(
         .try_fold(1usize, |n, &d| n.checked_mul(d))
         .expect("output size overflow");
     assert!(outputs <= u32::MAX as usize);
+    let simd32 = matches!(operation, PackedOp::Projection | PackedOp::Embedding)
+        && !portable::force()
+        && !q8_activations
+        && simd32::supported(&input.client)
+        && simd32::word_aligned(&packed, if format == 0 { 4 } else { 2 });
     let typed_plane = match &operation {
         PackedOp::Embedding | PackedOp::TypedEmbedding if typed::supports(format) => Some(1),
         PackedOp::TypedProjection { .. } | PackedOp::TrainingProjection
@@ -1453,7 +1465,9 @@ fn launch(
             typed::plane_size(&input.client)
         }
         PackedOp::Projection
-            if target == Target::Cuda && typed::supports(format) && !q8_activations =>
+            if typed::supports(format)
+                && !q8_activations
+                && !(simd32 && simd32::has_matrix(&input.client)) =>
         {
             typed::plane_size(&input.client)
         }
@@ -1473,9 +1487,8 @@ fn launch(
         );
     }
 
-    #[cfg(feature = "metal")]
-    if target == Target::Metal && !portable::force() && !q8_activations {
-        return metal::launch(
+    if simd32 && format != gguf_rs::GGMLType::Q4_0 as u32 {
+        return simd32::launch(
             input, packed, format, rows, columns, expert, shape, embedding,
         );
     }

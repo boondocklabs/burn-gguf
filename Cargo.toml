@@ -17,6 +17,7 @@ vulkan = ["burn/vulkan", "burn-cubecl/vulkan", "cubecl/vulkan"]
 chat-tui = ["dep:ratatui", "dep:crossterm", "dep:tokenizers", "dep:tracing-subscriber", "dep:hf-hub", "dep:tui-markdown", "sampling"]
 sampling = ["dep:rand"]
 turnsense-text = ["dep:tokenizers"]
+speech = ["dep:tokenizers", "dep:rustfft", "dep:hound"]
 gguf-train = ["burn/train", "burn/tui", "dep:tokenizers"]
 
 [[bin]]
@@ -37,6 +38,8 @@ required-features = ["gguf-train", "cuda"]
 ane = { git = "https://github.com/computer-graphics-tools/ane", rev = "ffcb30fe6db81e0644eb52052935845f327e28eb", optional = true }
 
 [dependencies]
+rustfft = { version = "6.4", optional = true }
+hound = { version = "3.5", optional = true }
 libloading = "0.8.9"
 anyhow = "1.0.103"
 clap = { version = "4.5", features = ["derive"] }
@@ -58,6 +61,7 @@ cubecl-environment = { git = "https://github.com/tracel-ai/cubecl", rev = "afd81
 half = "2.7.1"
 thiserror = "2.0.18"
 tracing = "0.1.44"
+serde = { version = "1", features = ["derive"] }
 serde_json = "1.0"
 minijinja = { version = "2.24", features = ["loader", "json", "fuel", "loop_controls"] }
 minijinja-contrib = { version = "2.24", features = ["pycompat"] }
@@ -71,7 +75,6 @@ rand = { version = "0.9", optional = true }
 tempfile = "3.27"
 
 [dev-dependencies]
-serde = { version = "1", features = ["derive"] }
 criterion = { version = "0.8.2", default-features = false, features = ["cargo_bench_support"] }
 tokenizers = { version = "0.22.2", default-features = false, features = ["fancy-regex"] }
 
@@ -112,3 +115,13 @@ required-features = ["chat-tui", "cuda"]
 [[example]]
 name = "north_lora"
 required-features = ["cuda"]
+
+[[example]]
+name = "transcribe"
+required-features = ["speech"]
+
+[[bench]]
+name = "transcribe-bench"
+harness = false
+test = false
+required-features = ["speech"]

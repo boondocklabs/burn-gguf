@@ -63,3 +63,143 @@ BURN_GGUF_BENCH_NORTH_IDS=/path/to/token-fixtures \
 BURN_GGUF_BENCH_PREFILL_CHUNK=1024 \
 cargo bench --locked --bench gguf -- gpu/north/inference
 ```
+
+## Transcribe 2 Nano on Metal and CUDA
+
+Use the [Cohere Nano snapshot](https://huggingface.co/CohereLabs/cohere-transcribe-2.0-nano)
+including `tests/samples.json` and `tests/audio/`. Set `nano` to that directory.
+Build the [converter](README.md#convert-safetensors-to-gguf) first.
+
+```sh
+sed 's/"matrix": "Q8_0"/"matrix": "Q4_K"/' profiles/transcribe-2-nano.json > nano-q4.json
+target/release/quantize "$nano" -o nano-q8.gguf
+target/release/quantize "$nano" --profile nano-q4.json -o nano-q4.gguf
+BURN_GGUF_BENCH_DEVICE=metal cargo bench --locked --no-default-features \
+  --features metal,speech,chat-tui --bench transcribe-bench -- \
+  "$nano/tests" nano-q8.gguf nano-q4.gguf > nano.jsonl
+python3 benches/score_transcribe.py "$nano/tests/samples.json" nano.jsonl
+```
+
+The benchmark preloads mono 16 kHz WAV samples and both GGUFs. Each clip runs
+alone with its supplied language and greedy verbatim decoding. Pass zero warms
+both models. Two timed passes alternate model order by clip and reverse it on
+the second pass. Wall time includes log-Mel preprocessing, recognition, text
+decoding and device synchronization. It excludes file reads and model loading.
+
+The scorer compares against the dataset's `reference` field. It case-folds,
+normalizes to Unicode NFC and removes punctuation. Character error rate (CER)
+also ignores whitespace. Word error rate (WER) splits on whitespace and
+excludes Japanese and Chinese. Both rates sum edit counts across clips and
+divide by the total reference length. No number or abbreviation expansion is
+applied.
+
+Set `BURN_GGUF_NANO_EXECUTION` before loading a GGUF. The default `auto`
+uses fused decoding on supported CubeCL planes and attempts graph replay.
+If capture fails, decoding continues with fused steps. Multi-frame projections
+use FP16 operands and FP32 accumulation where supported, including 16×8×16
+and 8×8×8 cooperative matrices. Use `graph` to require capture with FP32
+projections, `fused` to skip capture with FP32 projections, or `reference` for
+the original eager path. The older `BURN_GGUF_NANO_CUDA` variable remains
+a fallback. These settings leave safetensors inference unchanged.
+
+### Apple M3 Pro results
+
+Native Metal, optimized build, 28 FLEURS clips from the Nano snapshot (two
+per language, 488.4 seconds total). The earlier eager run and the new
+`auto` run used the same files. The M3 Pro supports 8×8×8 cooperative
+matrices for packed multi-frame projections.
+
+| Format | GGUF size | Eager | Auto | Auto time per pass | Speedup | CER, 14 languages | WER, 12 languages |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Q8_0 | 452.7 MiB | 13.79× | 75.88× | 6.44 s | 5.50× | 7.18% | 11.53% |
+| Q4_K | 242.0 MiB | 11.16× | 86.45× | 5.65 s | 7.75× | 7.30% | 11.39% |
+
+Throughput is measured relative to real time. Q4_K was faster in all 56
+timed pairs with `auto`. All 112 timed transcripts matched the eager outputs
+for their respective formats exactly. The two formats agreed on 21 of 28 clips after CER normalization.
+Q4_K made five more character edits and one fewer word edit per pass.
+This small sample does not establish a consistent accuracy advantage.
+
+Both formats repeated a sentence on `pt_br-1829__row_000739`, accounting for
+139 character edits each. Excluding only that clip gives 3.97% CER for Q8_0
+and 4.10% for Q4_K. The table includes all clips.
+
+### GeForce RTX 4080 results
+
+The tables below use the same 28 clips as Metal.
+
+| Mode | Decoder | Multi-frame projections | Q8_0 | Q4_K |
+| --- | --- | --- | ---: | ---: |
+| `reference` | Original eager | FP32 | 31.87× | 30.38× |
+| `fused` | Fixed cache, fused CubeCL ops | FP32 | 101.89× | 85.42× |
+| `graph` | Fused with replay | FP32 | 170.71× | 140.57× |
+| `auto` (default) | Fused with replay | FP16 tensor cores where supported | 230.78× | 268.69× |
+
+Throughput is audio seconds per wall-clock second. The first two prompt tokens
+warm the decoder. One graph is captured per clip, with a 512-slot self-attention
+cache per layer. Input token and position buffers are refreshed before replay.
+Timed runs include this setup, the full encoder and scalar readback for greedy
+decoding. The original GGUF matrices stay packed. The tensor-core path uses
+CubeCL mixed-precision matrix multiplication with FP32 accumulation. Single-token
+projections stay FP32.
+
+The default took 2.12 s for Q8_0 and 1.82 s for Q4_K per 488.4 s pass,
+7.24× and 8.85× faster than the respective reference runs. The
+two formats produced the same transcripts as their respective reference runs
+on this dataset. Mixed precision can change outputs on other recordings.
+Use `graph` to retain FP32 projections or `fused` to disable capture as well.
+
+#### Nsight Systems profile
+
+For the 10.02 s English clip `en_us-1671__row_000110`, trace the benchmark
+executable with `nsys profile --trace=cuda --sample=none --cpuctxsw=none
+--cuda-graph-trace=node --export=sqlite`. Use a manifest containing just that
+sample and `--rounds 1`. The figures below cover both formats together, starting
+at the third 513,024-byte host-to-device Mel upload (1,002 × 128 FP32 values)
+to exclude loading, autotuning and the two warm-up transcriptions.
+
+| Path | GPU kernels | Direct kernel launches | Graph launches | Sum of GPU kernel times |
+| --- | ---: | ---: | ---: | ---: |
+| Original | 29,780 | 29,780 | 0 | 154.24 ms |
+| Fused with graph replay | 11,418 | 4,046 | 78 | 122.70 ms |
+| Fused with replay and tensor cores | 11,756 | 4,384 | 78 | 50.94 ms |
+
+The fused kernel normalizes Q and K, applies Nano's split-half rotary positions
+and appends KV in one launch per decoder layer. Grouped attention reads the
+four KV heads directly. After replay reduced host dispatch, the eight largest
+packed matrix kernels still consumed about 89 ms. Switching multi-frame
+projections to CubeCL tensor cores cut total GPU time even with additional
+split-K reductions. Kernel time excludes gaps between launches. Throughput
+above was measured separately without the profiler.
+
+#### Reproducing the comparison
+
+Linux x86-64, driver 620.70.10, CUDA Toolkit 13.5, 320 W power limit.
+The pinned cudarc release supported bindings through CUDA 13.4, so this run
+selected those bindings with a process-local environment variable. To repeat
+with the same files and scoring script as above, run each mode separately.
+
+```sh
+export CUDARC_CUDA_VERSION=13040 BURN_GGUF_BENCH_DEVICE=cuda
+for mode in reference fused graph auto; do
+  BURN_GGUF_NANO_EXECUTION="$mode" \
+    cargo bench --locked --features speech --bench transcribe-bench -- \
+      "$nano/tests" nano-q8.gguf nano-q4.gguf > "nano-$mode.jsonl"
+  python3 benches/score_transcribe.py "$nano/tests/samples.json" "nano-$mode.jsonl"
+done
+```
+
+#### Original CUDA baseline
+
+These earlier measurements precede the four-mode comparison above.
+
+| Format | Timed passes (488.4 s audio each) | Mean time | Real-time multiple | CER, 14 languages | WER, 12 languages |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Q8_0 | 15.40 s, 15.03 s | 15.21 s | 32.10× | 7.18% | 11.53% |
+| Q4_K | 15.98 s, 15.78 s | 15.88 s | 30.76× | 7.30% | 11.39% |
+
+Q8_0 delivered 4.4% higher throughput and was faster in 46 of 56 timed
+pairs. The RTX 4080 processed the same clips 2.33× faster than the M3 Pro for
+Q8_0 and 2.76× faster for Q4_K. All 112 timed transcripts matched the
+corresponding Metal outputs exactly. The GGUF and audio checksums matched
+across hosts.

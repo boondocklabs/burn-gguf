@@ -8,6 +8,8 @@ pub mod llama;
 pub mod qwen;
 pub mod strategy;
 pub mod training;
+#[cfg(feature = "speech")]
+pub mod transcribe;
 pub mod turnsense;
 mod turnsense_kernels;
 
@@ -30,9 +32,20 @@ pub struct ModelInfo {
 #[cfg(feature = "kernel-bench")]
 #[doc(hidden)]
 pub mod kernel_bench {
+    use burn::tensor::Device;
+    pub fn supports_partitioned(device: &Device) -> bool {
+        crate::kernel::capabilities::client(device)
+            .as_ref()
+            .is_some_and(crate::kernel::attention::partitioned::supported)
+    }
+    pub fn supports_gqa(device: &Device, dim: usize) -> bool {
+        crate::kernel::attention::supports_gqa(device, dim)
+    }
+    pub fn supports_recurrence(device: &Device, dim: usize) -> bool {
+        crate::kernel::capabilities::row_plane(device).is_some_and(|p| dim.is_multiple_of(p))
+    }
     pub use super::qwen::qwen35::kernel::{conv, delta, rope as qwen_rope};
-    #[cfg(all(feature = "metal", target_os = "macos"))]
-    pub use crate::kernel::attention::metal::decode_attention;
+    pub use crate::kernel::attention::partitioned::decode_attention;
     pub use crate::kernel::attention::{
         cache_resize, cache_write, gqa as attention, gqa_batched as attention_batched,
         graph_attention, graph_cache_write, graph_rope, refresh_inputs, rope, topk,

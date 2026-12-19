@@ -5,7 +5,6 @@ use super::{CubeTensor, DType, Shape};
 #[cfg(feature = "vulkan")]
 pub(crate) use crate::quantized_format::gguf::tables::release_device_tables;
 pub use crate::quantized_format::gguf::tables::tables;
-#[cfg(feature = "metal")]
 pub(super) use crate::quantized_format::gguf::{
     iq4::iq4_value,
     tables::{IQ2XXS, IQ3XXS, sign_pattern},
@@ -49,7 +48,6 @@ fn fb(x: usize) -> f32 {
 fn fl(x: usize) -> f32 {
     f32::cast_from(x)
 }
-#[cfg(feature = "metal")]
 #[cube]
 pub(super) fn basic_weight(raw: &Tensor<u8>, i: usize, #[comptime] format: u32) -> f32 {
     dequantize_f32(raw, ComptimeOption::new_None(), i, format)
@@ -145,7 +143,6 @@ fn matmul(
     }
 }
 
-#[cfg(feature = "cuda")]
 #[cube]
 fn q4_block_weight(raw: &Tensor<u8>, block: usize, lane: usize) -> f32 {
     let offset = block * 18;
@@ -153,7 +150,6 @@ fn q4_block_weight(raw: &Tensor<u8>, block: usize, lane: usize) -> f32 {
     hf(raw, offset) * (fl(code) - 8.0f32)
 }
 
-#[cfg(feature = "cuda")]
 #[cube(launch_unchecked)]
 fn q4_decode_matvec(
     input: &Tensor<f32>,
@@ -180,7 +176,6 @@ fn q4_decode_matvec(
     }
 }
 
-#[cfg(feature = "cuda")]
 #[cube(launch_unchecked)]
 fn q4_mixer_inject(
     input: &Tensor<f32>,
@@ -283,7 +278,6 @@ fn matmul_block_pair_16(
     }
 }
 
-#[cfg(feature = "metal")]
 pub(super) fn compatibility(format: u32) -> bool {
     matches!(format, 16 | 18 | 22 | 29) || extra_gpu(format)
 }
@@ -378,19 +372,21 @@ pub(super) fn launch(
     if count == 0 {
         return out;
     }
-    #[cfg(feature = "cuda")]
     if !embed
         && format == gguf_rs::GGMLType::Q4_0 as u32
         && count == rows
         && expert == 0
-        && crate::target::Target::cube(&input.device) == crate::target::Target::Cuda
+        && crate::kernel::capabilities::fixed_plane(&input.client) == Some(32)
+        && crate::kernel::capabilities::workgroup(&input.client, 128, 0)
         && !force()
     {
         let mixer = cols == 10240 && matches!(rows, 4 | 320);
         let narrow = matches!(cols, 320 | 640 | 2560 | 6144)
             && (256..=10240).contains(&rows)
             && rows.is_multiple_of(4);
-        if mixer || narrow {
+        if (mixer || narrow)
+            && (rows != 4 || crate::kernel::capabilities::workgroup(&input.client, 320, cols * 4))
+        {
             unsafe {
                 let x = input.clone().into_tensor_arg();
                 let y = out.clone().into_tensor_arg();
@@ -1116,14 +1112,14 @@ pub(super) fn launch_routed(
     out
 }
 
-#[cfg(all(test, feature = "cuda"))]
+#[cfg(test)]
 mod routed_tests {
     use super::*;
 
     #[test]
-    #[ignore = "requires CUDA"]
-    fn routed_row_tiles_match_single_row_across_expert_tails_cuda() {
-        let device = burn_cubecl::CubeDevice::Cuda(Default::default());
+    #[ignore = "requires CubeCL"]
+    fn routed_row_tiles_match_single_row_across_expert_tails() {
+        let device = crate::kernel::capabilities::test_device();
         let client = device.client();
         let upload = |shape, dtype, bytes: &[u8]| {
             CubeTensor::new_contiguous(

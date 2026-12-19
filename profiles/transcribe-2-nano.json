@@ -1,0 +1,43 @@
+{
+  "required_shapes": {
+    "encoder.final_norm.weight": [
+      768
+    ],
+    "transf_decoder._decoder.final_norm.weight": [
+      1024
+    ]
+  },
+  "detect": "transf_decoder._decoder.encoder_bridge.weight",
+  "layout": "identity",
+  "matrix": "Q8_0",
+  "skip_prefixes": [
+    "aux_ctc."
+  ],
+  "skip_suffixes": [
+    ".num_batches_tracked"
+  ],
+  "flatten_suffixes": [
+    ".pointwise_conv1.weight",
+    ".pointwise_conv2.weight"
+  ],
+  "files": {
+    "tokenizer.huggingface.json": "tokenizer.json"
+  },
+  "metadata": {
+    "general.architecture": "cohere_asr_v2",
+    "general.name": "Cohere Transcribe 2 Nano",
+    "general.repo_url": "https://huggingface.co/CohereLabs/cohere-transcribe-2.0-nano",
+    "cohere_asr_v2.audio.sample_rate": 16000,
+    "cohere_asr_v2.audio.mel_bins": 128,
+    "cohere_asr_v2.audio.hop_length": 160,
+    "cohere_asr_v2.encoder.block_count": 24,
+    "cohere_asr_v2.encoder.embedding_length": 768,
+    "cohere_asr_v2.encoder.attention.head_count": 8,
+    "cohere_asr_v2.decoder.block_count": 4,
+    "cohere_asr_v2.decoder.embedding_length": 1024,
+    "cohere_asr_v2.decoder.attention.head_count": 8,
+    "cohere_asr_v2.decoder.attention.head_count_kv": 4,
+    "cohere_asr_v2.context_length": 4096,
+    "cohere_asr_v2.vocab_size": 16384
+  }
+}

@@ -9,6 +9,18 @@ use burn_cubecl::{kernel::into_contiguous, tensor::CubeTensor};
 use cubecl::prelude::{Tensor as CubeTensorView, *};
 
 const THREADS: u32 = 256;
+pub(super) fn supported(device: &burn::tensor::Device) -> bool {
+    use crate::kernel::capabilities::{client, workgroup};
+    use cubecl::ir::{ElemType, Type, UIntKind, features::AtomicUsage};
+    client(device).is_some_and(|c| {
+        let atomic = c
+            .properties()
+            .shared_atomic_type_usage(Type::atomic(ElemType::UInt(UIntKind::U32)));
+        workgroup(&c, THREADS, (256 + 2) * 4)
+            && atomic.contains(AtomicUsage::LoadStore)
+            && atomic.contains(AtomicUsage::Add)
+    })
+}
 
 pub(super) fn select(scores: BurnTensor<2>, end: usize) -> BurnTensor<1, Int> {
     BurnTensor::from_dispatch(Dispatch::flash_qsa_select(scores.into_dispatch(), end))
@@ -192,9 +204,10 @@ mod tests {
     use burn::tensor::{Device, TensorData};
 
     #[test]
-    #[ignore = "requires CUDA"]
-    fn causal_block_selection_matches_total_order_cuda() {
-        let device = Device::cuda(0);
+    #[ignore = "requires CubeCL with shared u32 atomics"]
+    fn causal_block_selection_matches_total_order() {
+        let device = Device::default();
+        assert!(supported(&device));
         for (rows, position) in [(5, 2051usize), (32, 32736)] {
             let columns = (position + rows) / 4;
             let mut data = Vec::with_capacity(rows * columns);

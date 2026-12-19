@@ -2,7 +2,9 @@
 use super::Qwen2;
 use crate::model::adapter_checkpoint;
 use crate::{
-    model::training::{Lora, LoraConfig, LoraGradients, LoraStep, LoraTrainable, ensure_cuda},
+    model::training::{
+        Lora, LoraConfig, LoraGradients, LoraStep, LoraTrainable, ensure_training_device,
+    },
     packed::PackedWeight,
 };
 use anyhow::{Context, Result, ensure};
@@ -53,7 +55,7 @@ impl Qwen2 {
         Ok(())
     }
     fn ensure_lora_device(&self, device: &Device) -> Result<()> {
-        ensure_cuda(device)?;
+        ensure_training_device(device)?;
         ensure!(
             self.norm.gamma.val().device().without_autodiff() == device.clone().without_autodiff(),
             "LoRA adapters and base model must use the same device"
@@ -327,15 +329,15 @@ impl LoraTrainable for Qwen2 {
     }
 }
 
-#[cfg(all(test, feature = "cuda"))]
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::GgufLoader;
     use burn::tensor::{Int, TensorData};
     #[test]
-    #[ignore = "requires CUDA and QWEN_GGUF model path"]
+    #[ignore = "requires CubeCL and QWEN_GGUF model path"]
     fn qwen_lora_microbatch_vjp_parity() -> Result<()> {
-        let device = Device::cuda(0).autodiff();
+        let device = Device::default().autodiff();
         let loader = GgufLoader::open(&std::env::var("QWEN_GGUF")?)?;
         let cfg = super::super::Qwen2Config::from_gguf(&loader)?;
         let mut model = Qwen2::load(&loader, cfg.clone(), &device)?;
@@ -415,10 +417,10 @@ mod tests {
         h.slice([0..1, 6..7, 0..16]).square().mean()
     }
     #[test]
-    #[ignore = "requires CUDA and QWEN_GGUF model path"]
+    #[ignore = "requires CubeCL and QWEN_GGUF model path"]
     fn qwen_lora_gradients_freeze_and_checkpoint() -> Result<()> {
         let path = std::env::var("QWEN_GGUF")?;
-        let device = Device::cuda(0).autodiff();
+        let device = Device::default().autodiff();
         let loader = GgufLoader::open(&path)?;
         let cfg = super::super::Qwen2Config::from_gguf(&loader)?;
         let mut model = Qwen2::load(&loader, cfg.clone(), &device)?;

@@ -6,6 +6,7 @@ use cubecl::prelude::*;
 mod activation;
 pub mod attention;
 pub(crate) mod block_matvec;
+pub(crate) mod capabilities;
 pub(crate) mod expert_routes;
 pub(crate) mod fp8;
 mod gather;
@@ -30,7 +31,7 @@ pub use tensor_core::{
     supports_shared_matmul_tensor_core,
 };
 
-#[cfg(all(test, feature = "cuda"))]
+#[cfg(test)]
 mod packed_tests;
 
 /// Multiply an activation input `[tokens, columns]` by the transpose of packed

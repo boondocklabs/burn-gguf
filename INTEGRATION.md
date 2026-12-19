@@ -19,7 +19,16 @@ burn-dispatch = { path = "../burn-gguf/vendor/burn-dispatch" }
 
 Adjust paths relative to the manifest that contains them. Use the Burn types
 re-exported by `burn_gguf::burn` to work with the same Burn revision as the
-library. The default feature selects CUDA.
+library. The default feature selects CUDA. For native Metal, set
+`default-features = false, features = ["metal"]` on the dependency and use
+`Device::metal()` in the example below.
+
+Cargo features select the available runtimes. Shared CubeCL kernels check
+the active device's plane operations, workgroup limits, shared memory and
+supported matrix tiles at runtime. For example, partitioned attention needs
+32-lane planes and an FP16 cache. Other devices use the ordinary attention
+path. Use `PackedWeight::supports_gradients(&device)` to check packed
+training support before enabling gradients.
 
 For a new project, start with `cp ../burn-gguf/Cargo.lock Cargo.lock` to reuse
 the tested dependency versions. Cargo updates the lockfile for your project on

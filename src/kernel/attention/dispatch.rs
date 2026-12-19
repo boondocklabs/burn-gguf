@@ -1,4 +1,5 @@
 //! Burn dispatch for shared CubeCL attention, rotary embeddings, and KV caches.
+use crate::kernel::capabilities::{client as attention_client, fixed_plane};
 use burn::{
     backend::{
         Dispatch, backend_extension,
@@ -14,8 +15,7 @@ use burn_cubecl::{
 };
 use cubecl::{
     CubeCount, CubeDim, calculate_cube_count_elemwise,
-    client::Client,
-    ir::{FloatKind, UIntKind, features::Plane},
+    ir::{FloatKind, UIntKind},
     prelude::TensorArg,
     tile::{launch::CopyEngine, stage::Pipelining},
 };
@@ -127,7 +127,6 @@ pub fn attention(
 
 /// Flash-Next sparse attention over chronological IDs of four-token KV blocks.
 /// A batch contains one sequence. The row's unfinished causal block is implicit.
-#[cfg(feature = "cuda")]
 pub(crate) fn qsa_indexed(
     q: Tensor<3>,
     k: Tensor<4>,
@@ -163,13 +162,6 @@ pub(crate) fn turnsense_causal(q: Tensor<3>, k: Tensor<3>, v: Tensor<3>) -> Tens
         0,
         keys,
     )
-}
-
-fn attention_client(device: &burn::tensor::Device) -> Option<Client> {
-    match device.clone().without_autodiff().as_dispatch() {
-        burn::backend::DispatchDevice::Cube(cube) => Some(cube.client()),
-        _ => None,
-    }
 }
 
 pub(crate) fn supports_gqa(device: &burn::tensor::Device, dim: usize) -> bool {
@@ -502,7 +494,6 @@ trait AttentionBackend: burn::backend::Backend {
         window: usize,
         keys: usize,
     ) -> FloatTensor<Self>;
-    #[cfg(feature = "cuda")]
     #[fusion(dtype = q, shape = q)]
     fn flash_indexed_gqa(
         q: FloatTensor<Self>,
@@ -717,7 +708,6 @@ impl AttentionBackend for CubeBackend {
             q, k, v, heads, kv, dim, position, key_start, window, keys, None, None, false,
         )
     }
-    #[cfg(feature = "cuda")]
     fn flash_indexed_gqa(
         q: CubeTensor,
         k: CubeTensor,
@@ -908,16 +898,6 @@ fn empty(input: &CubeTensor, shape: burn::tensor::Shape, dtype: DType) -> CubeTe
         handle,
         dtype,
     )
-}
-
-fn fixed_plane(client: &Client) -> Option<usize> {
-    let properties = client.properties();
-    let hw = &properties.hardware;
-    let plane = hw.plane_size_max as usize;
-    (plane > 0
-        && hw.plane_size_min as usize == plane
-        && properties.features.plane.contains(Plane::Ops))
-    .then_some(plane)
 }
 
 fn positions_arg(positions: Option<CubeTensor>) -> Option<TensorArg> {

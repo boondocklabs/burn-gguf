@@ -92,7 +92,7 @@ fn activation(tokens: usize, cols: usize, device: &Device) -> Tensor<2> {
     )
 }
 
-pub(super) fn bench(c: &mut Criterion, device: &Device, cuda: bool) {
+pub(super) fn bench(c: &mut Criterion, device: &Device) {
     let (rows, cols, experts, routes, top_k) = (96usize, 512, 5, 16, 3);
     let x1 = activation(1, cols, device);
     let x32 = activation(32, cols, device);
@@ -164,7 +164,7 @@ pub(super) fn bench(c: &mut Criterion, device: &Device, cuda: bool) {
         measure_projection(&mut group, device, "routed_swiglu", 1, || {
             experts_w.routed_swiglu(&experts_w, x1.clone(), single_ids.clone())
         });
-        if cuda {
+        if PackedWeight::supports_gradients(device) {
             if matches!(format, 8 | 12 | 13 | 14 | 16 | 18 | 22 | 23 | 29) {
                 let q8 = w.clone().with_q8_activations(true);
                 measure_projection(&mut group, device, "projection_q8_activations", 32, || {

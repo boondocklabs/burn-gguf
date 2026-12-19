@@ -16,7 +16,6 @@ pub(super) fn rms_norm(x: BurnTensor<3>, norm: &RmsNorm) -> BurnTensor<3> {
     ))
 }
 
-#[cfg(feature = "cuda")]
 pub(super) fn rms_norm_matrix(
     x: BurnTensor<2>,
     weight: BurnTensor<2>,
@@ -243,7 +242,7 @@ impl TurnSenseBackend for CubeBackend {
         assert_eq!((x.dtype, weight.dtype), (DType::F32, DType::F32));
         let out = empty_like(&x, shape.clone(), DType::F32);
         let plane = x.client.properties().hardware.plane_size_max as usize;
-        assert!(matches!(plane, 16 | 32));
+        assert!(matches!(plane, 16 | 32 | 64));
         unsafe {
             rms_norm_rows::launch_unchecked(
                 &x.client,
@@ -282,7 +281,7 @@ impl TurnSenseBackend for CubeBackend {
         let sum = empty_like(&residual, shape.clone(), DType::F32);
         let normalized = empty_like(&residual, shape.clone(), DType::F32);
         let plane = residual.client.properties().hardware.plane_size_max as usize;
-        assert!(matches!(plane, 16 | 32));
+        assert!(matches!(plane, 16 | 32 | 64));
         unsafe {
             add_rms_norm_rows::launch_unchecked(
                 &residual.client,
