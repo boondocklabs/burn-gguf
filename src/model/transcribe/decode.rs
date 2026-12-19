@@ -12,6 +12,11 @@ use burn::{
     tensor::{Int, IntDType},
 };
 
+mod feedback;
+
+// Bound the extra work after EOS while amortizing host readbacks.
+const REPLAY_BATCH: usize = 4;
+
 struct Cache {
     audio: Pair,
     history: Pair,
@@ -43,7 +48,7 @@ pub(in crate::model::transcribe) fn decode(
     let phases = Tensor::cat(vec![cos.reshape([LIMIT, 64]), sin.reshape([LIMIT, 64])], 1);
     let mut token = Tensor::<2, Int>::from_data([[0i32]], device).cast(IntDType::I32);
     let mut position = Tensor::<1, Int>::from_data([0i32], device).cast(IntDType::I32);
-    let mut captured = None;
+
     let mut generated = Vec::new();
     let mut id = prompt[0];
     let graphs = model.execution != super::super::Execution::Fused;
@@ -91,8 +96,52 @@ pub(in crate::model::transcribe) fn decode(
         };
         // Let the first two real tokens compile and tune the identical step.
         if graphs && pos == 2 {
-            match capture_step(device, step) {
-                Ok(recording) => captured = Some(recording),
+            let mut ids = [0i32; LIMIT];
+            for (slot, &value) in ids.iter_mut().zip(prompt) {
+                *slot = value as i32;
+            }
+            let history = Tensor::<1, Int>::from_data(ids, device).cast(IntDType::I32);
+            let recorded = capture_step(device, || {
+                feedback::advance(
+                    step().cast(IntDType::I32),
+                    token.clone(),
+                    position.clone(),
+                    history.clone(),
+                    prompt.len(),
+                )
+            });
+            // Planning runs can advance the state. Restore the first captured
+            // input. Subsequent causal steps overwrite any speculative KV rows.
+            let _ = attention::refresh_inputs(token.clone(), position.clone(), id, pos);
+            match recorded {
+                Ok((graph, output)) => {
+                    let mut start = pos + 1;
+                    while start < LIMIT {
+                        let end = (start + REPLAY_BATCH).min(LIMIT);
+                        for _ in start..end {
+                            // The graph and its clip-local buffers stay alive on
+                            // this stream until the read below drains the batch.
+                            if let Err(error) =
+                                unsafe { Dispatch::graph_replay(device.as_dispatch(), &graph) }
+                            {
+                                // Earlier replays in this batch may still be in flight.
+                                let _ = device.sync();
+                                return Err(error.into());
+                            }
+                        }
+                        let data = output.clone().into_data();
+                        for &value in
+                            &data.as_slice::<i32>()?[start.max(prompt.len()).min(end)..end]
+                        {
+                            if value == 3 {
+                                return Ok(generated);
+                            }
+                            generated.push(value as u32);
+                        }
+                        start = end;
+                    }
+                    return Ok(generated);
+                }
                 Err(error) if model.execution == super::super::Execution::Graph => {
                     return Err(error);
                 }
@@ -101,18 +150,7 @@ pub(in crate::model::transcribe) fn decode(
                 }
             }
         }
-        let output = if let Some((graph, output)) = &captured {
-            // Safety: all captured buffers are private to this clip. The model,
-            // phases and caches outlive the graph. Each scalar read drains the
-            // stream before the next input refresh or the graph's destruction.
-            unsafe {
-                Dispatch::graph_replay(device.as_dispatch(), graph)?;
-            }
-            output.clone()
-        } else {
-            step()
-        };
-        let next: i64 = output.into_scalar();
+        let next: i64 = step().into_scalar();
         if let Some(&forced) = prompt.get(pos + 1) {
             id = forced;
             continue;

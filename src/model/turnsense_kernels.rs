@@ -255,6 +255,14 @@ impl TurnSenseBackend for CubeBackend {
                 rows,
                 width / 4,
                 weight_per_row,
+                if rows == 1
+                    && width == 1024
+                    && x.client.properties().hardware.plane_size_min as usize == plane
+                {
+                    width / 4 / plane
+                } else {
+                    0
+                },
             );
         }
         out
@@ -453,6 +461,7 @@ fn rms_norm_rows(
     #[comptime] rows: usize,
     #[comptime] width4: usize,
     #[comptime] weight_per_row: bool,
+    #[comptime] chunks: usize,
 ) {
     let plane = PLANE_DIM as usize;
     let row = CUBE_POS_X as usize * (128 / plane) + UNIT_POS_X as usize / plane;
@@ -461,6 +470,24 @@ fn rms_norm_rows(
     }
     let lane = UNIT_POS_PLANE as usize;
     let mut squares = Vector::<f32, Const<4>>::new(0.0);
+    // A single decoder row has little work to hide the second load.
+    // Keep its values in registers across the plane reduction.
+    if comptime!(chunks > 0) {
+        let mut values = Array::<Vector<f32, Const<4>>>::new(chunks);
+        #[unroll]
+        for j in 0..chunks {
+            let value = x[lane + j * plane];
+            values[j] = value;
+            squares += value * value;
+        }
+        let scale = Vector::<f32, Const<4>>::new(rms_scale(squares, epsilon, width4));
+        #[unroll]
+        for j in 0..chunks {
+            let i = lane + j * plane;
+            out[i] = (values[j] * scale) * weight[i];
+        }
+        return;
+    }
     let mut i = lane;
     while i < width4 {
         let value = x[row * width4 + i];

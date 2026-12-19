@@ -124,6 +124,38 @@ Both formats repeated a sentence on `pt_br-1829__row_000739`, accounting for
 139 character edits each. Excluding only that clip gives 3.97% CER for Q8_0
 and 4.10% for Q4_K. The table includes all clips.
 
+### Decoder replay and single-row RMSNorm
+
+Starting from `b658368`, we tested two more changes in `auto` with the same
+28 clips, a warm-up and two timed passes per run. Each GPU ran one build
+at a time. The last column gives the range of two runs with both changes.
+All timed transcripts matched the baseline for their format.
+
+| GPU | Format | Baseline | RMSNorm alone | RMSNorm and four-step replay |
+| --- | --- | ---: | ---: | ---: |
+| RTX 4090 | Q8_0 | 325.79× | 335.70× | 347.09–350.70× |
+| RTX 4090 | Q4_K | 353.73× | 358.63× | 368.68–368.69× |
+| RTX 4080 | Q8_0 | 287.02× | 299.67× | 296.73–297.97× |
+| RTX 4080 | Q4_K | 326.30× | 334.48× | 327.16–328.07× |
+
+For a single 1,024-element row, CubeCL keeps the input values in registers
+across the RMSNorm reduction. With just this change, summed RMSNorm time
+on the English clip across both formats fell from 4.69 to 2.97 ms on the
+4090 and from 4.41 to 2.78 ms on the 4080.
+
+A CubeCL kernel feeds the next token and position into the next graph
+replay. The host checks for EOS every four steps and discards up to three
+extra predictions. CUPTI recorded 10 history reads per format on the English
+clip instead of 39 scalar reads during replay, plus two unchanged eager
+reads. Each history read transfers 2 KiB. The tradeoff favored the 4090.
+The 4080 was fastest with RMSNorm alone, and its combined Q4_K gain over
+baseline was below 1%. An eight-step replay experiment without the RMSNorm
+change yielded no consistent improvement.
+
+The combined build also ran on the M3 Pro at 83.30× for Q8_0 and 93.06×
+for Q4_K. All 112 timed outputs matched the earlier Metal run. This was
+a separate validation run without a paired Metal baseline.
+
 ### Matched RTX 4080 and 4090 profile
 
 Both hosts ran `auto` at `6b17e76` and then the same CubeCL changes on top
