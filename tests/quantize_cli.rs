@@ -1,8 +1,5 @@
 use burn_gguf::GgufLoader;
-use gguf_rs::{
-    GGMLType,
-    writer::{GGUFWriter, TensorInfo},
-};
+use gguf_rs::GGMLType;
 use safetensors::tensor::{Dtype, TensorView, serialize};
 use std::{fs, process::Command};
 
@@ -10,58 +7,43 @@ use std::{fs, process::Command};
 fn quantize_writes_readable_north_gguf() -> anyhow::Result<()> {
     let directory = tempfile::tempdir()?;
     let root = directory.path();
-    let template = root.join("template.gguf");
     let output = root.join("north.gguf");
     let tensors = [
-        ("output_norm.weight", vec![32], GGMLType::F32),
+        ("output_norm.weight", vec![2048], GGMLType::F32),
         ("token_embd.weight", vec![32, 1], GGMLType::Q8_0),
         (
-            "blk.0.ffn_gate_exps.weight",
-            vec![256, 1, 1],
+            "blk.1.ffn_gate_exps.weight",
+            vec![256, 1, 128],
             GGMLType::Q2_K,
         ),
     ];
-    let mut writer = GGUFWriter::new(&template, 3)?;
-    writer.add_metadata("general.architecture", "cohere2moe");
-    writer.add_metadata("tokenizer.chat_template", "old");
-    for (name, shape, _) in &tensors {
-        writer.add_tensor(TensorInfo {
-            name: (*name).into(),
-            shape: shape.clone(),
-            dtype: GGMLType::F32 as u32,
-        });
-    }
-    writer.write()?;
-    for (i, (_, shape, _)) in tensors.iter().enumerate() {
-        writer.write_tensor_data(i, &vec![0; 4 * shape.iter().product::<u64>() as usize])?;
-    }
-    writer.finalize()?;
-
     let floats = |len| {
         (0..len)
             .flat_map(|i| (if i % 2 == 0 { -1.0_f32 } else { 1.0_f32 }).to_le_bytes())
             .collect::<Vec<_>>()
     };
-    let norm = half::bf16::from_f32(1.0).to_le_bytes().repeat(32);
+    let norm = half::bf16::from_f32(1.0).to_le_bytes().repeat(2048);
     let embedding = floats(32);
     let expert = floats(256);
-    let inputs = [
+    let mut inputs = vec![
         (
-            "model.norm.weight",
-            TensorView::new(Dtype::BF16, vec![32], &norm)?,
+            "model.norm.weight".to_owned(),
+            TensorView::new(Dtype::BF16, vec![2048], &norm)?,
         ),
         (
-            "model.embed_tokens.weight",
+            "model.embed_tokens.weight".to_owned(),
             TensorView::new(Dtype::F32, vec![1, 32], &embedding)?,
         ),
-        (
-            "model.layers.0.mlp.experts.0.gate_proj.weight",
-            TensorView::new(Dtype::F32, vec![1, 256], &expert)?,
-        ),
     ];
+    for i in 0..128 {
+        inputs.push((
+            format!("model.layers.1.mlp.experts.{i}.gate_proj.weight"),
+            TensorView::new(Dtype::F32, vec![1, 256], &expert)?,
+        ));
+    }
     let weight_map = inputs
         .iter()
-        .map(|(name, _)| (*name, "model.safetensors"))
+        .map(|(name, _)| (name, "model.safetensors"))
         .collect::<std::collections::BTreeMap<_, _>>();
     fs::write(
         root.join("model.safetensors.index.json"),
@@ -72,8 +54,6 @@ fn quantize_writes_readable_north_gguf() -> anyhow::Result<()> {
 
     let result = Command::new(env!("CARGO_BIN_EXE_quantize"))
         .arg(root)
-        .arg("--metadata")
-        .arg(&template)
         .arg("--output")
         .arg(&output)
         .output()?;
@@ -83,6 +63,7 @@ fn quantize_writes_readable_north_gguf() -> anyhow::Result<()> {
         String::from_utf8_lossy(&result.stderr)
     );
     let loader = GgufLoader::open(output.to_str().unwrap())?;
+    burn_gguf::model::cohere::NorthConfig::from_gguf(&loader)?;
     let model = loader.model();
     assert_eq!(model.model_family(), "cohere2moe");
     assert_eq!(
@@ -100,7 +81,7 @@ fn quantize_writes_readable_north_gguf() -> anyhow::Result<()> {
         assert_eq!(tensor.offset % 32, 0);
     }
     let q2 = loader
-        .tensor("blk.0.ffn_gate_exps.weight")?
+        .tensor("blk.1.ffn_gate_exps.weight")?
         .try_to_vec::<f32>()?;
     assert!(q2.iter().enumerate().all(|(i, &value)| {
         let expected = if i % 2 == 0 { -1.0 } else { 1.0 };
@@ -117,7 +98,102 @@ fn quantize_writes_readable_north_gguf() -> anyhow::Result<()> {
     );
     assert_eq!(
         loader.tensor("output_norm.weight")?.try_to_vec::<f32>()?,
-        vec![1.0; 32]
+        vec![1.0; 2048]
     );
+    Ok(())
+}
+
+#[test]
+fn nano_profiles_and_single_file_conversion() -> anyhow::Result<()> {
+    let bin = env!("CARGO_BIN_EXE_quantize");
+    let list = Command::new(bin).arg("--list-profiles").output()?;
+    assert!(list.status.success());
+    let names = String::from_utf8(list.stdout)?;
+    assert!(names.lines().any(|s| s == "north-mini-code"));
+    assert!(names.lines().any(|s| s == "transcribe-2-nano"));
+    let dir = tempfile::tempdir()?;
+    let root = dir.path();
+    let matrix = "transf_decoder._decoder.encoder_bridge.weight";
+    let point = "encoder.layers.0.conv.pointwise_conv1.weight";
+    let data = 1f32.to_le_bytes().repeat(256);
+    let norm = vec![0; 4096];
+    let inputs = [
+        (
+            "encoder.final_norm.weight",
+            TensorView::new(Dtype::F32, vec![768], &norm[..3072])?,
+        ),
+        (
+            "transf_decoder._decoder.final_norm.weight",
+            TensorView::new(Dtype::F32, vec![1024], &norm)?,
+        ),
+        (matrix, TensorView::new(Dtype::F32, vec![1, 256], &data)?),
+        (point, TensorView::new(Dtype::F32, vec![1, 256, 1], &data)?),
+        (
+            "aux_ctc.head.bias",
+            TensorView::new(Dtype::F32, vec![256], &data)?,
+        ),
+        (
+            "conv.num_batches_tracked",
+            TensorView::new(Dtype::I64, vec![], &[0; 8])?,
+        ),
+    ];
+    fs::write(root.join("model.safetensors"), serialize(inputs, None)?)?;
+    fs::write(root.join("tokenizer.json"), "{}")?;
+    let mut profile: serde_json::Value =
+        serde_json::from_str(include_str!("../profiles/transcribe-2-nano.json"))?;
+    profile["matrix"] = "Q4_K".into();
+    profile["metadata"]["general.name"] = "custom".into();
+    fs::write(root.join("custom.json"), serde_json::to_vec(&profile)?)?;
+    for (id, kind) in [
+        ("", GGMLType::Q8_0),
+        ("transcribe-2-nano", GGMLType::Q8_0),
+        ("custom.json", GGMLType::Q4_K),
+    ] {
+        let output = root.join(format!("{id}.gguf"));
+        let mut cmd = Command::new(bin);
+        cmd.current_dir(root).arg(root).arg("-o").arg(&output);
+        if !id.is_empty() {
+            cmd.arg("--profile").arg(id);
+        }
+        let result = cmd.output()?;
+        assert!(
+            result.status.success(),
+            "{}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+        let loader = GgufLoader::open(output.to_str().unwrap())?;
+        assert_eq!(loader.model().model_family(), "cohere_asr_v2");
+        assert_eq!(loader.model().tensors().len(), 4);
+        let meta = loader.model().metadata();
+        assert_eq!(
+            meta.get("tokenizer.huggingface.json").unwrap().as_str(),
+            Some("{}")
+        );
+        if id == "custom.json" {
+            assert_eq!(meta.get("general.name").unwrap().as_str(), Some("custom"));
+        }
+        let dtype = kind as u32;
+        for name in [matrix, point] {
+            let info = loader.tensor_info(name)?;
+            assert_eq!(info.kind, dtype);
+            assert_eq!(info.shape, [256, 1]);
+        }
+        assert!(!cmd.output()?.status.success());
+    }
+    profile["required_shapes"]["encoder.final_norm.weight"] = serde_json::json!([1536]);
+    fs::write(root.join("bad.json"), serde_json::to_vec(&profile)?)?;
+    let bad = root.join("bad.gguf");
+    let result = Command::new(bin)
+        .arg(root)
+        .arg("--profile")
+        .arg(root.join("bad.json"))
+        .arg("-o")
+        .arg(&bad)
+        .output()?;
+    assert!(!result.status.success());
+    assert!(
+        String::from_utf8_lossy(&result.stderr).contains("incompatible encoder.final_norm.weight")
+    );
+    assert!(!bad.exists());
     Ok(())
 }

@@ -1,4 +1,4 @@
-//! Cohere Transcribe 2 Nano greedy speech recognition with the original BF16 safetensors.
+//! Cohere Transcribe 2 Nano greedy speech recognition with packed GGUF or BF16 safetensors.
 mod encoder;
 mod features;
 mod layers;
@@ -19,7 +19,8 @@ pub struct TranscribeNano {
     features: Features,
     encoder: Encoder,
     bridge: Linear,
-    embedding: Tensor<2>,
+    embedding: Linear,
+    device: Device,
     layers: Vec<DecoderLayer>,
     norm: Norm,
     tokenizer: Tokenizer,
@@ -85,18 +86,67 @@ fn prompt(tokenizer: &Tokenizer, language: Option<&str>, mode: TranscriptMode) -
 }
 
 impl TranscribeNano {
-    /// Load model.safetensors and tokenizer.json from CohereLabs/cohere-transcribe-2.0-nano.
-    pub fn load(dir: impl AsRef<Path>, device: &Device) -> Result<Self> {
-        let dir = dir.as_ref();
+    /// Load a self-contained Nano GGUF or a directory of original model files.
+    pub fn load(path: impl AsRef<Path>, device: &Device) -> Result<Self> {
+        let dir = path.as_ref();
+        if dir.is_file() {
+            return Self::from_gguf(
+                &crate::GgufLoader::open(dir.to_str().context("non-UTF8 GGUF path")?)?,
+                device,
+            );
+        }
         let tokenizer =
             Tokenizer::from_file(dir.join("tokenizer.json")).map_err(anyhow::Error::from_boxed)?;
+        let data = std::fs::read(dir.join("model.safetensors"))?;
+        Self::build(
+            Weights(Source::Safe(SafeTensors::deserialize(&data)?), device),
+            tokenizer,
+        )
+    }
+
+    pub fn from_gguf(loader: &crate::GgufLoader, device: &Device) -> Result<Self> {
+        let meta = loader.model().metadata();
+        ensure!(
+            loader.model().model_family() == "cohere_asr_v2",
+            "expected cohere_asr_v2 GGUF"
+        );
+        for (key, value) in [
+            ("audio.sample_rate", 16000),
+            ("audio.hop_length", 160),
+            ("audio.mel_bins", 128),
+            ("encoder.block_count", 24),
+            ("encoder.embedding_length", 768),
+            ("encoder.attention.head_count", 8),
+            ("decoder.block_count", 4),
+            ("decoder.embedding_length", 1024),
+            ("decoder.attention.head_count", 8),
+            ("decoder.attention.head_count_kv", 4),
+            ("vocab_size", 16384),
+            ("context_length", 4096),
+        ] {
+            ensure!(
+                meta.get(&format!("cohere_asr_v2.{key}"))
+                    .and_then(|x| x.as_u64())
+                    == Some(value),
+                "missing or incompatible Nano metadata {key}"
+            );
+        }
+        let json = meta
+            .get("tokenizer.huggingface.json")
+            .and_then(|x| x.as_str())
+            .context("missing Nano tokenizer")?;
+        let tokenizer =
+            Tokenizer::from_bytes(json.as_bytes()).map_err(anyhow::Error::from_boxed)?;
+        Self::build(Weights(Source::Gguf(loader), device), tokenizer)
+    }
+
+    fn build(w: Weights, tokenizer: Tokenizer) -> Result<Self> {
         ensure!(
             prompt(&tokenizer, Some("en"), TranscriptMode::Verbatim)? == [13764, 7, 4, 5, 221, 62]
                 && tokenizer.token_to_id("<|endoftext|>") == Some(3),
             "incompatible Nano tokenizer"
         );
-        let data = std::fs::read(dir.join("model.safetensors"))?;
-        let w = Weights(SafeTensors::deserialize(&data)?, device);
+
         Ok(Self {
             features: Features {
                 window: w.values("preprocessor.featurizer.window", &[400])?,
@@ -104,9 +154,12 @@ impl TranscribeNano {
             },
             encoder: Encoder::load(&w)?,
             bridge: w.linear(&format!("{DECODER}.encoder_bridge"), 768, 1024, false)?,
-            embedding: w.get(
-                &format!("{DECODER}.embedding.token_embedding.weight"),
-                [16384, 1024],
+            device: w.1.clone(),
+            embedding: w.linear(
+                &format!("{DECODER}.embedding.token_embedding"),
+                1024,
+                16384,
+                false,
             )?,
             layers: (0..4)
                 .map(|i| DecoderLayer::load(&w, i))
@@ -126,7 +179,7 @@ impl TranscribeNano {
     ) -> Result<String> {
         let prompt = prompt(&self.tokenizer, language, mode)?;
         let features = self.features.extract(pcm)?;
-        let device = self.embedding.device();
+        let device = self.device.clone();
         let frames = features.len() / 128;
         let mel = Tensor::from_data(TensorData::new(features, [frames, 128]), &device);
         let audio = self.bridge.apply(self.encoder.apply(mel));
@@ -142,8 +195,7 @@ impl TranscribeNano {
         let mut token = prompt[0];
         for pos in 0..511 {
             let tables = rope_tables(pos, 1, 128, 10000., &device);
-            let row = token as usize;
-            let mut x = self.embedding.clone().slice([row..row + 1, 0..1024]);
+            let mut x = self.embedding.embedding(token, &device)?;
             for (layer, cache) in self.layers.iter().zip(&mut caches) {
                 x = layer.step(x, &tables, cache);
             }
@@ -151,10 +203,7 @@ impl TranscribeNano {
                 token = next;
                 continue;
             }
-            let logits = self
-                .norm
-                .apply(x)
-                .matmul(self.embedding.clone().transpose());
+            let logits = self.embedding.apply(self.norm.apply(x));
             let next: i64 = logits.argmax(1).into_scalar();
             if next == 3 {
                 break;
@@ -237,7 +286,10 @@ mod tests {
             .samples::<i16>()
             .map(|x| x.map(|v| v as f32 / 32768.))
             .collect::<Result<Vec<_>, _>>()?;
-        let model = TranscribeNano::load(root, &Device::default())?;
+        let path = std::env::var_os("TRANSCRIBE_NANO_GGUF")
+            .map(std::path::PathBuf::from)
+            .unwrap_or(root);
+        let model = TranscribeNano::load(path, &Device::default())?;
         for (key, mode) in [
             ("verbatim", TranscriptMode::Verbatim),
             ("clean", TranscriptMode::Clean),

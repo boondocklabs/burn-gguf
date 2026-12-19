@@ -8,7 +8,7 @@ Model weights stay in their packed GGUF format. The library provides
 [GGUF quantization formats](src/quantized_format/gguf) such as Q4_K and Q6_K.
 
 The library includes [model implementations](src/model) for North Mini Code,
-Llama, Qwen3, and Qwen3.5 inference, plus LoRA training for North Mini Code and
+Llama, Qwen3, Qwen3.5, and Cohere Transcribe 2 Nano inference, plus LoRA training for North Mini Code and
 Qwen2. North Mini Code is the reference model for the chat and training
 workflows. Both use your own GGUF and tokenizer files.
 
@@ -23,18 +23,36 @@ See the [benchmark setup and full results](BENCHMARKS.md#north-mini-code-on-rtx-
 
 ## Examples
 
+### Convert safetensors to GGUF
+
+The `quantize` binary selects a [JSON profile](profiles/) from the checkpoint's
+tensor names. It reads either `model.safetensors` or a sharded checkpoint with
+`model.safetensors.index.json`. Choose a new output path for each conversion.
+
+```sh
+cargo build --locked --release --no-default-features --features metal --bin quantize
+target/release/quantize --list-profiles
+target/release/quantize /path/to/nano -o nano.gguf
+target/release/quantize /path/to/north --profile north-mini-code -o north.gguf
+```
+
+For a CUDA build, omit `--no-default-features --features metal`. Conversion runs
+on the CPU. To customize quantization or metadata, copy a profile and pass its
+path with `--profile ./custom.json`.
+
 ### Transcribe speech with Cohere Transcribe 2 Nano
 
 Enable `speech` to use [TranscribeNano](src/model/transcribe/mod.rs) with
 [the original checkpoint](https://huggingface.co/CohereLabs/cohere-transcribe-2.0-nano).
-Place `model.safetensors` and `tokenizer.json` in the same directory. The loader
-expands BF16 weights to FP32 on the Burn device. This path does not use GGUF.
+Place `model.safetensors` and `tokenizer.json` in the same directory for conversion.
+The resulting GGUF embeds the tokenizer and keeps linear and embedding weights
+packed on the device. The example also accepts the original checkpoint directory.
 
 For a mono 16-bit PCM WAV at 16 kHz (20 ms to 35 seconds), run on Metal with
 
 ```sh
 cargo run --locked --release --no-default-features --features metal,speech \
-  --example transcribe -- /path/to/nano clip.wav --language en
+  --example transcribe -- nano.gguf clip.wav --language en
 ```
 
 For CUDA, replace `--no-default-features --features metal,speech` with

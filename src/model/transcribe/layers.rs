@@ -3,10 +3,26 @@ use anyhow::{Result, ensure};
 use burn::tensor::{Device, Tensor, TensorData, activation};
 use safetensors::{Dtype, SafeTensors};
 
-pub(super) struct Weights<'a>(pub SafeTensors<'a>, pub &'a Device);
+use crate::{GgufLoader, PackedWeight};
+
+pub(super) enum Source<'a> {
+    Safe(SafeTensors<'a>),
+    Gguf(&'a GgufLoader),
+}
+pub(super) struct Weights<'a>(pub Source<'a>, pub &'a Device);
 impl Weights<'_> {
     pub fn values(&self, name: &str, shape: &[usize]) -> Result<Vec<f32>> {
-        let t = self.0.tensor(name)?;
+        let t = match &self.0 {
+            Source::Safe(t) => t.tensor(name)?,
+            Source::Gguf(loader) => {
+                let data = loader.tensor(name)?;
+                ensure!(
+                    data.shape().as_slice() == shape,
+                    "expected {name} with shape {shape:?}"
+                );
+                return Ok(data.try_to_vec::<f32>()?);
+            }
+        };
         ensure!(
             t.shape() == shape && t.dtype() == Dtype::BF16,
             "expected BF16 {name} with shape {shape:?}"
@@ -26,15 +42,27 @@ impl Weights<'_> {
         Ok(Norm(self.get(&format!("{name}.weight"), [size])?))
     }
     pub fn linear(&self, name: &str, input: usize, output: usize, bias: bool) -> Result<Linear> {
-        let shape = if name.contains(".pointwise_conv") {
-            vec![output, input, 1]
-        } else {
-            vec![output, input]
+        let key = format!("{name}.weight");
+        let weight = match &self.0 {
+            Source::Gguf(loader) => {
+                let packed = loader.tensor_gpu(&key, self.1)?;
+                ensure!(packed.shape() == [1, output, input], "invalid matrix {key}");
+                Matrix::Packed(Box::new(packed))
+            }
+            Source::Safe(_) => {
+                let shape = if name.contains(".pointwise_conv") {
+                    vec![output, input, 1]
+                } else {
+                    vec![output, input]
+                };
+                Matrix::Dense(Tensor::<2>::from_data(
+                    TensorData::new(self.values(&key, &shape)?, [output, input]),
+                    self.1,
+                ))
+            }
         };
-        let weight = self.values(&format!("{name}.weight"), &shape)?;
         Ok(Linear {
-            weight: Tensor::<2>::from_data(TensorData::new(weight, [output, input]), self.1)
-                .transpose(),
+            weight,
             bias: if bias {
                 Some(self.get(&format!("{name}.bias"), [output])?)
             } else {
@@ -74,13 +102,29 @@ impl Weights<'_> {
     }
 }
 
+enum Matrix {
+    Dense(Tensor<2>),
+    Packed(Box<PackedWeight>),
+}
 pub(super) struct Linear {
-    weight: Tensor<2>,
+    weight: Matrix,
     bias: Option<Tensor<1>>,
 }
 impl Linear {
+    pub fn embedding(&self, token: u32, device: &Device) -> Result<Tensor<2>> {
+        let row = token as usize;
+        Ok(match &self.weight {
+            Matrix::Dense(w) => w.clone().slice([row..row + 1, 0..w.dims()[1]]),
+            Matrix::Packed(w) => w
+                .embedding(super::super::decoder::tokens(&[token], device)?)
+                .reshape([1, w.shape()[2]]),
+        })
+    }
     pub fn apply(&self, x: Tensor<2>) -> Tensor<2> {
-        let y = x.matmul(self.weight.clone());
+        let y = match &self.weight {
+            Matrix::Dense(w) => x.matmul(w.clone().transpose()),
+            Matrix::Packed(w) => w.matmul(x, 0),
+        };
         match &self.bias {
             Some(b) => y + b.clone().unsqueeze::<2>(),
             None => y,

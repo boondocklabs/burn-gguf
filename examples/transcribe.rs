@@ -8,7 +8,7 @@ use std::path::PathBuf;
 
 #[derive(Parser)]
 struct Args {
-    /// Directory containing model.safetensors and tokenizer.json
+    /// Nano GGUF file or directory containing model.safetensors and tokenizer.json
     model: PathBuf,
     /// Mono 16-bit PCM WAV at 16 kHz
     audio: PathBuf,

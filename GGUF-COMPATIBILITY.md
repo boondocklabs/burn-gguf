@@ -11,3 +11,8 @@ supports the `cohere2moe` and `qwen2` architectures on CUDA.
 Training freezes the base checkpoint and optimizes adapter factors. The
 trainer writes a separate GGUF adapter. The original weights remain available
 for loading another session or adapter.
+
+The optional `speech` feature loads `cohere_asr_v2` files produced by the
+[Transcribe 2 Nano profile](profiles/transcribe-2-nano.json). These use the
+original checkpoint tensor names, flattened pointwise convolutions and an
+embedded Hugging Face tokenizer. Use `TranscribeNano::from_gguf` for speech.
