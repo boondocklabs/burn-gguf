@@ -51,7 +51,7 @@ impl Qwen35 {
         view
     }
 
-    /// Enable full text-model gradients. Load on `Device::cuda(0).autodiff()`
+    /// Enable full text-model gradients. Load on `Device::default().autodiff()`
     /// or call this after an inference load. Tied embeddings retain one leaf.
     pub fn enable_training(&mut self) {
         assert!(
@@ -439,7 +439,7 @@ impl Qwen35 {
     }
 }
 
-#[cfg(all(test, feature = "cuda"))]
+#[cfg(test)]
 mod tests {
     use super::*;
     use burn::tensor::Shape;
@@ -534,9 +534,9 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "requires CUDA"]
-    fn qwen35_policy_gradient_cuda() {
-        let device = Device::cuda(0);
+    #[ignore = "requires CubeCL"]
+    fn qwen35_policy_gradient() {
+        let device = Device::default();
         for advantage in [1.0f64, -1.0] {
             let mut m = model(&device);
             m.enable_training();
@@ -574,9 +574,9 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "requires CUDA"]
-    fn qwen35_validation_view_cuda() {
-        let device = Device::cuda(0);
+    #[ignore = "requires CubeCL"]
+    fn qwen35_validation_view() {
+        let device = Device::default();
         let mut model = model(&device);
         model.enable_training();
         let loss = |m: &Qwen35| {
@@ -600,7 +600,7 @@ mod tests {
         let actual: f32 = warmup.into_scalar();
         assert!((actual - expected).abs() < 1e-5);
         let burn::backend::DispatchDevice::Cube(cube) = device.as_dispatch() else {
-            panic!("expected a CUDA-backed device");
+            panic!("expected a CubeCL-backed device");
         };
         let client = cube.client();
         let bytes_in_use = || {
@@ -637,9 +637,9 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "requires CUDA"]
-    fn qwen35_batched_scan_matches_cached_cuda() {
-        let device = Device::cuda(0);
+    #[ignore = "requires CubeCL"]
+    fn qwen35_batched_scan_matches_cached() {
+        let device = Device::default();
         let mut model = model(&device);
         let tokens = [1i32, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 1];
         let mut cache = model.new_cache();
@@ -706,9 +706,9 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "requires CUDA"]
-    fn qwen35_response_mask_cuda() {
-        let device = Device::cuda(0);
+    #[ignore = "requires CubeCL"]
+    fn qwen35_response_mask() {
+        let device = Device::default();
         let mut model = model(&device);
         // Isolate the input embedding gradient from the dense output-head path.
         model.tied_head = false;
@@ -755,9 +755,9 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "requires CUDA"]
-    fn qwen35_training_backward_cuda() {
-        let device = Device::cuda(0);
+    #[ignore = "requires CubeCL"]
+    fn qwen35_training_backward() {
+        let device = Device::default();
         let mut model = model(&device);
         let ids = || Tensor::<2, Int>::from_data([[1i32, 2, 3, 4]], &device);
         let inference = model
@@ -825,9 +825,9 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "requires CUDA"]
-    fn qwen35_sgd_backward_cuda() {
-        let device = Device::cuda(0);
+    #[ignore = "requires CubeCL"]
+    fn qwen35_sgd_backward() {
+        let device = Device::default();
         let mut model = model(&device);
         model.enable_training();
         let loss = |m: &Qwen35| {

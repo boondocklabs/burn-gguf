@@ -1,6 +1,6 @@
 //! IQ4_XS matvec experiment: each packed payload byte serves both nibble halves.
 //! The U32 view aliases the original GGUF allocation; no weights are repacked.
-use super::{CubeDevice, CubeTensor, DType, Shape, into_contiguous};
+use super::{CubeTensor, DType, Shape, into_contiguous};
 use cubecl::prelude::*;
 use half::f16;
 
@@ -13,7 +13,6 @@ pub(super) fn launch(
     shape: Shape,
 ) -> CubeTensor {
     input.assert_is_on_same_device(&packed);
-    assert!(matches!(input.device, CubeDevice::Wgpu(_)));
     assert_eq!(input.dtype, DType::F32);
     assert_eq!(packed.dtype, DType::U8);
     assert!(rows > 0 && columns > 0 && columns % 256 == 0);

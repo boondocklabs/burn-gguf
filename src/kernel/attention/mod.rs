@@ -1,15 +1,13 @@
 //! Shared attention, rotary embeddings, and KV buffer operations.
 
 mod dispatch;
-#[cfg(all(feature = "metal", target_os = "macos"))]
-pub(crate) mod metal;
 mod ops;
+pub(crate) mod partitioned;
 mod reference;
 #[cfg(feature = "vulkan")]
 pub(crate) mod vulkan;
 
 use dispatch::RotaryFactors;
-#[cfg(feature = "cuda")]
 pub(crate) use dispatch::qsa_indexed;
 pub use dispatch::{
     attention as gqa, attention_batched as gqa_batched, cache_resize, cache_write, graph_attention,

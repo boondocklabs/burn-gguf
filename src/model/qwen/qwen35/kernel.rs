@@ -363,7 +363,7 @@ fn recurrence(
     }
 }
 
-#[cfg(all(test, feature = "cuda"))]
+#[cfg(test)]
 mod tests {
     use super::*;
     use burn::tensor::{Device, TensorData};
@@ -376,9 +376,9 @@ mod tests {
         x.to_data().try_to_vec::<f32>().unwrap()
     }
     #[test]
-    #[ignore = "requires CUDA"]
-    fn qwen35_convolution_matches_cpu_and_chunking_cuda() {
-        let device = Device::cuda(0);
+    #[ignore = "requires CubeCL"]
+    fn qwen35_convolution_matches_cpu_and_chunking() {
+        let device = Device::default();
         let seq = 7;
         let channels = 256;
         let width = 4;
@@ -432,9 +432,9 @@ mod tests {
         assert_eq!(last, host(state));
     }
     #[test]
-    #[ignore = "requires CUDA"]
-    fn qwen35_delta_matches_cpu_and_chunking_cuda() {
-        let device = Device::cuda(0);
+    #[ignore = "requires CubeCL"]
+    fn qwen35_delta_matches_cpu_and_chunking() {
+        let device = Device::default();
         for dim in [32usize, 128] {
             let seq = 7;
             let (kh, vh) = if dim == 32 { (2, 4) } else { (16, 32) };
@@ -582,9 +582,9 @@ mod tests {
         }
     }
     #[test]
-    #[ignore = "requires CUDA"]
-    fn qwen35_partial_rope_matches_cpu_cuda() {
-        let device = Device::cuda(0);
+    #[ignore = "requires CubeCL"]
+    fn qwen35_partial_rope_matches_cpu() {
+        let device = Device::default();
         let (seq, heads, dim, rotary) = (3, 2, 256, 64);
         let x = data(seq * heads * dim, 7);
         for position in [17usize, 262000] {

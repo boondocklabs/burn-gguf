@@ -65,11 +65,9 @@ impl<'model> RoutedDecode<'model> {
             .ok()
             .and_then(|v| v.parse::<usize>().ok())
             .unwrap_or(0);
-        let cuda = matches!(
-            model.device.as_dispatch(),
-            DispatchDevice::Cube(CubeDevice::Cuda(_))
-        );
-        let direct = cuda && (remaining > 0 || mode.as_deref() == Ok("eager"));
+        let supported = crate::kernel::capabilities::client(&model.device)
+            .is_some_and(|c| crate::kernel::capabilities::workgroup(&c, 256, 0));
+        let direct = supported && (remaining > 0 || mode.as_deref() == Ok("eager"));
         let overlap_shared = std::env::var("BURN_GGUF_FLASH_OVERLAP_SHARED").as_deref() == Ok("1");
         let capture_shared = direct
             && overlap_shared
@@ -79,7 +77,7 @@ impl<'model> RoutedDecode<'model> {
             .iter()
             .enumerate()
             .map(|(layer, block)| {
-                if cuda
+                if supported
                     && remaining > 0
                     && layer != model.ple_layer
                     && matches!(block.attention, Attention::Recurrent(_))

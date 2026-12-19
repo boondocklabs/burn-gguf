@@ -131,21 +131,16 @@ impl Indexer {
             .reshape([seq, HEADS, blocks])
             .sum_dim(1)
             .reshape([seq, blocks]);
-        #[cfg(feature = "cuda")]
-        if seq > 1
-            && matches!(
-                device.as_dispatch(),
-                burn::backend::DispatchDevice::Cube(burn_cubecl::CubeDevice::Cuda(_))
-            )
-        {
+        if seq > 1 && crate::kernel::attention::supports_gqa(&device, 256) {
             static INDEXED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
             if *INDEXED
                 .get_or_init(|| std::env::var("BURN_GGUF_FLASH_INDEXED_QSA").as_deref() == Ok("1"))
             {
                 static GPU_SELECT: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-                let indices = if *GPU_SELECT.get_or_init(|| {
-                    std::env::var("BURN_GGUF_FLASH_DEVICE_PREFILL_QSA").as_deref() == Ok("1")
-                }) {
+                let indices = if super::select_device::supported(&device)
+                    && *GPU_SELECT.get_or_init(|| {
+                        std::env::var("BURN_GGUF_FLASH_DEVICE_PREFILL_QSA").as_deref() == Ok("1")
+                    }) {
                     super::select_device::select_blocks(scores, position)
                 } else {
                     let scores = scores.try_into_data()?;
@@ -178,18 +173,16 @@ impl Indexer {
                 count,
             )
         };
-        #[cfg(feature = "cuda")]
         if seq == 1
             && blocks == (position + 1) / BLOCK
             && (TOP_BLOCKS + 1..=1024).contains(&blocks)
-            && matches!(
-                device.as_dispatch(),
-                burn::backend::DispatchDevice::Cube(burn_cubecl::CubeDevice::Cuda(_))
-            )
+            && crate::kernel::attention::supports_gqa(&device, 256)
         {
             static DEVICE_SELECT: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-            if *DEVICE_SELECT
-                .get_or_init(|| std::env::var("BURN_GGUF_FLASH_DEVICE_QSA").as_deref() == Ok("1"))
+            if super::select_device::supported(&device)
+                && *DEVICE_SELECT.get_or_init(|| {
+                    std::env::var("BURN_GGUF_FLASH_DEVICE_QSA").as_deref() == Ok("1")
+                })
             {
                 return Ok(attend(
                     query,
@@ -227,11 +220,10 @@ mod tests {
         }
     }
 
-    #[cfg(feature = "cuda")]
     #[test]
-    #[ignore = "requires CUDA"]
-    fn indexed_qsa_matches_gathered_gqa_bits_cuda() {
-        let device = Device::cuda(0);
+    #[ignore = "requires CubeCL GQA"]
+    fn indexed_qsa_matches_gathered_gqa_bits() {
+        let device = Device::default();
         let data = |len: usize, mut seed: u32| -> Vec<f32> {
             (0..len)
                 .map(|_| {

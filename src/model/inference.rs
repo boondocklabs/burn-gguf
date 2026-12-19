@@ -153,13 +153,6 @@ fn load_text_model_with_policy(
         prefill != Some(PrefillPrecision::Fp8) || arch == NorthMiniCode::ARCHITECTURE,
         "FP8 prefill is available for North Mini Code"
     );
-    #[cfg(any(feature = "metal", feature = "vulkan"))]
-    if crate::target::Target::of(device).is_wgpu() {
-        anyhow::ensure!(
-            matches!(arch, "qwen3" | "cohere2moe" | "llama"),
-            "WGPU currently supports qwen3, llama and cohere2moe; {arch} still requires CUDA"
-        );
-    }
     let template = ChatTemplate::from_gguf(loader)?;
     match arch {
         Qwen3::ARCHITECTURE => load_chat::<Qwen3>(loader, options, device, template, &QWEN3),
@@ -172,8 +165,7 @@ fn load_text_model_with_policy(
                 None => {
                     !options.q8_activations
                         && matches!(device.as_dispatch(), DispatchDevice::Cube(cube)
-                            if crate::target::Target::cube(&cube) == crate::target::Target::Cuda
-                            && crate::kernel::supports_matmul_tensor_core_fp8::<cubecl::e4m3>(&cube.client()))
+                            if crate::kernel::supports_matmul_tensor_core_fp8::<cubecl::e4m3>(&cube.client()))
                 }
             };
             let tensor_cores = if fp8 {

@@ -1,13 +1,9 @@
 //! Qwen Flash-Next text decoder components for host-backed checkpoints.
-#[cfg(feature = "cuda")]
 mod decode_graph;
-#[cfg(feature = "cuda")]
 pub use decode_graph::RoutedDecode;
 pub mod ngram;
-#[cfg(feature = "cuda")]
 mod qk;
 mod qsa;
-#[cfg(feature = "cuda")]
 mod select_device;
 pub mod weights;
 use crate::packed::PackedWeight;
@@ -54,22 +50,18 @@ fn rms(x: Tensor<2>, gamma: &Tensor<2>) -> Tensor<2> {
 }
 
 fn rms_decode(x: Tensor<2>, gamma: &Tensor<2>) -> Tensor<2> {
-    #[cfg(feature = "cuda")]
+    static FUSED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if *FUSED.get_or_init(|| {
+        std::env::var_os("BURN_GGUF_FLASH_FUSED_RMS").is_some_and(|value| value == "1")
+    }) && crate::kernel::capabilities::row_plane(&x.device()).is_some()
     {
-        static FUSED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        if *FUSED.get_or_init(|| {
-            std::env::var_os("BURN_GGUF_FLASH_FUSED_RMS").is_some_and(|value| value == "1")
-        }) && crate::target::Target::of(&x.device()) == crate::target::Target::Cuda
-        {
-            return crate::model::turnsense_kernels::rms_norm_matrix(x, gamma.clone(), 1e-6);
-        }
+        return crate::model::turnsense_kernels::rms_norm_matrix(x, gamma.clone(), 1e-6);
     }
     rms(x, gamma)
 }
 
 fn rms_delta_prefill(x: Tensor<2>, gamma: &Tensor<2>) -> Tensor<2> {
-    #[cfg(feature = "cuda")]
-    if crate::target::Target::of(&x.device()) == crate::target::Target::Cuda {
+    if crate::kernel::capabilities::row_plane(&x.device()).is_some() {
         // Use a fixed row reduction for DeltaNet prefill. The generic fused
         // reduction can produce different results on its first and later runs.
         return crate::model::turnsense_kernels::rms_norm_matrix(x, gamma.clone(), 1e-6);
@@ -175,7 +167,6 @@ impl Ple {
         self.ngrams.rows(w, history, tokens)
     }
 
-    #[cfg(feature = "cuda")]
     fn project(&self, embedding: &[u8], device: &Device) -> (Tensor<2>, Tensor<2>) {
         let e = row(decode(embedding), device);
         let key = self.key(e.clone());
@@ -260,12 +251,11 @@ impl Full {
         let seq = x.dims()[0];
         let qg = self.q.apply(x.clone()).reshape([seq, 24, 512]);
         // Keep the original normalization when sparse attention is active.
-        #[cfg(feature = "cuda")]
         if seq == 1 && _position < qsa::DENSE_PREFIX && {
             static FUSED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
             *FUSED.get_or_init(|| {
                 std::env::var_os("BURN_GGUF_FLASH_FUSED_QK").is_some_and(|value| value == "1")
-            }) && crate::target::Target::of(&x.device()) == crate::target::Target::Cuda
+            }) && crate::kernel::capabilities::row_plane(&x.device()) == Some(32)
         } {
             return qk::prepare(
                 qg,
@@ -711,8 +701,9 @@ impl FlashNext {
         local_head: bool,
     ) -> Result<Self> {
         ensure!(
-            crate::target::Target::of(device) == crate::target::Target::Cuda,
-            "Flash-Next requires CUDA"
+            crate::kernel::capabilities::row_plane(device).is_some()
+                && crate::kernel::attention::supports_gqa(device, 256),
+            "Flash-Next requires CubeCL fixed planes and 256-thread GQA"
         );
         let mut w = Weights::open_with_cache(dir, packed)?;
         w.bf16_projections = bf16;

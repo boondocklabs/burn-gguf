@@ -281,7 +281,7 @@ impl TurnSenseBackend for CubeBackend {
         let sum = empty_like(&residual, shape.clone(), DType::F32);
         let normalized = empty_like(&residual, shape.clone(), DType::F32);
         let plane = residual.client.properties().hardware.plane_size_max as usize;
-        assert!(matches!(plane, 16 | 32));
+        assert!(matches!(plane, 16 | 32 | 64));
         unsafe {
             add_rms_norm_rows::launch_unchecked(
                 &residual.client,

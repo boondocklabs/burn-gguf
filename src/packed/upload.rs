@@ -31,7 +31,6 @@ impl PackedWeight {
             && desc.format == Format::Q6_K
             && let DispatchDevice::Cube(device_view) =
                 device.clone().without_autodiff().as_dispatch()
-            && Target::cube(&device_view) == Target::Cuda
             && align_q6(&mut desc, int8_matmul::supports(&device_view.client()))
         {
             return Self::upload(desc, device, || {

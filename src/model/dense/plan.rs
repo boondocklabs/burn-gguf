@@ -1,7 +1,10 @@
 //! Graph-level choices are made before queuing Burn ops. Per-projection
 //! tiling and buffer alignment are checked later by the packed backend.
 use super::{DenseConfig, DenseLayout};
-use crate::target::Target;
+use crate::{
+    kernel::capabilities::{client, row_plane},
+    target::Target,
+};
 use burn::tensor::Device;
 
 pub(super) struct DensePlan {
@@ -9,7 +12,7 @@ pub(super) struct DensePlan {
     pub(super) flash_prefill: bool,
     pub(super) fused_prefill: bool,
     pub(super) vulkan_fused: bool,
-    pub(super) maxwell_attention: bool,
+    pub(super) causal_attention: bool,
     pub(super) fused_pointwise: bool,
     pub(super) fuse_residual: bool,
 }
@@ -24,26 +27,24 @@ impl DensePlan {
         autodiff: bool,
     ) -> Self {
         let target = Target::of(d);
-        #[cfg(all(feature = "metal", target_os = "macos"))]
-        let metal_decode = seq == 1 && c.head_dim == 128 && !autodiff && target == Target::Metal;
-        #[cfg(all(feature = "metal", target_os = "macos"))]
+        let client = client(d);
+        let plane = row_plane(d);
         let native_attention = cached
-            && metal_decode
+            && seq == 1
+            && c.head_dim == 128
+            && !autodiff
             && c.kv_f16
-            && std::env::var("BURN_GGUF_METAL_ATTENTION").map_or(true, |s| s != "0");
-        #[cfg(not(all(feature = "metal", target_os = "macos")))]
-        let native_attention = false;
-        let flash_flags = match target {
-            Target::Cuda => Some((
-                "BURN_GGUF_CUDA_TURNSENSE_FLASH",
-                "BURN_GGUF_CUDA_TURNSENSE_FUSION",
-            )),
-            #[cfg(all(feature = "metal", target_os = "macos"))]
-            Target::Metal => Some((
-                "BURN_GGUF_METAL_TURNSENSE_FLASH",
-                "BURN_GGUF_METAL_TURNSENSE_FUSION",
-            )),
-            _ => None,
+            && client
+                .as_ref()
+                .is_some_and(crate::kernel::attention::partitioned::supported)
+            && std::env::var("BURN_GGUF_PARTITIONED_ATTENTION")
+                .or_else(|_| std::env::var("BURN_GGUF_METAL_ATTENTION"))
+                .as_deref()
+                != Ok("0");
+        let flag = |name| {
+            ["BURN_GGUF_", "BURN_GGUF_CUDA_", "BURN_GGUF_METAL_"]
+                .iter()
+                .find_map(|prefix| std::env::var(format!("{prefix}TURNSENSE_{name}")).ok())
         };
         let flash_prefill = !cached
             && matches!(layout, DenseLayout::TurnSense)
@@ -51,11 +52,15 @@ impl DensePlan {
             && seq >= 128
             && seq.is_multiple_of(32)
             && !autodiff
-            && flash_flags.is_some_and(|(flash, _)| std::env::var(flash).as_deref() == Ok("1"));
+            && client
+                .as_ref()
+                .is_some_and(|c| c.features().supports_type(cubecl::ir::FloatKind::F16))
+            && flag("FLASH").as_deref() == Some("1");
         let fused_prefill = flash_prefill
             && c.hidden.is_multiple_of(4)
             && c.intermediate.is_multiple_of(4)
-            && flash_flags.is_some_and(|(_, fusion)| std::env::var(fusion).as_deref() != Ok("0"));
+            && plane.is_some()
+            && flag("FUSION").as_deref() != Some("0");
         let vulkan_fused = cfg!(feature = "vulkan")
             && matches!(layout, DenseLayout::Llama)
             && c.hidden.is_multiple_of(4)
@@ -70,30 +75,31 @@ impl DensePlan {
                         && device.client().properties().hardware.plane_size_max
                             == device.client().properties().hardware.plane_size_min
             );
-        let maxwell_attention = !cached
+        let causal_attention = !cached
             && matches!(layout, DenseLayout::TurnSense)
             && c.head_dim == 64
             && seq <= 256
             && !flash_prefill
             && !autodiff
-            && std::env::var("BURN_GGUF_CUDA_MAXWELL_ATTENTION").as_deref() != Ok("0")
-            && matches!(
-                d.clone().without_autodiff().as_dispatch(),
-                burn::backend::DispatchDevice::Cube(device @ burn_cubecl::CubeDevice::Cuda(_))
-                    if device.client().properties().identity.fingerprint == "ptx_sm53"
-            );
+            && std::env::var("BURN_GGUF_TURNSENSE_CAUSAL")
+                .or_else(|_| std::env::var("BURN_GGUF_CUDA_MAXWELL_ATTENTION"))
+                .as_deref()
+                != Ok("0")
+            && plane.is_some()
+            && crate::kernel::attention::supports_gqa(d, 64);
         let fused_pointwise = vulkan_fused
             || fused_prefill
-            || (maxwell_attention
+            || (causal_attention
+                && c.hidden.is_multiple_of(4)
                 && c.intermediate.is_multiple_of(4)
-                && std::env::var("BURN_GGUF_CUDA_TURNSENSE_FUSION").as_deref() != Ok("0"));
-        let fuse_residual = (maxwell_attention || (vulkan_fused && seq == 1)) && fused_pointwise;
+                && flag("FUSION").as_deref() != Some("0"));
+        let fuse_residual = (causal_attention || (vulkan_fused && seq == 1)) && fused_pointwise;
         Self {
             native_attention,
             flash_prefill,
             fused_prefill,
             vulkan_fused,
-            maxwell_attention,
+            causal_attention,
             fused_pointwise,
             fuse_residual,
         }

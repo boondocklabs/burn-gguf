@@ -1,4 +1,4 @@
-//! Apple SIMD32 expert projections. Decode each packed octet once, and share
+//! SIMD32 expert projections. Decode each packed octet once, and share
 //! it across token routes to the same expert. Accumulation stays F32.
 use super::{CubeTensor, DType, Shape, portable};
 
@@ -13,7 +13,6 @@ mod iq1m_popcount;
 #[path = "routed_wide.rs"]
 mod routed_wide;
 
-#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 pub(crate) fn prefill_limit(desc: crate::packed::WeightDesc, selected: usize) -> Option<usize> {
     if selected > 0
         && selected <= desc.experts
@@ -29,14 +28,14 @@ pub(crate) fn prefill_limit(desc: crate::packed::WeightDesc, selected: usize) ->
     }
 }
 
-#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 pub(crate) fn can_fuse(
-    gate: crate::packed::WeightDesc,
-    up: crate::packed::WeightDesc,
+    gate_format: u32,
+    up_format: u32,
+    rows: usize,
+    experts: usize,
     tokens: usize,
     selected: usize,
 ) -> bool {
-    let (gate_format, up_format) = (gate.format.id(), up.format.id());
     enabled()
         && swiglu_enabled()
         && supports_swiglu(gate_format)
@@ -45,11 +44,11 @@ pub(crate) fn can_fuse(
             || batched_swiglu_enabled(
                 tokens,
                 selected,
-                gate.experts,
+                experts,
                 gate_format == 29 || up_format == 29,
             ))
-        && selected <= 65535
-        && gate.rows <= 4 * 65535
+        && tokens.saturating_mul(selected) <= 65535
+        && rows <= 4 * 65535
 }
 
 pub(crate) fn supports(format: u32) -> bool {

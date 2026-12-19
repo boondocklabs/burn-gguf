@@ -1,6 +1,6 @@
+use super::capabilities;
 use super::{ActivationInput, MatmulTile, matmul_plane};
 use crate::quantized_format::{PackedTensor, QuantFormat};
-use crate::target::Target;
 use burn::{
     backend::{Dispatch, backend_extension, tensor::FloatTensor},
     tensor::{DType, Shape, Tensor as BurnTensor},
@@ -29,7 +29,8 @@ pub(crate) fn combine_expert_outputs(
         && tokens.checked_mul(rows).is_some_and(|n| {
             (tokens == 1 || n >= MIN_EXPERT_OUTPUT_ELEMENTS) && n <= u32::MAX as usize / selected
         })
-        && Target::of(&outputs.device()) == Target::Cuda
+        && capabilities::client(&outputs.device())
+            .is_some_and(|c| capabilities::workgroup(&c, 128, 0))
         && outputs.dtype() == DType::F32
         && weights.dtype() == DType::F32
         && !outputs.is_autodiff()

@@ -5,8 +5,14 @@ use cubecl::prelude::*;
 use half::f16;
 
 pub(super) fn supports_matrix(input: &CubeTensor, kind: cubecl::ir::FloatKind) -> bool {
-    input
-        .client
+    supports_client(&input.client, kind)
+}
+
+pub(super) fn supports_client(
+    client: &cubecl::client::Client,
+    kind: cubecl::ir::FloatKind,
+) -> bool {
+    client
         .properties()
         .features
         .matmul

@@ -243,7 +243,7 @@ impl DenseBackbone {
             flash_prefill,
             fused_prefill,
             vulkan_fused,
-            maxwell_attention,
+            causal_attention,
             fused_pointwise,
             fuse_residual,
         } = plan::DensePlan::select(c, self.layout, &d, seq, cache.is_some(), x.is_autodiff());
@@ -253,7 +253,7 @@ impl DenseBackbone {
             }
             norm.forward(x)
         };
-        let mask = (!native_attention && !flash_prefill && !maxwell_attention).then(|| {
+        let mask = (!native_attention && !flash_prefill && !causal_attention).then(|| {
             let mask = (0..seq)
                 .flat_map(|t| (0..capacity).map(move |k| k > pos + t))
                 .collect::<Vec<_>>();
@@ -339,7 +339,7 @@ impl DenseBackbone {
                         table.clone()
                     }
                 };
-                if maxwell_attention && fused_pointwise {
+                if causal_attention && fused_pointwise {
                     let q = q.reshape([batch, query_len, c.heads * c.head_dim]);
                     let k = k.reshape([batch, seq, c.kv_heads * c.head_dim]);
                     let (q, k) =
@@ -357,7 +357,7 @@ impl DenseBackbone {
                         rotate(k, cos.clone(), sin.clone()),
                     )
                 };
-                if maxwell_attention {
+                if causal_attention {
                     return crate::kernel::attention::turnsense_causal(
                         q.reshape([batch, query_len, c.heads * c.head_dim]),
                         k.reshape([batch, seq, c.kv_heads * c.head_dim]),
@@ -454,9 +454,8 @@ impl DenseBackbone {
                 if vulkan_fused && seq == 1 && c.head_dim == 64 && c.kv_f16 {
                     return output_layout(crate::kernel::attention::vulkan::decode(q, k, v, total));
                 }
-                #[cfg(all(feature = "metal", target_os = "macos"))]
                 if native_attention {
-                    return output_layout(crate::kernel::attention::metal::decode_attention(
+                    return output_layout(crate::kernel::attention::partitioned::decode_attention(
                         q, k, v, total,
                     ));
                 }

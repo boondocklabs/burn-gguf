@@ -153,7 +153,7 @@ pub trait LoraTrainable: Model {
 }
 
 /// Construct the training interface for a GGUF model and initialize its LoRA
-/// factors. Qwen2/Qwen2.5 and North use CUDA for packed-weight backpropagation.
+/// factors. Qwen2/Qwen2.5 and North use CubeCL for packed-weight backpropagation.
 pub fn load_lora_model(
     loader: &GgufLoader,
     config: LoraConfig,
@@ -167,7 +167,7 @@ pub fn load_lora_model(
         .context("GGUF has no general.architecture for LoRA training")?;
     match arch {
         "qwen2" => {
-            ensure_cuda(device)?;
+            ensure_training_device(device)?;
             let cfg = Qwen2Config::from_gguf(loader)?;
             config.validate(cfg.layers)?;
             let mut model = Qwen2::load(loader, cfg, device)?;
@@ -175,7 +175,7 @@ pub fn load_lora_model(
             Ok(Box::new(model))
         }
         "cohere2moe" => {
-            ensure_cuda(device)?;
+            ensure_training_device(device)?;
             let mut cfg = NorthConfig::from_gguf(loader)?;
             config.validate(cfg.num_layers)?;
             cfg.kv_cache_f16 = false;
@@ -201,13 +201,10 @@ impl LoraConfig {
     }
 }
 
-pub(super) fn ensure_cuda(device: &Device) -> Result<()> {
+pub(super) fn ensure_training_device(device: &Device) -> Result<()> {
     ensure!(
-        matches!(
-            device.clone().without_autodiff().as_dispatch(),
-            burn::backend::DispatchDevice::Cube(burn_cubecl::CubeDevice::Cuda(_))
-        ),
-        "packed GGUF LoRA training requires CUDA"
+        crate::PackedWeight::supports_gradients(device),
+        "packed GGUF LoRA training requires fixed-width CubeCL plane operations"
     );
     Ok(())
 }
@@ -262,7 +259,7 @@ pub fn causal_lm_loss(
     })
 }
 
-#[cfg(all(test, feature = "cuda"))]
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::loader::tests::f32_bytes;
@@ -367,7 +364,7 @@ mod tests {
             last_blocks: 1,
             seed: 42,
         };
-        let device = Device::cuda(0);
+        let device = Device::default();
         let error = load_lora_model(&unsupported, invalid, &device)
             .err()
             .context("unsupported architecture accepted")?;
@@ -385,11 +382,11 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "requires CUDA; uses a generated GGUF fixture, no checkpoint download"]
-    fn lora_cuda_training_updates_only_adapters_and_round_trips() -> Result<()> {
+    #[ignore = "requires CubeCL; uses a generated GGUF fixture, no checkpoint download"]
+    fn lora_training_updates_only_adapters_and_round_trips() -> Result<()> {
         let tmp = tempfile::tempdir()?;
         let loader = fixture(&tmp.path().join("tiny.gguf"), "qwen2")?;
-        let device = Device::cuda(0);
+        let device = Device::default();
         let config = LoraConfig {
             rank: 4,
             last_blocks: 1,
@@ -479,9 +476,9 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "requires CUDA; no checkpoint download"]
-    fn lora_cuda_loss_masks_ignore_labels_and_keeps_autodiff() -> Result<()> {
-        let device = Device::cuda(0).autodiff();
+    #[ignore = "requires CubeCL; no checkpoint download"]
+    fn lora_loss_masks_ignore_labels_and_keeps_autodiff() -> Result<()> {
+        let device = Device::default().autodiff();
         let logits = Tensor::<3>::from_data(
             TensorData::new(vec![0f32, 0., 0., 2., 0., 1.], [1, 3, 2]),
             &device,

@@ -16,24 +16,24 @@ pub use training::Qwen35Gradients;
 mod update;
 pub use update::SgdStats;
 
-#[cfg(all(test, feature = "cuda"))]
+#[cfg(test)]
 mod tests {
     use super::*;
     use burn::tensor::TensorData;
     use cubecl::config::RuntimeConfig;
     #[test]
-    #[ignore = "requires CUDA and QWEN35_GGUF"]
-    fn qwen35_batched_prefill_matches_incremental_and_snapshots_cuda() {
+    #[ignore = "requires CubeCL and QWEN35_GGUF"]
+    fn qwen35_batched_prefill_matches_incremental_and_snapshots() {
         let mut runtime =
             cubecl::config::CubeClRuntimeConfig::from_current_dir().override_from_env();
         runtime.compilation.cache = true;
-        // Other CUDA tests may already have initialized the process-wide
+        // Other CubeCL tests may already have initialized the process-wide
         // runtime. Keep their configuration instead of resetting the singleton.
         cubecl::config::CubeClRuntimeConfig::try_set(runtime);
         let loader = GgufLoader::open(&std::env::var("QWEN35_GGUF").unwrap()).unwrap();
         let mut cfg = Qwen35Config::from_gguf(&loader).unwrap();
         cfg.kv_f16 = false;
-        let device = Device::cuda(0);
+        let device = Device::default();
         let model = Qwen35::load(&loader, cfg, &device).unwrap();
         let seed = [727i32, 884, 2784, 11, 292, 1590, 198, 262, 460];
         let ids = (0..49).map(|i| seed[i % seed.len()]).collect::<Vec<_>>();
@@ -356,10 +356,6 @@ impl decoder::DecoderModel for Qwen35 {
         options: decoder::LoadOptions,
         device: &Device,
     ) -> anyhow::Result<Self> {
-        anyhow::ensure!(
-            crate::target::Target::of(device) == crate::target::Target::Cuda,
-            "Qwen3.5 requires CUDA"
-        );
         let mut cfg = Qwen35Config::from_gguf(loader)?;
         cfg.q8_activations = options.q8_activations;
         cfg.kv_f16 = options.kv_f16;
@@ -401,6 +397,11 @@ impl Qwen35 {
         device: &Device,
         ffn_loader: impl Fn(usize) -> &'a GgufLoader,
     ) -> anyhow::Result<Self> {
+        anyhow::ensure!(
+            crate::kernel::capabilities::row_plane(device)
+                .is_some_and(|p| cfg.state_dim.is_multiple_of(p)),
+            "Qwen3.5 needs a fixed CubeCL plane dividing the recurrent state dimension"
+        );
         let mut embedding = PackedEmbedding::new(cfg.vocab, cfg.hidden);
         embedding.load(loader.tensor_gpu("token_embd.weight", device)?);
         let mut layers = Vec::new();

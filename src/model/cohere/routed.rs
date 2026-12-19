@@ -525,16 +525,16 @@ impl NorthMoe {
     }
 }
 
-#[cfg(all(test, feature = "cuda"))]
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::{PackedWeight, loader::tests::f32_bytes, model::cohere::NorthConfig};
     use burn::tensor::Shape;
 
     #[test]
-    #[ignore = "requires CUDA"]
-    fn dense_prefix_and_external_moe_match_cached_stock_cuda() -> Result<()> {
-        let device = Device::cuda(0);
+    #[ignore = "requires CubeCL"]
+    fn dense_prefix_and_external_moe_match_cached_stock() -> Result<()> {
+        let device = Device::default();
         let cfg = NorthConfig {
             hidden_size: 32,
             vocab_size: 64,

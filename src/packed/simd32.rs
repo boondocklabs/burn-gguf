@@ -1,8 +1,35 @@
-//! Packed GGUF kernels compiled by CubeCL to native MSL. Keeping an expanded
-//! kernel gives WGPU the explicit buffer layout required by Metal passthrough.
-use super::{CubeDevice, CubeTensor, DType, Shape, into_contiguous};
+//! Packed GGUF kernels for 32-lane CubeCL planes.
+use super::{CubeTensor, DType, Shape, into_contiguous};
 use cubecl::prelude::*;
 use half::f16;
+// The largest shared tile uses 4096 floats. Matrix kernels additionally
+// validate their operand types and tile dimensions before launch.
+pub(super) fn supported(client: &cubecl::client::Client) -> bool {
+    use crate::kernel::capabilities::{fixed_plane, workgroup};
+    fixed_plane(client) == Some(32)
+        && workgroup(client, 256, 16384)
+        && client.features().supports_type(cubecl::ir::UIntKind::U16)
+        && client.features().supports_type(cubecl::ir::FloatKind::F16)
+}
+
+pub(super) fn has_matrix(client: &cubecl::client::Client) -> bool {
+    matrix8::supports_client(client, cubecl::ir::FloatKind::F32)
+}
+
+pub(super) fn word_aligned(packed: &CubeTensor, bytes: u64) -> bool {
+    packed
+        .client
+        .properties()
+        .memory
+        .alignment
+        .is_multiple_of(bytes)
+        && packed
+            .handle
+            .offset_start
+            .unwrap_or_default()
+            .is_multiple_of(bytes)
+}
+
 mod decode_iq4;
 mod decode_q4;
 mod decode_q6;
@@ -544,7 +571,7 @@ pub(super) fn launch(
                 burn_cubecl::kernel::matmul::MatmulStrategy::default(),
                 DType::F32,
             )
-            .expect("Metal F32 GGUF GEMM");
+            .expect("CubeCL F32 GGUF GEMM");
         }
         let out = CubeTensor::new_contiguous(
             input.client.clone(),
@@ -728,7 +755,7 @@ pub(super) fn launch(
             burn_cubecl::kernel::matmul::MatmulStrategy::default(),
             DType::F32,
         )
-        .expect("Metal dense workspace GEMM");
+        .expect("CubeCL dense workspace GEMM");
     }
     let matrix = !embed && tokens >= 16 && rows >= 16 && enabled && cmma_supported;
     if matrix {

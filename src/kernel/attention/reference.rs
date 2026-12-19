@@ -1,10 +1,7 @@
 use burn::tensor::{Device, Tensor, TensorData};
 
 /// GGML_ROPE_TYPE_NORM: rotate adjacent coordinate pairs, not split halves.
-#[cfg(all(
-    test,
-    any(feature = "cuda", all(feature = "metal", target_os = "macos"))
-))]
+#[cfg(test)]
 pub(super) fn rotary(x: Tensor<4>, position: usize, base: f64, device: &Device) -> Tensor<4> {
     let [_, _, seq, dim] = x.dims();
     RotaryTable::new(position, seq, dim, base, device).apply(x)
@@ -126,14 +123,14 @@ pub(crate) fn attention_mask(
     Tensor::<1>::from_floats(values.as_slice(), device).reshape([1, 1, seq, keys])
 }
 
-#[cfg(all(test, feature = "cuda"))]
+#[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
-    #[ignore = "requires CUDA"]
-    fn adjacent_rope_and_sliding_mask_cuda() {
-        let device = Device::cuda(0);
+    #[ignore = "requires CubeCL"]
+    fn adjacent_rope_and_sliding_mask() {
+        let device = Device::default();
         let x = Tensor::<1>::from_floats([1.0, 2.0, 3.0, 4.0], &device).reshape([1, 1, 1, 4]);
         let got = rotary(x, 1, 10000.0, &device)
             .to_data()

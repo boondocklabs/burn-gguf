@@ -351,12 +351,11 @@ fn check(
     }
 }
 
-#[cfg(feature = "cuda")]
 #[test]
-#[ignore = "requires CUDA with BURN_GGUF_PORTABLE=1"]
-fn portable_routed_swiglu_matches_separate_mixed_projections_cuda() {
+#[ignore = "requires CubeCL with BURN_GGUF_PORTABLE=1"]
+fn portable_routed_swiglu_matches_separate_mixed_projections() {
     assert!(portable::force(), "set BURN_GGUF_PORTABLE=1");
-    let device = Device::cuda(0);
+    let device = Device::default();
     let mut q4 = quant_fixture(4).0.repeat(2);
     q4[3 * 144..].rotate_left(144);
     let q6 = new_quant_fixture(14, 210);
@@ -386,11 +385,10 @@ fn portable_routed_swiglu_matches_separate_mixed_projections_cuda() {
     }
 }
 
-#[cfg(feature = "cuda")]
 #[test]
-#[ignore = "requires CUDA"]
-fn native_gguf_quantized_matmul_cuda() {
-    let device: Device = burn::backend::CudaDevice::default().into();
+#[ignore = "requires CubeCL"]
+fn native_gguf_quantized_matmul() {
+    let device = Device::default();
     for (format, size) in [
         (0, 0),
         (1, 2),
@@ -718,11 +716,10 @@ fn north_native_quantized_matmul_cuda() {
     );
 }
 
-#[cfg(feature = "cuda")]
 #[test]
-#[ignore = "requires CUDA"]
-fn native_gguf_backward_cuda() {
-    let device = Device::cuda(0).autodiff();
+#[ignore = "requires CubeCL"]
+fn native_gguf_backward() {
+    let device = Device::default().autodiff();
     for (format, size) in [
         (0, 0),
         (8, 34),
@@ -846,11 +843,10 @@ fn native_gguf_backward_cuda() {
     }
 }
 
-#[cfg(feature = "cuda")]
 #[test]
-#[ignore = "requires CUDA"]
-fn native_gguf_tied_embedding_backward_cuda() {
-    let device = Device::cuda(0).autodiff();
+#[ignore = "requires CubeCL"]
+fn native_gguf_tied_embedding_backward() {
+    let device = Device::default().autodiff();
     let (rows, cols) = (7, 32);
     let dense = (0..rows * cols)
         .map(|i| (i as f32 % 13.0 - 6.0) / 11.0)
@@ -883,11 +879,10 @@ fn native_gguf_tied_embedding_backward_cuda() {
     }
 }
 
-#[cfg(feature = "cuda")]
 #[test]
-#[ignore = "requires CUDA"]
-fn native_gguf_tiled_input_adjoint_cuda() {
-    let device = Device::cuda(0).autodiff();
+#[ignore = "requires CubeCL"]
+fn native_gguf_tiled_input_adjoint() {
+    let device = Device::default().autodiff();
     // Cross both tile tails, and use enough output rows to cross reduction tiles.
     for format in [0, 12, 14] {
         let (m, n, k) = (11, 37, if format == 0 { 45 } else { 256 });
@@ -1528,13 +1523,12 @@ fn all_cubecl_fixture(format: u32, blocks: usize, edge: bool) -> Vec<u8> {
     }
 }
 
-#[cfg(all(feature = "metal", target_os = "macos"))]
 #[test]
-#[ignore = "requires Metal with tuned routed kernels enabled"]
-fn metal_routed_iq_matches_dequantized_reference() {
-    assert!(!portable::force() && metal::routed_iq::enabled());
-    use burn::tensor::DeviceKind;
-    let device = Device::wgpu_msl(DeviceKind::DefaultDevice);
+#[ignore = "requires SIMD32 with tuned routed kernels enabled"]
+fn simd32_routed_iq_matches_dequantized_reference() {
+    assert!(!portable::force() && simd32::routed_iq::enabled());
+
+    let device = Device::default();
     let (experts, rows, cols, selected) = (5, 71, 768, 3);
     for format in [16, 18, 23, 29] {
         let shape = Shape::new([experts, rows, cols]);
@@ -1595,12 +1589,11 @@ fn metal_routed_iq_matches_dequantized_reference() {
     }
 }
 
-#[cfg(all(feature = "metal", target_os = "macos", target_arch = "aarch64"))]
 #[test]
-#[ignore = "requires Metal and the fused routed path"]
-fn metal_routed_swiglu_mixed_iq_matches_dequantized_reference() {
-    assert!(!portable::force() && metal::routed_iq::swiglu_enabled());
-    let dev = Device::wgpu_msl(burn::tensor::DeviceKind::DefaultDevice);
+#[ignore = "requires SIMD32 and the fused routed path"]
+fn simd32_routed_swiglu_mixed_iq_matches_dequantized_reference() {
+    assert!(!portable::force() && simd32::routed_iq::swiglu_enabled());
+    let dev = Device::default();
     let (experts, rows, cols) = (5, 67, 768);
     let shape = Shape::new([experts, rows, cols]);
     let make = |format, reverse: bool| {
@@ -1666,12 +1659,11 @@ fn metal_routed_swiglu_mixed_iq_matches_dequantized_reference() {
     }
 }
 
-#[cfg(all(feature = "metal", target_os = "macos", target_arch = "aarch64"))]
 #[test]
-#[ignore = "requires Metal with BURN_GGUF_METAL_FP16_OPERANDS=1"]
-fn metal_fp16_matrix_operands_match_rounded_cpu_reference() {
-    assert!(metal::fp16_operands() && !portable::force());
-    let dev = Device::wgpu_msl(burn::tensor::DeviceKind::DefaultDevice);
+#[ignore = "requires SIMD32 with BURN_GGUF_METAL_FP16_OPERANDS=1"]
+fn simd32_fp16_matrix_operands_match_rounded_cpu_reference() {
+    assert!(simd32::fp16_operands() && !portable::force());
+    let dev = Device::default();
     let (rows, cols, tokens) = (35, 768, 17);
     let elements: Vec<_> = (0..tokens * cols)
         .map(|i| ((i * 17 % 157) as f32 - 78.) / 91.)
@@ -1759,10 +1751,9 @@ fn metal_fp16_matrix_operands_match_rounded_cpu_reference() {
 
 /// First-order FP32 adjoints for every packed GGUF format, checked against
 /// decoded host weights rather than against another GPU kernel.
-#[cfg(feature = "cuda")]
 #[test]
-#[ignore = "requires CUDA"]
-fn packed_autograd_all_gguf_formats_cuda() {
+#[ignore = "requires CubeCL"]
+fn packed_autograd_all_gguf_formats() {
     fn check(actual: f32, terms: impl Iterator<Item = f64>, label: impl std::fmt::Display) {
         let (expected, norm) = terms.fold((0.0, 0.0), |(sum, norm), v| (sum + v, norm + v.abs()));
         assert!(
@@ -1771,7 +1762,7 @@ fn packed_autograd_all_gguf_formats_cuda() {
         );
     }
 
-    let device = Device::cuda(0).autodiff();
+    let device = Device::default().autodiff();
     let mut trained = Vec::new();
     for format in (0..44).filter(|&kind| format_layout(kind).is_ok()) {
         let (block, _) = format_layout(format).unwrap();
@@ -1888,4 +1879,41 @@ fn packed_autograd_all_gguf_formats_cuda() {
             26, 27, 28, 29, 30, 34, 35, 39, 40, 41, 42, 43
         ]
     );
+}
+
+#[test]
+#[ignore = "requires a CubeCL device"]
+fn q4_decode_and_mixer_match_host() {
+    let device = Device::default();
+    // The four-row mixer needs 40 KiB of shared storage. Smaller devices
+    // exercise the ordinary projection with the same packed weights.
+    for (rows, cols) in [(256, 320), (4, 10240)] {
+        let mut raw = vec![];
+        let mut expected = vec![0.0f32; rows];
+        let x = (0..cols)
+            .map(|i| ((i % 13) as f32 - 6.0) / 8.0)
+            .collect::<Vec<_>>();
+        for (r, y) in expected.iter_mut().enumerate() {
+            for block in 0..cols / 32 {
+                raw.extend(half::f16::from_f32(0.125).to_le_bytes());
+                for i in 0..16 {
+                    let code = (r * 19 + block * 7 + i * 13) as u8;
+                    raw.push(code);
+                    let j = block * 32 + i;
+                    *y += 0.125
+                        * ((f32::from(code & 15) - 8.0) * x[j]
+                            + (f32::from(code >> 4) - 8.0) * x[j + 16]);
+                }
+            }
+        }
+        let w = PackedWeight::from_gguf(
+            &raw,
+            Shape::new([rows, cols]),
+            gguf_rs::GGMLType::Q4_0 as u32,
+            &device,
+        )
+        .unwrap();
+        let x = Tensor::<2>::from_data(TensorData::new(x, [1, cols]), &device);
+        assert_eq!(floats(w.matmul(x, 0).into_data()), expected);
+    }
 }
