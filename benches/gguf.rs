@@ -1,4 +1,4 @@
-use burn_gguf::{GgufLoader, burn::tensor::Device};
+use burn_gguf::GgufLoader;
 use criterion::Criterion;
 use cubecl::config::{CubeClRuntimeConfig, RuntimeConfig};
 use std::{env, hint::black_box};
@@ -19,12 +19,6 @@ mod model_kernels;
 mod model_layers;
 #[path = "support/packed.rs"]
 mod packed;
-
-fn finish_upload(device: &Device) {
-    device.sync().unwrap();
-    #[cfg(all(target_os = "macos", target_arch = "aarch64", feature = "metal"))]
-    burn_gguf::metal_upload::finish(device).unwrap();
-}
 
 #[path = "support/bench_device.rs"]
 mod bench_device;
@@ -52,12 +46,12 @@ fn bench(c: &mut Criterion) {
     CubeClRuntimeConfig::try_set(config);
     let runtime = bench_device::device(&name).expect("benchmark device");
     let device = runtime.device();
-    finish_upload(device);
+    device.sync().unwrap();
     let loader = GgufLoader::open(&fixture_path).unwrap();
     c.bench_function("gpu/synthetic_weight_resident/q4_0", |b| {
         b.iter(|| {
             let w = loader.tensor_gpu("q4_0", device).unwrap();
-            finish_upload(device);
+            device.sync().unwrap();
             black_box(w)
         })
     });

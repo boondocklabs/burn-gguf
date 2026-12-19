@@ -1,5 +1,5 @@
 //! Checkpoint-free dense layer components with the same shapes at each quant.
-use super::{finish_upload, packed::payload};
+use super::packed::payload;
 use burn_gguf::{
     PackedWeight,
     burn::{
@@ -98,7 +98,7 @@ fn bench_workload(c: &mut Criterion, device: &Device, workload: &Workload) {
             gamma: Param::from_tensor(Tensor::<1>::ones([hidden], device)),
             epsilon: 1e-6,
         };
-        finish_upload(device);
+        device.sync().unwrap();
         let mut group = c.benchmark_group(format!("{}/{label}", workload.group));
         for &tokens in workload.tokens {
             let x = input(tokens, hidden, device);

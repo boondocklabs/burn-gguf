@@ -1199,6 +1199,13 @@ fn native_gguf_iq_codebooks_metal() {
 
 #[cfg(all(feature = "metal", target_os = "macos"))]
 #[test]
+#[ignore = "requires native Metal"]
+fn cubecl_all_packed_formats_native_metal() {
+    check_all_cubecl_formats(Device::metal());
+}
+
+#[cfg(all(feature = "metal", target_os = "macos"))]
+#[test]
 #[ignore = "requires Metal and BURN_GGUF_PORTABLE=1"]
 fn cubecl_all_packed_formats_metal() {
     all_cubecl_formats(Device::wgpu_msl(burn::tensor::DeviceKind::DefaultDevice));
@@ -1260,6 +1267,10 @@ fn all_cubecl_formats(device: Device) {
         portable::force(),
         "set BURN_GGUF_PORTABLE=1 to test every CubeCL format"
     );
+    check_all_cubecl_formats(device);
+}
+
+fn check_all_cubecl_formats(device: Device) {
     let formats: Vec<_> = (0..44)
         .filter(|&format| format_layout(format).is_ok())
         .collect();

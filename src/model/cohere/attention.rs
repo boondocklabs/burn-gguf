@@ -80,9 +80,7 @@ pub struct NorthAttention {
     rope_base: f64,
     window: usize,
     pub(crate) reference: bool,
-    cuda_flash: bool,
-    #[cfg(all(feature = "metal", target_os = "macos"))]
-    metal_attention: bool,
+    flash_prefill: bool,
     pub(crate) kv_cache_f16: bool,
 }
 impl NorthAttention {
@@ -92,7 +90,6 @@ impl NorthAttention {
             .get(layer)
             .copied()
             .unwrap_or(layer % 4 != 0);
-        let force_reference = cfg.execution.reference_attention;
         Self {
             q_proj: PackedLinear::new(cfg.hidden_size, cfg.num_heads * cfg.head_dim),
             k_proj: PackedLinear::new(cfg.hidden_size, cfg.num_kv_heads * cfg.head_dim),
@@ -108,21 +105,14 @@ impl NorthAttention {
             rope_base: cfg.rope_base,
             window: if sliding { cfg.sliding_window } else { 0 },
             kv_cache_f16: cfg.kv_cache_f16,
-            reference: crate::target::Target::of(device) != crate::target::Target::Cuda
-                || force_reference
-                || cfg.head_dim > 256,
-            cuda_flash: cfg.execution.flash_prefill,
-            #[cfg(all(feature = "metal", target_os = "macos"))]
-            metal_attention: !force_reference
-                && !crate::packed::force_portable()
-                && crate::target::Target::of(device) == crate::target::Target::Metal
-                && cfg.kv_cache_f16
-                && cfg.head_dim == 128,
+            reference: cfg.execution.reference_attention
+                || !kernels::supports_gqa(device, cfg.head_dim),
+            flash_prefill: cfg.execution.flash_prefill,
         }
     }
 
     pub(super) fn uses_tiled_prefill(&self, device: &Device) -> bool {
-        !self.reference && self.cuda_flash && kernels::cuda_flash_enabled(device, self.head_dim)
+        !self.reference && self.flash_prefill && kernels::flash_enabled(device, self.head_dim)
     }
     /// Export the latest appended rows of a native attention ring in chronological
     /// order. The payload preserves the cache dtype and the already-applied RoPE.
@@ -435,7 +425,7 @@ impl NorthAttention {
                 key_start,
                 self.window,
                 keys,
-                self.cuda_flash,
+                self.flash_prefill,
             )
         };
         cache.end = position + seq;
@@ -517,32 +507,6 @@ impl NorthAttention {
         }
         let past_len = past.as_ref().map_or(0, |cache| cache.len);
         assert!(position >= past_len);
-        #[cfg(all(feature = "metal", target_os = "macos"))]
-        if self.metal_attention
-            && batch == 1
-            && seq == 1
-            && (1..65535).contains(&past_len)
-            && !q.is_autodiff()
-            && (self.window == 0 || past_len < self.window)
-            && kernels::metal::kv_append_enabled()
-        {
-            let keys = past_len + 1;
-            let mut cache = past.take().unwrap();
-            let capacity = if keys > cache.capacity {
-                keys.next_power_of_two().max(128)
-            } else {
-                cache.capacity
-            };
-            (cache.k, cache.v) =
-                kernels::metal::append_kv(k, v, cache.k, cache.v, past_len, capacity);
-            cache.capacity = capacity;
-            let result = self.forward_metal_attention(q, cache.k.clone(), cache.v.clone(), keys);
-            cache.start = position - past_len;
-            cache.end = position + 1;
-            cache.len = keys;
-            *past = Some(cache);
-            return result;
-        }
         if let Some(cache) = past.take() {
             k = Tensor::cat(vec![AttentionCache::prefix(cache.k, past_len), k], 2);
             v = Tensor::cat(vec![AttentionCache::prefix(cache.v, past_len), v], 2);
@@ -575,14 +539,6 @@ impl NorthAttention {
             graph_keys: 0,
         });
         let groups = self.num_heads / self.num_kv_heads;
-        #[cfg(all(feature = "metal", target_os = "macos"))]
-        if self.metal_attention
-            && !q.is_autodiff()
-            && batch == 1
-            && (seq == 1 || (seq <= 32 && keys <= 1024))
-        {
-            return self.forward_metal_attention(q, k, v, keys);
-        }
         // Represent the query heads sharing one KV head as extra query rows.
         let q = q.reshape([batch, self.num_kv_heads, groups * seq, self.head_dim]);
         let k = k.cast(FloatDType::F32);
@@ -610,24 +566,6 @@ impl NorthAttention {
             .reshape([batch, seq, self.num_heads * self.head_dim]);
         self.o_proj.forward(ctx)
     }
-
-    #[cfg(all(feature = "metal", target_os = "macos"))]
-    fn forward_metal_attention(
-        &self,
-        q: Tensor<4>,
-        k: Tensor<4>,
-        v: Tensor<4>,
-        keys: usize,
-    ) -> Tensor<3> {
-        let [batch, _, seq, width] = q.dims();
-        let groups = self.num_heads / self.num_kv_heads;
-        let q = q.reshape([batch, self.num_kv_heads, groups, seq, width]);
-        let ctx = kernels::metal::causal_attention(q, k, v, keys, self.window)
-            .reshape([batch, self.num_heads, seq, width])
-            .swap_dims(1, 2)
-            .reshape([batch, seq, self.num_heads * width]);
-        self.o_proj.forward(ctx)
-    }
 }
 
 #[cfg(all(
@@ -640,10 +578,27 @@ mod tests {
     #[test]
     #[ignore = "requires CUDA"]
     fn incremental_cache_matches_prefill_across_window_boundary_cuda() {
+        check_incremental_cache(Device::cuda(0));
+    }
+
+    #[cfg(all(feature = "metal", target_os = "macos"))]
+    #[test]
+    #[ignore = "requires native Metal"]
+    fn incremental_cache_matches_prefill_across_window_boundary_metal() {
+        check_incremental_cache(Device::metal());
+    }
+
+    #[cfg(all(feature = "metal", target_os = "macos"))]
+    #[test]
+    #[ignore = "requires Metal via WGPU"]
+    fn incremental_cache_matches_prefill_across_window_boundary_wgpu_metal() {
+        check_incremental_cache(Device::wgpu_msl(burn::tensor::DeviceKind::DefaultDevice));
+    }
+
+    fn check_incremental_cache(device: Device) {
         use crate::loader::tests::f32_bytes;
         use crate::packed::PackedWeight;
         use burn::tensor::{Shape, TensorData};
-        let device = Device::cuda(0);
         let cfg = NorthConfig {
             hidden_size: 4,
             num_heads: 2,
@@ -655,6 +610,7 @@ mod tests {
             ..NorthConfig::default()
         };
         let mut attn = NorthAttention::new(&cfg, 0, &device);
+        assert!(!attn.reference);
         let identity: Vec<f32> = (0..16)
             .map(|i| if i / 4 == i % 4 { 1.0 } else { 0.0 })
             .collect();
@@ -796,6 +752,13 @@ mod tests {
     #[cfg(all(feature = "metal", target_os = "macos"))]
     #[test]
     #[ignore = "requires Metal"]
+    fn north_reference_cache_crosses_sliding_window_native_metal() {
+        north_reference_cache_crosses_sliding_window(Device::metal());
+    }
+
+    #[cfg(all(feature = "metal", target_os = "macos"))]
+    #[test]
+    #[ignore = "requires Metal"]
     fn north_reference_cache_crosses_sliding_window_metal() {
         north_reference_cache_crosses_sliding_window(Device::wgpu_msl(
             burn::tensor::DeviceKind::DefaultDevice,
@@ -881,10 +844,6 @@ mod tests {
                 2,
                 &mut untrimmed,
             );
-            #[cfg(all(feature = "metal", target_os = "macos"))]
-            if width == 128 && attn.metal_attention && kernels::metal::kv_append_enabled() {
-                assert_eq!(untrimmed.as_ref().unwrap().capacity, 128);
-            }
             let mut branch = NorthCache {
                 layers: vec![untrimmed],
                 position: 3,

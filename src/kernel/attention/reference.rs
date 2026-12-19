@@ -1,7 +1,10 @@
 use burn::tensor::{Device, Tensor, TensorData};
 
 /// GGML_ROPE_TYPE_NORM: rotate adjacent coordinate pairs, not split halves.
-#[cfg(all(test, feature = "cuda"))]
+#[cfg(all(
+    test,
+    any(feature = "cuda", all(feature = "metal", target_os = "macos"))
+))]
 pub(super) fn rotary(x: Tensor<4>, position: usize, base: f64, device: &Device) -> Tensor<4> {
     let [_, _, seq, dim] = x.dims();
     RotaryTable::new(position, seq, dim, base, device).apply(x)

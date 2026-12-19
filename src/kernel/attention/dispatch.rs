@@ -14,7 +14,8 @@ use burn_cubecl::{
 };
 use cubecl::{
     CubeCount, CubeDim, calculate_cube_count_elemwise,
-    ir::{UIntKind, features::Plane},
+    client::Client,
+    ir::{FloatKind, UIntKind, features::Plane},
     prelude::TensorArg,
     tile::{launch::CopyEngine, stage::Pipelining},
 };
@@ -164,9 +165,38 @@ pub(crate) fn turnsense_causal(q: Tensor<3>, k: Tensor<3>, v: Tensor<3>) -> Tens
     )
 }
 
-pub(crate) fn cuda_flash_enabled(device: &burn::tensor::Device, dim: usize) -> bool {
-    matches!(dim, 64 | 128 | 256)
-        && crate::target::Target::of(device) == crate::target::Target::Cuda
+fn attention_client(device: &burn::tensor::Device) -> Option<Client> {
+    match device.clone().without_autodiff().as_dispatch() {
+        burn::backend::DispatchDevice::Cube(cube) => Some(cube.client()),
+        _ => None,
+    }
+}
+
+pub(crate) fn supports_gqa(device: &burn::tensor::Device, dim: usize) -> bool {
+    let Some(client) = attention_client(device) else {
+        return false;
+    };
+    let hw = &client.properties().hardware;
+    dim > 0
+        && dim <= PARTITION
+        && dim.is_multiple_of(2)
+        && fixed_plane(&client).is_some_and(|plane| PARTITION.is_multiple_of(plane))
+        && hw.max_units_per_cube.min(hw.max_cube_dim.0) as usize >= PARTITION
+}
+
+pub(crate) fn flash_enabled(device: &burn::tensor::Device, dim: usize) -> bool {
+    if !matches!(dim, 64 | 128 | 256) {
+        return false;
+    }
+    let Some(client) = attention_client(device) else {
+        return false;
+    };
+    let hw = &client.properties().hardware;
+    fixed_plane(&client).is_some_and(|plane| {
+        PARTITION.is_multiple_of(plane)
+            && plane * FLASH_QUERIES <= hw.max_units_per_cube.min(hw.max_cube_dim.0) as usize
+            && 2 * dim * ops::KV_TILE * size_of::<f32>() <= hw.max_shared_memory_size
+    })
 }
 
 /// Dense causal prefill with optional sliding windows and grouped KV heads.
@@ -203,7 +233,7 @@ pub(crate) fn attention_prefill(
     let [_, seq, _] = q.dims();
     if flash
         && seq > 1
-        && cuda_flash_enabled(&q.device(), dim)
+        && flash_enabled(&q.device(), dim)
         && !q.is_autodiff()
         && q.dtype() == DType::F32
         && matches!(k.dtype(), DType::F16 | DType::F32)
@@ -553,7 +583,12 @@ impl AttentionBackend for CubeBackend {
         assert_eq!(factors.dtype, DType::F32);
         let block = CubeDim::new_1d(128);
         unsafe {
-            ops::rotary_factors::launch_unchecked(
+            let launch = if factors.client.features().supports_type(FloatKind::F64) {
+                ops::rotary_factors::launch_unchecked::<f64>
+            } else {
+                ops::rotary_factors::launch_unchecked::<f32>
+            };
+            launch(
                 &factors.client,
                 calculate_cube_count_elemwise(&factors.client, seq * dim / 2, block),
                 block,
@@ -608,7 +643,7 @@ impl AttentionBackend for CubeBackend {
         };
         let weights = output(DType::F32);
         let ids = output(DType::I32);
-        let plane = fixed_plane(&probabilities).unwrap_or(1);
+        let plane = fixed_plane(&probabilities.client).unwrap_or(1);
         unsafe {
             if tokens == 1
                 && plane == 32
@@ -875,8 +910,8 @@ fn empty(input: &CubeTensor, shape: burn::tensor::Shape, dtype: DType) -> CubeTe
     )
 }
 
-fn fixed_plane(input: &CubeTensor) -> Option<usize> {
-    let properties = input.client.properties();
+fn fixed_plane(client: &Client) -> Option<usize> {
+    let properties = client.properties();
     let hw = &properties.hardware;
     let plane = hw.plane_size_max as usize;
     (plane > 0
@@ -911,14 +946,14 @@ fn rope_impl(
         return output;
     }
     // Neighboring heads reuse each sine and cosine during batched prefill.
-    let cuda = matches!(x.device, burn_cubecl::CubeDevice::Cuda(_));
+    let double = x.client.features().supports_type(FloatKind::F64);
     let head_group = if seq > 1 && dynamic.is_none() {
-        heads.min(if cuda { 8 } else { 4 })
+        heads.min(8)
     } else {
         1
     };
     let items = x.meta.shape()[0] * seq * heads.div_ceil(head_group) * (dim / 2);
-    let launch = if cuda {
+    let launch = if double {
         ops::rotary::launch_unchecked::<f64>
     } else {
         ops::rotary::launch_unchecked::<f32>
@@ -1107,7 +1142,7 @@ fn gqa_impl(
         return out;
     }
     let rows = batch * seq * heads;
-    let plane = fixed_plane(&q).expect("attention requires a fixed device plane");
+    let plane = fixed_plane(&q.client).expect("attention requires a fixed device plane");
     assert!(PARTITION.is_multiple_of(plane));
     let output = empty(&q, shape, q.dtype);
     let layout = LayoutLaunch::new(seq, heads, kv, capacity, keys, position, key_start, window);
@@ -1318,8 +1353,8 @@ fn cache_write_impl(
         query.as_ref().map_or(0, |q| q.meta.num_elements() / 2)
     };
     let pairs = k.meta.num_elements() / 2 + query_pairs;
-    let cuda = matches!(k.device, burn_cubecl::CubeDevice::Cuda(_));
-    let launch = match (cuda, cache_k.dtype) {
+    let double = k.client.features().supports_type(FloatKind::F64);
+    let launch = match (double, cache_k.dtype) {
         (true, DType::F16) => ops::append::launch_unchecked::<f64, f16>,
         (true, _) => ops::append::launch_unchecked::<f64, f32>,
         (false, DType::F16) => ops::append::launch_unchecked::<f32, f16>,
@@ -1350,14 +1385,28 @@ fn cache_write_impl(
     (rotated, cache_k, cache_v)
 }
 
-#[cfg(all(test, feature = "cuda"))]
+#[cfg(all(
+    test,
+    any(feature = "cuda", all(feature = "metal", target_os = "macos"))
+))]
 mod tests {
     use super::*;
     use burn::tensor::{Device, TensorData, activation};
+    #[cfg(feature = "cuda")]
     #[test]
     #[ignore = "requires CUDA"]
     fn warp_topk_matches_reference_values_indices_and_ties_cuda() {
-        let device = Device::cuda(0);
+        warp_topk_matches_reference_values_indices_and_ties(Device::cuda(0));
+    }
+
+    #[cfg(all(feature = "metal", target_os = "macos"))]
+    #[test]
+    #[ignore = "requires native Metal"]
+    fn warp_topk_matches_reference_values_indices_and_ties_metal() {
+        warp_topk_matches_reference_values_indices_and_ties(Device::metal());
+    }
+
+    fn warp_topk_matches_reference_values_indices_and_ties(device: Device) {
         for experts in [4usize, 32, 33, 127, 128] {
             for tokens in [1usize, 3] {
                 for ties in [false, true] {
@@ -1433,10 +1482,21 @@ mod tests {
             ],
         );
     }
+    #[cfg(feature = "cuda")]
     #[test]
     #[ignore = "requires CUDA"]
     fn dynamic_positions_match_static_attention_cuda() {
-        let device = Device::cuda(0);
+        dynamic_positions_match_static_attention(Device::cuda(0));
+    }
+
+    #[cfg(all(feature = "metal", target_os = "macos"))]
+    #[test]
+    #[ignore = "requires native Metal"]
+    fn dynamic_positions_match_static_attention_metal() {
+        dynamic_positions_match_static_attention(Device::metal());
+    }
+
+    fn dynamic_positions_match_static_attention(device: Device) {
         let q = Tensor::<3>::from_data(
             TensorData::new(
                 (0..512)
@@ -1505,10 +1565,21 @@ mod tests {
             }
         }
     }
+    #[cfg(feature = "cuda")]
     #[test]
     #[ignore = "requires CUDA"]
     fn long_decode_matches_reference_for_prefix_and_wrapped_cache_cuda() {
-        let device = Device::cuda(0);
+        long_decode_matches_reference_for_prefix_and_wrapped_cache(Device::cuda(0));
+    }
+
+    #[cfg(all(feature = "metal", target_os = "macos"))]
+    #[test]
+    #[ignore = "requires native Metal"]
+    fn long_decode_matches_reference_for_prefix_and_wrapped_cache_metal() {
+        long_decode_matches_reference_for_prefix_and_wrapped_cache(Device::metal());
+    }
+
+    fn long_decode_matches_reference_for_prefix_and_wrapped_cache(device: Device) {
         let (heads, kv, dim) = (4, 2, 128);
         let data = |len: usize, step: usize| {
             (0..len)
@@ -1575,10 +1646,21 @@ mod tests {
             );
         }
     }
+    #[cfg(feature = "cuda")]
     #[test]
     #[ignore = "requires CUDA"]
     fn half_kv_attention_matches_rounded_f32_cuda() {
-        let device = Device::cuda(0);
+        half_kv_attention_matches_rounded_f32(Device::cuda(0));
+    }
+
+    #[cfg(all(feature = "metal", target_os = "macos"))]
+    #[test]
+    #[ignore = "requires native Metal"]
+    fn half_kv_attention_matches_rounded_f32_metal() {
+        half_kv_attention_matches_rounded_f32(Device::metal());
+    }
+
+    fn half_kv_attention_matches_rounded_f32(device: Device) {
         let q = Tensor::<3>::from_data(
             TensorData::new(
                 (0..4 * 128)
@@ -1656,10 +1738,25 @@ mod tests {
             }
         }
     }
+    #[cfg(feature = "cuda")]
     #[test]
     #[ignore = "requires CUDA"]
     fn native_rope_matches_reference_cuda() {
-        let device = Device::cuda(0);
+        native_rope_matches_reference(Device::cuda(0));
+    }
+
+    #[cfg(all(feature = "metal", target_os = "macos"))]
+    #[test]
+    #[ignore = "requires native Metal"]
+    fn native_rope_matches_reference_metal() {
+        native_rope_matches_reference(Device::metal());
+    }
+
+    fn native_rope_matches_reference(device: Device) {
+        let double = attention_client(&device)
+            .unwrap()
+            .features()
+            .supports_type(FloatKind::F64);
         for (dim, heads) in [(2, 4), (128, 6), (128, 17)] {
             let data: Vec<f32> = (0..2 * 3 * heads * dim)
                 .map(|i| (i as f32 % 17.0 - 8.0) * 0.125)
@@ -1681,20 +1778,45 @@ mod tests {
                 .to_data()
                 .try_to_vec::<f32>()
                 .unwrap();
-                for (a, b) in actual.iter().zip(expected) {
-                    assert!(
-                        (a - b).abs() < 2e-6,
-                        "position {position}, dim {dim}: {a} != {b}"
-                    );
-                }
+                // Rounding a frequency to FP32 introduces a phase error proportional
+                // to the position. The reference evaluates the angle in FP64.
+                let tolerance = if double {
+                    2e-6
+                } else {
+                    2e-6 + (position + 2) as f32 * f32::EPSILON
+                };
+                let error = actual
+                    .iter()
+                    .zip(expected)
+                    .map(|(a, b)| {
+                        assert!(a.is_finite() && b.is_finite());
+                        (a - b).abs()
+                    })
+                    .fold(0.0, f32::max);
+                eprintln!("position {position}, dim {dim}: max rotary error {error}");
+                assert!(
+                    error < tolerance,
+                    "position {position}, dim {dim}: {error} >= {tolerance}"
+                );
             }
         }
     }
 
+    #[cfg(feature = "cuda")]
     #[test]
     #[ignore = "requires CUDA"]
     fn shared_rotary_factors_match_separate_ops_with_wrapped_cache_cuda() {
-        let device = Device::cuda(0);
+        shared_rotary_factors_match_separate_ops_with_wrapped_cache(Device::cuda(0));
+    }
+
+    #[cfg(all(feature = "metal", target_os = "macos"))]
+    #[test]
+    #[ignore = "requires native Metal"]
+    fn shared_rotary_factors_match_separate_ops_with_wrapped_cache_metal() {
+        shared_rotary_factors_match_separate_ops_with_wrapped_cache(Device::metal());
+    }
+
+    fn shared_rotary_factors_match_separate_ops_with_wrapped_cache(device: Device) {
         let (batch, seq, heads, kv, dim, capacity) = (2, 64, 10, 2, 16, 96);
         let input = |width, seed| {
             let data: Vec<f32> = (0..batch * seq * width)
@@ -1740,27 +1862,46 @@ mod tests {
             }
         }
     }
+    #[cfg(feature = "cuda")]
     #[test]
     #[ignore = "requires CUDA"]
     fn batched_and_native_attention_read_wrapped_ring_cuda() {
         for (dim, seq, keys) in [(64, 7, 513), (128, 32, 1024), (256, 5, 1025)] {
-            check_attention_range(dim, seq, keys, keys + 15, 4);
+            check_attention_range(Device::cuda(0), dim, seq, keys, keys + 15, 4);
         }
     }
 
+    #[cfg(feature = "cuda")]
     #[test]
     #[ignore = "requires CUDA"]
     fn tiled_attention_reads_contiguous_cache_range_cuda() {
         for (dim, seq, keys, start) in [(64, 36, 79, 0), (128, 33, 62, 7), (256, 37, 64, 8)] {
-            check_attention_range(dim, seq, keys, start, 4);
+            check_attention_range(Device::cuda(0), dim, seq, keys, start, 4);
         }
-        check_attention_range(128, 32, 1024, 1039, 8);
-        check_attention_range(128, 256, 1024, 1039, 8);
-        check_attention_range(128, 64, 2048, 0, 16);
+        check_attention_range(Device::cuda(0), 128, 32, 1024, 1039, 8);
+        check_attention_range(Device::cuda(0), 128, 256, 1024, 1039, 8);
+        check_attention_range(Device::cuda(0), 128, 64, 2048, 0, 16);
     }
 
-    fn check_attention_range(dim: usize, seq: usize, keys: usize, start: usize, heads: usize) {
-        let device = Device::cuda(0);
+    #[cfg(all(feature = "metal", target_os = "macos"))]
+    #[test]
+    #[ignore = "requires native Metal"]
+    fn flash_prefill_reads_wrapped_ring_metal() {
+        let device = Device::metal();
+        for dim in [64, 128, 256] {
+            assert!(flash_enabled(&device, dim));
+            check_attention_range(device.clone(), dim, 35, 93, 73, 4);
+        }
+    }
+
+    fn check_attention_range(
+        device: Device,
+        dim: usize,
+        seq: usize,
+        keys: usize,
+        start: usize,
+        heads: usize,
+    ) {
         let (batch, kv, capacity) = (2, 2, keys + 17);
         let data = |n: usize, scale: usize| {
             (0..n)
@@ -1871,10 +2012,21 @@ mod tests {
             }
         }
     }
+    #[cfg(feature = "cuda")]
     #[test]
     #[ignore = "requires CUDA"]
     fn native_gqa_matches_reference_partitions_and_masks_cuda() {
-        let device = Device::cuda(0);
+        native_gqa_matches_reference_partitions_and_masks(Device::cuda(0));
+    }
+
+    #[cfg(all(feature = "metal", target_os = "macos"))]
+    #[test]
+    #[ignore = "requires native Metal"]
+    fn native_gqa_matches_reference_partitions_and_masks_metal() {
+        native_gqa_matches_reference_partitions_and_masks(Device::metal());
+    }
+
+    fn native_gqa_matches_reference_partitions_and_masks(device: Device) {
         for dim in [2, 128] {
             for keys in [7, 513] {
                 let capacity = keys + 17;

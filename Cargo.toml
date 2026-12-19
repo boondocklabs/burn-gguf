@@ -12,7 +12,7 @@ default = ["cuda"]
 cuda = ["burn/cuda", "burn-cubecl/cuda", "cubecl/cuda", "cubecl/cuda-cpp"]
 kernel-bench = []
 ane = ["dep:ane"]
-metal = ["burn/metal", "burn/wgpu-msl", "burn-cubecl/metal", "cubecl/metal", "cubecl/wgpu", "dep:objc2-metal", "dep:block2"]
+metal = ["burn/metal", "burn/wgpu-msl", "burn-cubecl/metal", "cubecl/metal", "cubecl/wgpu"]
 vulkan = ["burn/vulkan", "burn-cubecl/vulkan", "cubecl/vulkan"]
 chat-tui = ["dep:ratatui", "dep:crossterm", "dep:tokenizers", "dep:tracing-subscriber", "dep:hf-hub", "dep:tui-markdown", "sampling"]
 sampling = ["dep:rand"]
@@ -34,8 +34,6 @@ path = "src/bin/train/main.rs"
 required-features = ["gguf-train", "cuda"]
 
 [target.'cfg(target_os = "macos")'.dependencies]
-objc2-metal = { version = "0.3.2", optional = true, features = ["MTLBuffer", "MTLDevice", "MTLResource", "block2"] }
-block2 = { version = "0.6", optional = true }
 ane = { git = "https://github.com/computer-graphics-tools/ane", rev = "ffcb30fe6db81e0644eb52052935845f327e28eb", optional = true }
 
 [dependencies]

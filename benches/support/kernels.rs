@@ -1,4 +1,3 @@
-use super::finish_upload;
 use burn_gguf::{
     GgufLoader, PackedWeight,
     burn::tensor::{Device, Int, Shape, Tensor, TensorData},
@@ -176,7 +175,7 @@ fn measure_projection_batch<const D: usize>(
                 .iter()
                 .all(|x| x.is_finite())
         );
-        finish_upload(device);
+        device.sync().unwrap();
         if batch == 1 {
             b.iter(|| {
                 let output = project();

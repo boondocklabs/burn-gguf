@@ -943,7 +943,6 @@ version = "0.1.0"
 dependencies = [
  "ane",
  "anyhow",
- "block2",
  "burn",
  "burn-cubecl",
  "bytes",
@@ -962,7 +961,6 @@ dependencies = [
  "memmap2",
  "minijinja",
  "minijinja-contrib",
- "objc2-metal",
  "rand 0.9.5",
  "ratatui",
  "rayon",

@@ -3,8 +3,6 @@
 pub mod error;
 pub mod kernel;
 pub mod loader;
-#[cfg(all(feature = "metal", target_os = "macos", target_arch = "aarch64"))]
-pub mod metal_upload;
 pub mod model;
 pub mod packed;
 pub mod quantized_format;

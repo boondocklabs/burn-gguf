@@ -98,11 +98,7 @@ pub fn run(
         #[cfg(all(target_os = "macos", not(feature = "metal")))]
         anyhow::bail!("build the Mac TUI with --features chat-tui,metal");
         #[cfg(all(target_os = "macos", target_arch = "aarch64", feature = "metal"))]
-        let (device, use_metal_upload) = if loader.model().model_family() == "cohere2moe" {
-            (Device::metal(), false)
-        } else {
-            (burn_gguf::metal_upload::loading_device(), true)
-        };
+        let device = Device::metal();
         #[cfg(all(target_os = "macos", not(target_arch = "aarch64"), feature = "metal"))]
         let device = Device::wgpu_msl(burn::tensor::DeviceKind::DefaultDevice);
         #[cfg(all(target_os = "linux", feature = "vulkan"))]
@@ -135,10 +131,6 @@ pub fn run(
             None => load_text_model(&loader, options, &device),
         }?;
         device.sync()?;
-        #[cfg(all(target_os = "macos", target_arch = "aarch64", feature = "metal"))]
-        if use_metal_upload {
-            burn_gguf::metal_upload::finish(&device)?;
-        }
         let tokenizer = tokenizer_task
             .join()
             .map_err(|_| anyhow::anyhow!("tokenizer loader panicked"))??;
