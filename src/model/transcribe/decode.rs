@@ -6,10 +6,7 @@ use super::{
     },
     *,
 };
-use crate::{
-    kernel::attention,
-    model::{decoder::capture_step, turnsense_kernels},
-};
+use crate::{kernel::attention, model::decoder::capture_step};
 use burn::{
     backend::{Backend, Dispatch},
     tensor::{Int, IntDType},
@@ -18,17 +15,6 @@ use burn::{
 struct Cache {
     audio: Pair,
     history: Pair,
-}
-
-fn norm(x: Tensor<2>, weight: &Norm) -> Tensor<2> {
-    let shape = x.dims();
-    let width = weight.0.dims()[0];
-    turnsense_kernels::rms_norm_matrix(
-        x.reshape([shape[1] / width, width]),
-        weight.0.clone().unsqueeze(),
-        2.44140625e-10,
-    )
-    .reshape(shape)
 }
 
 pub(in crate::model::transcribe) fn decode(
@@ -67,13 +53,13 @@ pub(in crate::model::transcribe) fn decode(
             let mut x = embedding.embedding(token.clone()).reshape([1, 1024]);
             for (layer, cache) in model.layers.iter().zip(&caches) {
                 let a = &layer.attention;
-                let y = norm(x.clone(), &layer.self_norm);
+                let y = layer.self_norm.apply_fused(x.clone());
                 let (q, (k, v)) = rotary::append(
                     a.q.apply(y.clone()),
                     a.k.apply(y.clone()),
                     a.v.apply(y),
-                    a.q_norm.0.clone(),
-                    a.k_norm.0.clone(),
+                    a.q_norm.weight.clone(),
+                    a.k_norm.weight.clone(),
                     &cache.history,
                     phases.clone(),
                     position.clone(),
@@ -82,7 +68,9 @@ pub(in crate::model::transcribe) fn decode(
                     attention::graph_attention(q, k, v, position.clone(), 8, 4, 128, LIMIT, 0);
                 x = x + a.o.apply(ctx.reshape([1, 1024]));
                 let a = &layer.cross;
-                let q = norm(a.q.apply(norm(x.clone(), &layer.cross_norm)), &a.q_norm);
+                let q = a
+                    .q_norm
+                    .apply_fused(a.q.apply(layer.cross_norm.apply_fused(x.clone())));
                 // A query at the final encoder position sees the entire clip.
                 let ctx = attention::gqa(
                     q.reshape([1, 1, 1024]),
@@ -97,9 +85,9 @@ pub(in crate::model::transcribe) fn decode(
                     frames,
                 );
                 x = x + a.o.apply(ctx.reshape([1, 1024]));
-                x = x.clone() + layer.ffn.apply(norm(x, &layer.ffn_norm));
+                x = x.clone() + layer.ffn.apply(layer.ffn_norm.apply_fused(x));
             }
-            embedding.matmul(norm(x, &model.norm), 0).argmax(1)
+            embedding.matmul(model.norm.apply_fused(x), 0).argmax(1)
         };
         // Let the first two real tokens compile and tune the identical step.
         if graphs && pos == 2 {

@@ -42,7 +42,11 @@ impl Weights<'_> {
         ))
     }
     pub fn norm(&self, name: &str, size: usize) -> Result<Norm> {
-        Ok(Norm(self.get(&format!("{name}.weight"), [size])?))
+        Ok(Norm {
+            weight: self.get(&format!("{name}.weight"), [size])?,
+            // Execution::gguf checks plane capabilities before enabling Auto.
+            fused: matches!(self.0, Source::Gguf(_, super::Execution::Auto)),
+        })
     }
     pub fn linear(&self, name: &str, input: usize, output: usize, bias: bool) -> Result<Linear> {
         let key = format!("{name}.weight");
@@ -146,14 +150,33 @@ impl Linear {
         }
     }
 }
-pub(super) struct Norm(Tensor<1>);
+pub(super) struct Norm {
+    weight: Tensor<1>,
+    fused: bool,
+}
 impl Norm {
-    pub fn apply(&self, x: Tensor<2>) -> Tensor<2> {
+    const EPSILON: f32 = 2.44140625e-10;
+
+    fn apply_fused(&self, x: Tensor<2>) -> Tensor<2> {
         let shape = x.dims();
-        let n = self.0.dims()[0];
+        let width = self.weight.dims()[0];
+        crate::model::turnsense_kernels::rms_norm_matrix(
+            x.reshape([shape[0] * (shape[1] / width), width]),
+            self.weight.clone().unsqueeze(),
+            Self::EPSILON,
+        )
+        .reshape(shape)
+    }
+
+    pub fn apply(&self, x: Tensor<2>) -> Tensor<2> {
+        if self.fused {
+            return self.apply_fused(x);
+        }
+        let shape = x.dims();
+        let n = self.weight.dims()[0];
         let x = x.reshape([shape[0] * (shape[1] / n), n]);
-        let scale = (x.clone().square().mean_dim(1) + 2.44140625e-10).sqrt();
-        (x / scale * self.0.clone().unsqueeze::<2>()).reshape(shape)
+        let scale = (x.clone().square().mean_dim(1) + Self::EPSILON).sqrt();
+        (x / scale * self.weight.clone().unsqueeze::<2>()).reshape(shape)
     }
 }
 pub(super) struct Ffn {

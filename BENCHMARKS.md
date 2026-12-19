@@ -124,6 +124,68 @@ Both formats repeated a sentence on `pt_br-1829__row_000739`, accounting for
 139 character edits each. Excluding only that clip gives 3.97% CER for Q8_0
 and 4.10% for Q4_K. The table includes all clips.
 
+### Matched RTX 4080 and 4090 profile
+
+Both hosts ran `auto` at `6b17e76` and then the same CubeCL changes on top
+of that commit. The optimized build uses the decoder's fused RMSNorm for
+multi-frame inputs and a packed Q8_0 matrix-vector kernel for one-token
+projections. Each lane reads four signed weights and accumulates in FP32.
+Both changes use device capabilities and retain the generic fallback.
+
+| GPU | Format | Baseline | Optimized | Throughput gain |
+| --- | --- | ---: | ---: | ---: |
+| RTX 4090 | Q8_0 | 263.10× | 327.39× | +24.4% |
+| RTX 4090 | Q4_K | 302.33× | 353.91× | +17.1% |
+| RTX 4080 | Q8_0 | 232.35× | 283.82× | +22.2% |
+| RTX 4080 | Q4_K | 272.02× | 320.81× | +17.9% |
+
+Each measurement covers two timed passes after warm-up with alternating
+model order. All 112 timed outputs on each GPU matched the corresponding
+baseline transcripts. Host CPUs, drivers and CUDA toolkits differ, so the
+ratios describe these two systems.
+
+In separate synchronized baseline runs, the 4090 spent about 29 ms per
+clip in encoder input upload, encoder and bridge versus 34 ms on the 4080.
+Q4_K graph replay including token readback averaged 18.38 ms on the 4090
+and 18.26 ms on the 4080. Q8_0 replay took 26.95 and 29.13 ms respectively.
+These stage timers add synchronization and are excluded from throughput.
+
+CUPTI kernel activity on the English clip below explains why Q4_K decode
+scales poorly. The 4090 saved 0.41 ms on graph matrix-vector kernels
+(4.28 vs 4.69 ms), but spent 0.12 ms more in RMSNorm and 0.07 ms more
+in binary operations. Attention partition and merge took about 1.6 ms
+on either GPU. Total Q4_K graph kernel time was 8.82 vs 9.02 ms.
+
+The optimized build removed 499 kernel launches before graph replay per
+format on each GPU. On the 4090 the summed kernel time outside the graphs
+only fell from 22.61 to 21.57 ms across both formats. Much of the benefit
+came from shorter gaps between kernels. Q8_0 graph kernel time fell from
+13.06 to 10.45 ms on the 4090 and from 14.51 to 11.98 ms on the 4080.
+Q4_K graph kernel time stayed nearly flat at 8.84 and 8.97 ms respectively.
+These sums exclude host work and gaps between kernels.
+
+### GeForce RTX 4090 results
+
+Ryzen 9 5950X, GeForce RTX 4090 (450 W power limit), Linux x86-64,
+driver 595.104.02, CUDA Toolkit 13.1, commit `8def33f`. Both GGUFs, the
+manifest and the audio files matched the Metal benchmark inputs by SHA-256.
+
+| Mode | Q8_0 mean time | Q8_0 real-time multiple | Q4_K mean time | Q4_K real-time multiple |
+| --- | ---: | ---: | ---: | ---: |
+| `reference` | 12.80 s | 38.15× | 13.19 s | 37.02× |
+| `fused` | 3.48 s | 140.47× | 3.98 s | 122.63× |
+| `graph` | 2.20 s | 221.93× | 2.47 s | 198.08× |
+| `auto` (default) | 1.84 s | 265.56× | 1.61 s | 304.07× |
+
+Mean times cover one 488.4-second pass. Compared with `reference`, `auto`
+was 6.96× faster for Q8_0 and 8.21× faster for Q4_K. Q8_0 led in the three
+FP32 modes. With mixed-precision prefill enabled, Q4_K delivered 14.5%
+higher throughput and finished first in all 56 timed pairs.
+
+All 448 timed transcripts across the four modes matched the corresponding
+Metal and RTX 4080 `auto` outputs for the same format. Q8_0 scored 7.18% CER
+and 11.53% WER. Q4_K scored 7.30% CER and 11.39% WER.
+
 ### GeForce RTX 4080 results
 
 The tables below use the same 28 clips as Metal.
@@ -174,13 +236,16 @@ above was measured separately without the profiler.
 
 #### Reproducing the comparison
 
-Linux x86-64, driver 620.70.10, CUDA Toolkit 13.5, 320 W power limit.
-The pinned cudarc release supported bindings through CUDA 13.4, so this run
-selected those bindings with a process-local environment variable. To repeat
-with the same files and scoring script as above, run each mode separately.
+The RTX 4080 used Linux x86-64, driver 620.70.10, CUDA Toolkit 13.5 and a
+320 W power limit. The pinned cudarc release supported bindings through CUDA
+13.4, so the 4080 run selected those bindings explicitly. The RTX 4090 used
+the installed CUDA 13.1 toolkit without an override. Run each mode separately
+with the same files and scoring script as above.
 
 ```sh
-export CUDARC_CUDA_VERSION=13040 BURN_GGUF_BENCH_DEVICE=cuda
+# For the RTX 4080 setup with CUDA 13.5 only, uncomment the next line.
+# export CUDARC_CUDA_VERSION=13040
+export BURN_GGUF_BENCH_DEVICE=cuda
 for mode in reference fused graph auto; do
   BURN_GGUF_NANO_EXECUTION="$mode" \
     cargo bench --locked --features speech --bench transcribe-bench -- \
