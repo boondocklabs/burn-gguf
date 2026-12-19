@@ -33,11 +33,20 @@ pub(super) fn add_rms_norm(
     update: BurnTensor<3>,
     norm: &RmsNorm,
 ) -> (BurnTensor<3>, BurnTensor<3>) {
+    add_rms_norm_weighted(residual, update, norm.gamma.val(), norm.epsilon as f32)
+}
+
+pub(super) fn add_rms_norm_weighted<const D: usize>(
+    residual: BurnTensor<D>,
+    update: BurnTensor<D>,
+    weight: BurnTensor<1>,
+    epsilon: f32,
+) -> (BurnTensor<D>, BurnTensor<D>) {
     let (sum, normalized) = Dispatch::turnsense_add_rms_norm(
         residual.into_dispatch(),
         update.into_dispatch(),
-        norm.gamma.val().into_dispatch(),
-        norm.epsilon as f32,
+        weight.into_dispatch(),
+        epsilon,
     );
     (
         BurnTensor::from_dispatch(sum),
@@ -45,7 +54,7 @@ pub(super) fn add_rms_norm(
     )
 }
 
-pub(super) fn swiglu(gate: BurnTensor<3>, up: BurnTensor<3>) -> BurnTensor<3> {
+pub(super) fn swiglu<const D: usize>(gate: BurnTensor<D>, up: BurnTensor<D>) -> BurnTensor<D> {
     BurnTensor::from_dispatch(Dispatch::turnsense_swiglu(
         gate.into_dispatch(),
         up.into_dispatch(),
@@ -255,14 +264,7 @@ impl TurnSenseBackend for CubeBackend {
                 rows,
                 width / 4,
                 weight_per_row,
-                if rows == 1
-                    && width == 1024
-                    && x.client.properties().hardware.plane_size_min as usize == plane
-                {
-                    width / 4 / plane
-                } else {
-                    0
-                },
+                decoder_chunks(&x, rows, width, plane),
             );
         }
         out
@@ -278,8 +280,8 @@ impl TurnSenseBackend for CubeBackend {
         let update = into_contiguous(update);
         let weight = into_contiguous(weight);
         let shape = residual.meta.shape();
-        let width = shape[2];
-        let rows = shape[0] * shape[1];
+        let width = shape[shape.num_dims() - 1];
+        let rows = shape.num_elements() / width;
         assert_eq!(shape, update.meta.shape());
         assert!(width.is_multiple_of(4) && weight.meta.shape().as_slice() == [width]);
         assert_eq!(
@@ -303,6 +305,7 @@ impl TurnSenseBackend for CubeBackend {
                 epsilon,
                 rows,
                 width / 4,
+                decoder_chunks(&residual, rows, width, plane),
             );
         }
         (sum, normalized)
@@ -452,6 +455,15 @@ impl TurnSenseBackend for CubeBackend {
     }
 }
 
+fn decoder_chunks(x: &CubeTensor, rows: usize, width: usize, plane: usize) -> usize {
+    if rows == 1 && width == 1024 && x.client.properties().hardware.plane_size_min as usize == plane
+    {
+        width / 4 / plane
+    } else {
+        0
+    }
+}
+
 #[cube(launch_unchecked)]
 fn rms_norm_rows(
     x: &Tensor<Vector<f32, Const<4>>>,
@@ -529,6 +541,7 @@ fn add_rms_norm_rows(
     epsilon: f32,
     #[comptime] rows: usize,
     #[comptime] width4: usize,
+    #[comptime] chunks: usize,
 ) {
     let plane = PLANE_DIM as usize;
     let row = CUBE_POS_X as usize * (128 / plane) + UNIT_POS_X as usize / plane;
@@ -538,6 +551,25 @@ fn add_rms_norm_rows(
     let lane = UNIT_POS_PLANE as usize;
     let row_start = row * width4;
     let mut squares = Vector::<f32, Const<4>>::new(0.0);
+    // Keep the sum live across the reduction for a single decoder row.
+    if comptime!(chunks > 0) {
+        let mut values = Array::<Vector<f32, Const<4>>>::new(chunks);
+        #[unroll]
+        for j in 0..chunks {
+            let i = lane + j * plane;
+            let value = residual[i] + update[i];
+            sum[i] = value;
+            values[j] = value;
+            squares += value * value;
+        }
+        let scale = Vector::<f32, Const<4>>::new(rms_scale(squares, epsilon, width4));
+        #[unroll]
+        for j in 0..chunks {
+            let i = lane + j * plane;
+            normalized[i] = (values[j] * scale) * weight[i];
+        }
+        return;
+    }
     let mut i = lane;
     while i < width4 {
         let offset = row_start + i;

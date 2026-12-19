@@ -14,6 +14,11 @@ pub(super) enum Source<'a> {
 }
 pub(super) struct Weights<'a>(pub Source<'a>, pub &'a Device);
 impl Weights<'_> {
+    pub(super) fn fused(&self) -> bool {
+        // Execution::gguf already checked the device's fixed-plane capabilities.
+        matches!(self.0, Source::Gguf(_, super::Execution::Auto))
+    }
+
     pub fn values(&self, name: &str, shape: &[usize]) -> Result<Vec<f32>> {
         let t = match &self.0 {
             Source::Safe(t) => t.tensor(name)?,
@@ -44,8 +49,7 @@ impl Weights<'_> {
     pub fn norm(&self, name: &str, size: usize) -> Result<Norm> {
         Ok(Norm {
             weight: self.get(&format!("{name}.weight"), [size])?,
-            // Execution::gguf checks plane capabilities before enabling Auto.
-            fused: matches!(self.0, Source::Gguf(_, super::Execution::Auto)),
+            fused: self.fused(),
         })
     }
     pub fn linear(&self, name: &str, input: usize, output: usize, bias: bool) -> Result<Linear> {
@@ -62,7 +66,7 @@ impl Weights<'_> {
                 Matrix::Packed(Box::new(packed))
             }
             Source::Safe(_) => {
-                let shape = if name.contains(".pointwise_conv") {
+                let shape = if name.contains(".pointwise_conv") || name == "aux_ctc.heads.8.net.1" {
                     vec![output, input, 1]
                 } else {
                     vec![output, input]
@@ -84,6 +88,7 @@ impl Weights<'_> {
     }
     pub fn ffn(&self, name: &str, size: usize, bias: bool) -> Result<Ffn> {
         Ok(Ffn {
+            fused: self.fused() && bias,
             up: self.linear(&format!("{name}.up_proj"), size, 3 * size, bias)?,
             gate: self.linear(&format!("{name}.gate_proj"), size, 3 * size, bias)?,
             down: self.linear(&format!("{name}.down_proj"), 3 * size, size, bias)?,
@@ -139,11 +144,14 @@ impl Linear {
                 .reshape([1, w.shape()[2]]),
         })
     }
-    pub fn apply(&self, x: Tensor<2>) -> Tensor<2> {
-        let y = match &self.weight {
+    fn project(&self, x: Tensor<2>) -> Tensor<2> {
+        match &self.weight {
             Matrix::Dense(w) => x.matmul(w.clone().transpose()),
             Matrix::Packed(w) => w.matmul(x, 0),
-        };
+        }
+    }
+    pub fn apply(&self, x: Tensor<2>) -> Tensor<2> {
+        let y = self.project(x);
         match &self.bias {
             Some(b) => y + b.clone().unsqueeze::<2>(),
             None => y,
@@ -156,6 +164,27 @@ pub(super) struct Norm {
 }
 impl Norm {
     const EPSILON: f32 = 2.44140625e-10;
+
+    pub fn add_normalize(&self, residual: Tensor<2>, update: Tensor<2>) -> (Tensor<2>, Tensor<2>) {
+        if !self.fused {
+            let sum = residual + update;
+            return (sum.clone(), self.apply(sum));
+        }
+        self.add_normalize_fused(residual, update)
+    }
+
+    fn add_normalize_fused(
+        &self,
+        residual: Tensor<2>,
+        update: Tensor<2>,
+    ) -> (Tensor<2>, Tensor<2>) {
+        crate::model::turnsense_kernels::add_rms_norm_weighted(
+            residual,
+            update,
+            self.weight.clone(),
+            Self::EPSILON,
+        )
+    }
 
     fn apply_fused(&self, x: Tensor<2>) -> Tensor<2> {
         let shape = x.dims();
@@ -180,12 +209,23 @@ impl Norm {
     }
 }
 pub(super) struct Ffn {
+    fused: bool,
     up: Linear,
     gate: Linear,
     down: Linear,
 }
 impl Ffn {
     pub fn apply(&self, x: Tensor<2>) -> Tensor<2> {
+        if self.fused
+            && let (Some(g), Some(u)) = (&self.gate.bias, &self.up.bias)
+        {
+            return self.down.apply(super::encoder_kernels::swiglu(
+                self.gate.project(x.clone()),
+                self.up.project(x),
+                g.clone(),
+                u.clone(),
+            ));
+        }
         self.down
             .apply(activation::silu(self.gate.apply(x.clone())) * self.up.apply(x))
     }
@@ -217,15 +257,26 @@ impl Attention {
         }
         y.reshape([seq, heads, self.dim]).swap_dims(0, 1)
     }
+    fn normalized_heads(&self, x: Tensor<2>, norm: &Norm, tables: Option<&Tables>) -> Tensor<3> {
+        if norm.fused
+            && self.dim == 96
+            && let Some((cos, sin)) = tables
+        {
+            let y = super::rotary::encoder_heads(x, norm.weight.clone(), cos.clone(), sin.clone());
+            return self.heads(y, None);
+        }
+        self.heads(norm.apply(x), tables)
+    }
+
     pub fn keys_values(&self, x: Tensor<2>, tables: Option<&Tables>) -> Kv {
         (
-            self.heads(self.k_norm.apply(self.k.apply(x.clone())), tables),
+            self.normalized_heads(self.k.apply(x.clone()), &self.k_norm, tables),
             self.heads(self.v.apply(x), None),
         )
     }
     pub fn apply(&self, x: Tensor<2>, (k, v): &Kv, tables: Option<&Tables>) -> Tensor<2> {
         let shape = x.dims();
-        let q = self.heads(self.q_norm.apply(self.q.apply(x)), tables);
+        let q = self.normalized_heads(self.q.apply(x), &self.q_norm, tables);
         // Decoder self-attention shares one KV head between adjacent queries.
         let expand = |y: &Tensor<3>| {
             let [h, s, d] = y.dims();
@@ -238,8 +289,60 @@ impl Attention {
                     .reshape([8, s, d])
             }
         };
-        let scores = q.matmul(expand(k).transpose()) / (self.dim as f32).sqrt();
-        let context = activation::softmax(scores, 2).matmul(expand(v));
+        let scores = q.matmul(expand(k).transpose());
+        let weights = if self.q_norm.fused && self.dim == 96 {
+            super::encoder_kernels::softmax(scores)
+        } else {
+            activation::softmax(scores / (self.dim as f32).sqrt(), 2)
+        };
+        let context = weights.matmul(expand(v));
         self.o.apply(context.swap_dims(0, 1).reshape(shape))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    #[ignore = "requires a CubeCL device with fixed-width planes"]
+    fn residual_norm_and_swiglu_match_eager() {
+        let device = Device::default();
+        assert!(super::super::rotary::supported(&device));
+        let matrix = |rows: usize, width: usize, seed: usize| {
+            let data = (0..rows * width)
+                .map(|i| ((i * seed % 191) as f32 - 95.) / 37.)
+                .collect::<Vec<_>>();
+            Tensor::<2>::from_data(TensorData::new(data, [rows, width]), &device)
+        };
+        let close = |actual: Tensor<2>, expected: Tensor<2>| {
+            assert_eq!(actual.dims(), expected.dims());
+            let a = actual.into_data().try_to_vec::<f32>().unwrap();
+            let b = expected.into_data().try_to_vec::<f32>().unwrap();
+            for (i, (x, y)) in a.iter().zip(b).enumerate() {
+                assert!((x - y).abs() < 2e-5, "element {i}: {x} versus {y}");
+            }
+        };
+        // Single-row register path and an encoder tail workgroup.
+        for (rows, width) in [(1, 1024), (7, 768)] {
+            let residual = matrix(rows, width, 7);
+            let update = matrix(rows, width, 13);
+            let weight = matrix(1, width, 17);
+            let norm = Norm {
+                weight: weight.clone().reshape([width]),
+                fused: true,
+            };
+            let expected = residual.clone() + update.clone();
+            let (sum, normalized) = norm.add_normalize(residual, update);
+            close(sum, expected.clone());
+            let rms = (expected.clone().square().mean_dim(1) + Norm::EPSILON).sqrt();
+            close(normalized, expected / rms * weight);
+        }
+        let gate = matrix(1, 3072, 29);
+        let up = matrix(1, 3072, 31);
+        close(
+            crate::model::turnsense_kernels::swiglu(gate.clone(), up.clone()),
+            activation::silu(gate) * up,
+        );
     }
 }

@@ -14,6 +14,15 @@ use burn::{
 
 mod feedback;
 
+impl Ffn {
+    fn decode(&self, x: Tensor<2>) -> Tensor<2> {
+        self.down.apply(crate::model::turnsense_kernels::swiglu(
+            self.gate.apply(x.clone()),
+            self.up.apply(x),
+        ))
+    }
+}
+
 // Bound the extra work after EOS while amortizing host readbacks.
 const REPLAY_BATCH: usize = 4;
 
@@ -27,6 +36,7 @@ pub(in crate::model::transcribe) fn decode(
     embedding: &PackedWeight,
     audio: Tensor<2>,
     prompt: &[u32],
+    phases: &Tensor<2>,
 ) -> Result<Vec<u32>> {
     let device = &model.device;
     let frames = audio.dims()[0];
@@ -44,8 +54,6 @@ pub(in crate::model::transcribe) fn decode(
             }
         })
         .collect();
-    let (cos, sin) = crate::model::dense::rope_tables(0, LIMIT, 128, 10000., device);
-    let phases = Tensor::cat(vec![cos.reshape([LIMIT, 64]), sin.reshape([LIMIT, 64])], 1);
     let mut token = Tensor::<2, Int>::from_data([[0i32]], device).cast(IntDType::I32);
     let mut position = Tensor::<1, Int>::from_data([0i32], device).cast(IntDType::I32);
 
@@ -56,9 +64,9 @@ pub(in crate::model::transcribe) fn decode(
         (token, position) = attention::refresh_inputs(token, position, id, pos);
         let step = || {
             let mut x = embedding.embedding(token.clone()).reshape([1, 1024]);
-            for (layer, cache) in model.layers.iter().zip(&caches) {
+            let mut y = model.layers[0].self_norm.apply_fused(x.clone());
+            for (i, (layer, cache)) in model.layers.iter().zip(&caches).enumerate() {
                 let a = &layer.attention;
-                let y = layer.self_norm.apply_fused(x.clone());
                 let (q, (k, v)) = rotary::append(
                     a.q.apply(y.clone()),
                     a.k.apply(y.clone()),
@@ -71,11 +79,11 @@ pub(in crate::model::transcribe) fn decode(
                 );
                 let ctx =
                     attention::graph_attention(q, k, v, position.clone(), 8, 4, 128, LIMIT, 0);
-                x = x + a.o.apply(ctx.reshape([1, 1024]));
+                (x, y) = layer
+                    .cross_norm
+                    .add_normalize_fused(x, a.o.apply(ctx.reshape([1, 1024])));
                 let a = &layer.cross;
-                let q = a
-                    .q_norm
-                    .apply_fused(a.q.apply(layer.cross_norm.apply_fused(x.clone())));
+                let q = a.q_norm.apply_fused(a.q.apply(y));
                 // A query at the final encoder position sees the entire clip.
                 let ctx = attention::gqa(
                     q.reshape([1, 1, 1024]),
@@ -89,13 +97,19 @@ pub(in crate::model::transcribe) fn decode(
                     0,
                     frames,
                 );
-                x = x + a.o.apply(ctx.reshape([1, 1024]));
-                x = x.clone() + layer.ffn.apply(layer.ffn_norm.apply_fused(x));
+                (x, y) = layer
+                    .ffn_norm
+                    .add_normalize_fused(x, a.o.apply(ctx.reshape([1, 1024])));
+                // Carry the normalized input into the next layer or the output head.
+                let next = model
+                    .layers
+                    .get(i + 1)
+                    .map_or(&model.norm, |l| &l.self_norm);
+                (x, y) = next.add_normalize_fused(x, layer.ffn.decode(y));
             }
-            embedding.matmul(model.norm.apply_fused(x), 0).argmax(1)
+            embedding.matmul(y, 0).argmax(1)
         };
-        // Let the first two real tokens compile and tune the identical step.
-        if graphs && pos == 2 {
+        if graphs && pos == 0 {
             let mut ids = [0i32; LIMIT];
             for (slot, &value) in ids.iter_mut().zip(prompt) {
                 *slot = value as i32;
@@ -117,7 +131,9 @@ pub(in crate::model::transcribe) fn decode(
                 Ok((graph, output)) => {
                     let mut start = pos + 1;
                     while start < LIMIT {
-                        let end = (start + REPLAY_BATCH).min(LIMIT);
+                        // Skip readbacks until the batch includes generated tokens.
+                        let first = start.max(prompt.len());
+                        let end = (first + REPLAY_BATCH).min(LIMIT);
                         for _ in start..end {
                             // The graph and its clip-local buffers stay alive on
                             // this stream until the read below drains the batch.
@@ -130,9 +146,7 @@ pub(in crate::model::transcribe) fn decode(
                             }
                         }
                         let data = output.clone().into_data();
-                        for &value in
-                            &data.as_slice::<i32>()?[start.max(prompt.len()).min(end)..end]
-                        {
+                        for &value in &data.as_slice::<i32>()?[first..end] {
                             if value == 3 {
                                 return Ok(generated);
                             }
@@ -150,11 +164,12 @@ pub(in crate::model::transcribe) fn decode(
                 }
             }
         }
-        let next: i64 = step().into_scalar();
+        let output = step();
         if let Some(&forced) = prompt.get(pos + 1) {
             id = forced;
             continue;
         }
+        let next: i64 = output.into_scalar();
         if next == 3 {
             break;
         }

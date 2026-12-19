@@ -55,8 +55,31 @@ pub(super) fn append(
     )
 }
 
+/// Normalize each of the eight 96-wide encoder heads and apply split-half RoPE.
+pub(super) fn encoder_heads(
+    x: BurnTensor<2>,
+    weight: BurnTensor<1>,
+    cos: BurnTensor<4>,
+    sin: BurnTensor<4>,
+) -> BurnTensor<2> {
+    BurnTensor::from_dispatch(Dispatch::nano_encoder_heads(
+        x.into_dispatch(),
+        weight.into_dispatch(),
+        cos.into_dispatch(),
+        sin.into_dispatch(),
+    ))
+}
+
 #[backend_extension(Cube, Fusion)]
 trait NanoBackend: burn::backend::Backend {
+    #[fusion(dtype = x, shape = x)]
+    fn nano_encoder_heads(
+        x: FloatTensor<Self>,
+        weight: FloatTensor<Self>,
+        cos: FloatTensor<Self>,
+        sin: FloatTensor<Self>,
+    ) -> FloatTensor<Self>;
+
     #[fusion(meta=|q,_k,_v,_qw,_kw,keys,values,_phases,_pos|(q.clone(),keys.clone(),values.clone()))]
     fn nano_append(
         q: FloatTensor<Self>,
@@ -72,6 +95,48 @@ trait NanoBackend: burn::backend::Backend {
 }
 
 impl NanoBackend for CubeBackend {
+    fn nano_encoder_heads(
+        x: CubeTensor,
+        weight: CubeTensor,
+        cos: CubeTensor,
+        sin: CubeTensor,
+    ) -> CubeTensor {
+        let [x, weight, cos, sin] = [x, weight, cos, sin].map(into_contiguous);
+        let seq = x.meta.shape()[0];
+        assert_eq!(x.meta.shape().as_slice(), [seq, 768]);
+        assert_eq!(weight.meta.shape().as_slice(), [96]);
+        assert_eq!(cos.meta.shape().as_slice(), [1, seq, 1, 48]);
+        assert_eq!(sin.meta.shape(), cos.meta.shape());
+        assert!(
+            [&x, &weight, &cos, &sin]
+                .iter()
+                .all(|t| t.dtype == DType::F32)
+        );
+        let out = CubeTensor::new_contiguous(
+            x.client.clone(),
+            x.device.clone(),
+            x.meta.shape().clone(),
+            x.client.empty(x.meta.num_elements() * 4),
+            DType::F32,
+        );
+        let plane = x.client.properties().hardware.plane_size_max as usize;
+        // Auto requires fixed planes of 16, 32 or 64 lanes. Each plane
+        // consumes one head, with one phase table shared by all eight.
+        unsafe {
+            normalize_rotate_encoder::launch_unchecked(
+                &x.client,
+                CubeCount::new_1d((seq * 8 / (128 / plane)) as u32),
+                CubeDim::new_1d(128),
+                x.clone().into_tensor_arg(),
+                weight.into_tensor_arg(),
+                cos.into_tensor_arg(),
+                sin.into_tensor_arg(),
+                out.clone().into_tensor_arg(),
+            );
+        }
+        out
+    }
+
     fn nano_append(
         q: CubeTensor,
         k: CubeTensor,
@@ -130,6 +195,39 @@ impl NanoBackend for CubeBackend {
             );
         }
         (out, keys, values)
+    }
+}
+
+#[cube(launch_unchecked)]
+fn normalize_rotate_encoder(
+    x: &Tensor<Vector<f32, Const<4>>>,
+    weight: &Tensor<Vector<f32, Const<4>>>,
+    cos: &Tensor<Vector<f32, Const<4>>>,
+    sin: &Tensor<Vector<f32, Const<4>>>,
+    output: &mut Tensor<Vector<f32, Const<4>>>,
+) {
+    let lane = UNIT_POS_PLANE as usize;
+    let head = ABSOLUTE_POS as usize / PLANE_DIM as usize;
+    let base = head * 24;
+    // Match rms_norm_rows' vector grouping and reduction order.
+    let mut squares = Vector::<f32, Const<4>>::new(0.0);
+    let mut i = lane;
+    while i < 24 {
+        let v = x[base + i];
+        squares += v * v;
+        i += PLANE_DIM as usize;
+    }
+    let scale = Vector::<f32, Const<4>>::new(crate::model::turnsense_kernels::rms_scale(
+        squares,
+        2.44140625e-10f32,
+        24usize,
+    ));
+    if lane < 12 {
+        let phase = (head / 8) * 12 + lane;
+        let a = (x[base + lane] * scale) * weight[lane];
+        let b = (x[base + lane + 12] * scale) * weight[lane + 12];
+        output[base + lane] = a * cos[phase] - b * sin[phase];
+        output[base + lane + 12] = a * sin[phase] + b * cos[phase];
     }
 }
 

@@ -157,7 +157,14 @@ impl Profile {
     pub fn entries(&self, dir: &Path) -> Result<Vec<Vec<u8>>> {
         let mut values = self.metadata.clone();
         for (key, file) in &self.files {
-            validate_file(file)?;
+            // Profiles may embed assets from checkpoint subdirectories.
+            ensure!(
+                !file.is_empty()
+                    && Path::new(file)
+                        .components()
+                        .all(|part| matches!(part, std::path::Component::Normal(_))),
+                "expected a relative checkpoint asset path"
+            );
             let text =
                 fs::read_to_string(dir.join(file)).with_context(|| format!("read {file}"))?;
             ensure!(

@@ -67,7 +67,7 @@ cargo bench --locked --bench gguf -- gpu/north/inference
 ## Transcribe 2 Nano on Metal and CUDA
 
 Use the [Cohere Nano snapshot](https://huggingface.co/CohereLabs/cohere-transcribe-2.0-nano)
-including `tests/samples.json` and `tests/audio/`. Set `nano` to that directory.
+including `alignment_tokenizer/tokenizer.json`, `tests/samples.json` and `tests/audio/`. Set `nano` to that directory.
 Build the [converter](README.md#convert-safetensors-to-gguf) first.
 
 ```sh
@@ -79,6 +79,10 @@ BURN_GGUF_BENCH_DEVICE=metal cargo bench --locked --no-default-features \
   "$nano/tests" nano-q8.gguf nano-q4.gguf > nano.jsonl
 python3 benches/score_transcribe.py "$nano/tests/samples.json" nano.jsonl
 ```
+
+Add `--timestamps` after the two GGUF paths to include CTC alignment and word
+boundary refinement in the measured time. Each JSON record then includes
+`words`, `unaligned_words` and `refined`. The rates below use text-only decoding.
 
 The benchmark preloads mono 16 kHz WAV samples and both GGUFs. Each clip runs
 alone with its supplied language and greedy verbatim decoding. Pass zero warms
