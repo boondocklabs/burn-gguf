@@ -32,7 +32,8 @@ fn typed_prefill_matches_decoded_weights_on_partial_tiles() {
         let weight = PackedWeight::from_gguf(&raw, shape, format, &device)
             .unwrap()
             .with_typed_kernels(TensorCoreMode::Prefill);
-        for tokens in [17, 65] {
+        // Prefill mode also dispatches single-token FP32 matvecs during decode.
+        for tokens in [1, 17, 65] {
             let values = (0..tokens * COLS)
                 .map(|i| ((i * 13 % 31) as f32 - 15.0) / 16.0)
                 .collect::<Vec<_>>();

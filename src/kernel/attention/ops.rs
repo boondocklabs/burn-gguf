@@ -438,10 +438,114 @@ fn key_slot(
 ) -> usize {
     if comptime!(indices.is_some()) {
         indexed_slot(indices.unwrap(), token, key, query + 1)
-    } else if comptime!(power_of_two) {
-        (key_start + key) & (capacity - 1)
     } else {
-        (key_start + key) % capacity
+        ring_slot(key_start + key, capacity, power_of_two)
+    }
+}
+
+#[cube]
+fn ring_slot(index: usize, capacity: usize, #[comptime] power_of_two: bool) -> usize {
+    if comptime!(power_of_two) {
+        index & (capacity - 1)
+    } else {
+        index % capacity
+    }
+}
+
+/// Four planes cover a 16-key tile. Fetch each value with its key
+/// and keep it live until the first plane has normalized the scores.
+#[cube]
+fn decode_tile_16<K: Float, N: Size>(
+    q: &Tensor<Vector<f32, N>>,
+    k: &Tensor<Vector<K, N>>,
+    v: &Tensor<K>,
+    output: &mut Tensor<f32>,
+    row: usize,
+    part: usize,
+    parts: usize,
+    cache_row: usize,
+    capacity: usize,
+    key_start: usize,
+    start: usize,
+    end: usize,
+    #[comptime] power_of_two: bool,
+) {
+    let thread = UNIT_POS_X as usize;
+    let lane = thread % 32;
+    let plane_index = thread / 32;
+    let block = row * parts + part;
+    let values = v.as_slice().as_vectorized().with_vector_size::<N>();
+    let mut cached = Array::<Vector<f32, N>>::new(4usize);
+    let mut scores = Shared::<[f32]>::new_slice(16usize);
+    let query_vec = q[row * 32 + lane];
+    #[unroll]
+    for i in 0usize..4 {
+        let offset = plane_index + 4 * i;
+        let key = start + offset;
+        let mut score = f32::NEG_INFINITY.runtime();
+        cached[i] = Vector::new(0.0f32);
+        if key < end {
+            let slot = ring_slot(key_start + key, capacity, power_of_two);
+            let index = (cache_row + slot) * 32 + lane;
+            let key_vec = Vector::<f32, N>::cast_from(k[index]);
+            cached[i] = Vector::<f32, N>::cast_from(values[index]);
+            let mut dot = 0.0f32;
+            #[unroll]
+            for j in 0usize..4 {
+                dot += query_vec.extract(j) * key_vec.extract(j);
+            }
+            score = plane_sum(dot) * comptime!(1.0f32 / 128.0f32.sqrt());
+        }
+        if lane == 0 {
+            scores[offset] = score;
+        }
+    }
+    sync_cube();
+    let mut stats = Shared::<[f32]>::new_slice(2usize);
+    if plane_index == 0 {
+        let mut score = f32::NEG_INFINITY.runtime();
+        if lane < 16 {
+            score = scores[lane];
+        }
+        let maximum = plane_max(score);
+        let weight = if maximum != f32::NEG_INFINITY {
+            (score - maximum).exp()
+        } else {
+            0.0f32
+        };
+        let denominator = plane_sum(weight);
+        if lane < 16 {
+            scores[lane] = weight;
+        }
+        if lane == 0 {
+            stats[0] = maximum;
+            stats[1] = denominator;
+        }
+    }
+    sync_cube();
+    let mut sum = Vector::<f32, N>::new(0.0f32);
+    #[unroll]
+    for i in 0usize..4 {
+        let weight = scores[plane_index + i * 4];
+        if weight != 0.0f32 {
+            sum += cached[i] * Vector::new(weight);
+        }
+    }
+    let mut partial = Shared::<[f32]>::new_slice(512usize);
+    #[unroll]
+    for j in 0usize..4 {
+        partial[thread * 4 + j] = sum.extract(j);
+    }
+    sync_cube();
+    let total =
+        (partial[thread] + partial[thread + 128]) + (partial[thread + 256] + partial[thread + 384]);
+    if parts == 1 {
+        output[row * 128 + thread] = select(stats[1] > 0.0f32, total / stats[1], 0.0f32);
+    } else {
+        output[block * 130 + thread] = total;
+        if thread < 2 {
+            output[block * 130 + 128 + thread] = stats[thread];
+        }
     }
 }
 
@@ -530,6 +634,33 @@ pub(super) fn partition<K: Float, N: Size>(
     }
 
     let vector_width = N::value();
+    if comptime!(
+        part_keys == 16
+            && plane == 32
+            && threads == 128
+            && dim == 128
+            && vectorized_values
+            && vector_width == 4
+            && keys_per_plane == 1
+            && indices.is_none()
+    ) {
+        decode_tile_16(
+            q,
+            k,
+            v,
+            output,
+            row,
+            part,
+            parts,
+            cache_row,
+            layout.capacity,
+            key_start,
+            start,
+            end,
+            power_of_two,
+        );
+        terminate!();
+    }
     let vectors = comptime!(dim / vector_width);
     let key_lanes = comptime!(plane / keys_per_plane);
     let key_lane = lane % key_lanes;

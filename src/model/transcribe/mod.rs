@@ -1,10 +1,13 @@
 //! Cohere Transcribe 2 Nano greedy speech recognition with packed GGUF or BF16 safetensors.
+mod alignment;
 mod encoder;
+mod encoder_kernels;
 mod features;
 mod layers;
 mod rotary;
 
 use super::{Model, ModelInfo, dense::rope_tables};
+pub use alignment::{TimedTranscript, WordTimestamp};
 use anyhow::{Context, Result, ensure};
 use burn::tensor::{Device, Tensor, TensorData};
 use encoder::Encoder;
@@ -50,6 +53,8 @@ impl Execution {
 
 pub struct TranscribeNano {
     execution: Execution,
+    decoder_phases: Option<Tensor<2>>,
+    alignment: Option<alignment::Heads>,
     features: Features,
     encoder: Encoder,
     bridge: Linear,
@@ -134,10 +139,17 @@ impl TranscribeNano {
         }
         let tokenizer =
             Tokenizer::from_file(dir.join("tokenizer.json")).map_err(anyhow::Error::from_boxed)?;
+        let alignment =
+            match std::fs::read_to_string(dir.join("alignment_tokenizer/tokenizer.json")) {
+                Ok(json) => Some(json),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+                Err(e) => return Err(e.into()),
+            };
         let data = std::fs::read(dir.join("model.safetensors"))?;
         Self::build(
             Weights(Source::Safe(SafeTensors::deserialize(&data)?), device),
             tokenizer,
+            alignment.as_deref(),
         )
     }
 
@@ -174,24 +186,58 @@ impl TranscribeNano {
             .context("missing Nano tokenizer")?;
         let tokenizer =
             Tokenizer::from_bytes(json.as_bytes()).map_err(anyhow::Error::from_boxed)?;
+        let alignment = meta
+            .get("tokenizer.alignment.json")
+            .and_then(|v| v.as_str());
+        if alignment.is_some() {
+            for (key, expected) in [
+                ("ctc_layer", alignment::CTC_LAYER),
+                ("boundary_layer", alignment::BOUNDARY_LAYER),
+                ("blank_id", alignment::BLANK),
+            ] {
+                ensure!(
+                    meta.get(&format!("cohere_asr_v2.alignment.{key}"))
+                        .and_then(|v| v.as_u64())
+                        == Some(expected as u64),
+                    "incompatible Nano alignment metadata {key}"
+                );
+            }
+        }
         Self::build(
             Weights(Source::Gguf(loader, Execution::gguf(device)?), device),
             tokenizer,
+            alignment,
         )
     }
 
-    fn build(w: Weights, tokenizer: Tokenizer) -> Result<Self> {
+    fn build(w: Weights, tokenizer: Tokenizer, alignment_json: Option<&str>) -> Result<Self> {
         ensure!(
             prompt(&tokenizer, Some("en"), TranscriptMode::Verbatim)? == [13764, 7, 4, 5, 221, 62]
                 && tokenizer.token_to_id("<|endoftext|>") == Some(3),
             "incompatible Nano tokenizer"
         );
 
+        let execution = match &w.0 {
+            Source::Gguf(_, mode) => *mode,
+            Source::Safe(_) => Execution::Reference,
+        };
+        // Positions are fixed for the lifetime of the packed decoder.
+        let decoder_phases = (execution != Execution::Reference).then(|| {
+            let (cos, sin) = rope_tables(0, rotary::LIMIT, 128, 10000., w.1);
+            Tensor::cat(
+                vec![
+                    cos.reshape([rotary::LIMIT, 64]),
+                    sin.reshape([rotary::LIMIT, 64]),
+                ],
+                1,
+            )
+        });
         Ok(Self {
-            execution: match &w.0 {
-                Source::Gguf(_, mode) => *mode,
-                Source::Safe(_) => Execution::Reference,
-            },
+            execution,
+            decoder_phases,
+            alignment: alignment_json
+                .map(|json| alignment::Heads::load(&w, json))
+                .transpose()?,
             features: Features {
                 window: w.values("preprocessor.featurizer.window", &[400])?,
                 filters: w.values("preprocessor.featurizer.fb", &[1, 128, 257])?,
@@ -222,15 +268,59 @@ impl TranscribeNano {
         mode: TranscriptMode,
     ) -> Result<String> {
         let prompt = prompt(&self.tokenizer, language, mode)?;
+        let mel = self.mel(pcm)?;
+        self.decode(self.encoder.apply(mel, |_, _| {}), &prompt)
+    }
+
+    /// Time words in seconds using the auxiliary CTC and boundary heads.
+    /// The encoder runs once. Older text-only checkpoints need reconversion.
+    pub fn transcribe_with_timestamps(
+        &self,
+        pcm: &[f32],
+        language: Option<&str>,
+        mode: TranscriptMode,
+    ) -> Result<TimedTranscript> {
+        let heads = self.alignment.as_ref().context(
+            "timestamps require alignment_tokenizer/tokenizer.json and both auxiliary heads. \
+             Reconvert text-only GGUF files with the Nano profile",
+        )?;
+        let prompt = prompt(&self.tokenizer, language, mode)?;
+        let mel = self.mel(pcm)?;
+        let mut ctc = None;
+        let mut boundary = None;
+        let encoded = self.encoder.apply(mel.clone(), |i, x| match i {
+            alignment::CTC_LAYER => ctc = Some(x.clone()),
+            alignment::BOUNDARY_LAYER => boundary = Some(x.clone()),
+            _ => {}
+        });
+        let text = self.decode(encoded, &prompt)?;
+        heads.align(
+            &self.tokenizer,
+            text,
+            language,
+            mel,
+            ctc.context("missing CTC layer")?,
+            boundary.context("missing boundary layer")?,
+        )
+    }
+
+    fn mel(&self, pcm: &[f32]) -> Result<Tensor<2>> {
         let features = self.features.extract(pcm)?;
         let device = self.device.clone();
         let frames = features.len() / 128;
-        let mel = Tensor::from_data(TensorData::new(features, [frames, 128]), &device);
-        let audio = self.bridge.apply(self.encoder.apply(mel));
-        if self.execution != Execution::Reference
+        Ok(Tensor::from_data(
+            TensorData::new(features, [frames, 128]),
+            &device,
+        ))
+    }
+
+    fn decode(&self, encoded: Tensor<2>, prompt: &[u32]) -> Result<String> {
+        let device = self.device.clone();
+        let audio = self.bridge.apply(encoded);
+        if let Some(phases) = &self.decoder_phases
             && let Some(weights) = self.embedding.packed()
         {
-            let ids = layers::decode(self, weights, audio, &prompt)?;
+            let ids = layers::decode(self, weights, audio, prompt, phases)?;
             return self.text(&ids);
         }
         let mut caches: Vec<_> = self
@@ -350,6 +440,25 @@ mod tests {
         ] {
             let text = model.transcribe(&pcm, Some("en"), mode)?;
             assert_eq!(sample["outputs"][key]["nemo_transcript"], text);
+            if model.alignment.is_some() {
+                let timed = model.transcribe_with_timestamps(&pcm, Some("en"), mode)?;
+                assert_eq!(timed.text, text);
+                assert!(timed.refined && timed.unaligned_words.is_empty());
+                let expected = sample["outputs"][key]["words"].as_array().unwrap();
+                assert_eq!(timed.words.len(), expected.len());
+                for (word, reference) in timed.words.iter().zip(expected) {
+                    assert_eq!(reference[0], word.text);
+                    // Allow a single CTC frame for rounding and quantization.
+                    assert!((word.start - reference[1].as_f64().unwrap()).abs() <= 0.081);
+                    assert!((word.end - reference[2].as_f64().unwrap()).abs() <= 0.081);
+                }
+            } else {
+                assert!(
+                    model
+                        .transcribe_with_timestamps(&pcm, Some("en"), mode)
+                        .is_err()
+                );
+            }
         }
         Ok(())
     }

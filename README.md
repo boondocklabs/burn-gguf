@@ -44,9 +44,9 @@ path with `--profile ./custom.json`.
 
 Enable `speech` to use [TranscribeNano](src/model/transcribe/mod.rs) with
 [the original checkpoint](https://huggingface.co/CohereLabs/cohere-transcribe-2.0-nano).
-Place `model.safetensors` and `tokenizer.json` in the same directory for conversion.
-The resulting GGUF embeds the tokenizer and keeps linear and embedding weights
-packed on the device. The example also accepts the original checkpoint directory.
+Keep `model.safetensors`, `tokenizer.json` and `alignment_tokenizer/tokenizer.json`
+in the checkpoint directory for conversion. The resulting GGUF embeds both
+tokenizers and includes the CTC and word boundary heads. The example also accepts the original checkpoint directory.
 
 For a mono 16-bit PCM WAV at 16 kHz (20 ms to 35 seconds), run on Metal with
 
@@ -64,8 +64,22 @@ for all modes.
 
 Omit `--language` for automatic language detection.
 Add `--clean` to remove disfluencies. The default is verbatim transcription.
-The library accepts normalized mono samples as `&[f32]` and returns text only.
-Split longer recordings before calling it.
+The library accepts normalized mono samples as `&[f32]`. Split longer recordings
+before calling it.
+
+Add `--timestamps` to emit JSON with the transcript and word times in seconds.
+For example, the first word of a result might look like
+`{"text":"Congress","start":0.47,"end":0.89}`. The Rust method
+`TranscribeNano::transcribe_with_timestamps` returns a `TimedTranscript`.
+Chinese and Japanese use tokenizer pieces. Characters represented only by
+byte fallback tokens appear in `unaligned_words`. Standalone punctuation stays
+in the transcript without a timestamp.
+
+The CTC head aligns labels to audio. The boundary head refines the times on a
+10 ms grid. If the constraints cannot be met, `refined` is false and the
+result uses CTC times or lists words in `unaligned_words` when there are too
+few frames. Plain `transcribe` skips both heads. Older text-only GGUFs still
+work for plain transcription. Reconvert from the original files to add timing.
 
 ### Chat with North Mini Code
 

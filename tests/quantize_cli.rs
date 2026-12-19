@@ -117,6 +117,7 @@ fn nano_profiles_and_single_file_conversion() -> anyhow::Result<()> {
     let point = "encoder.layers.0.conv.pointwise_conv1.weight";
     let data = 1f32.to_le_bytes().repeat(256);
     let norm = vec![0; 4096];
+    let ctc = vec![0u8; 14965 * 768 * 2];
     let inputs = [
         (
             "encoder.final_norm.weight",
@@ -129,8 +130,16 @@ fn nano_profiles_and_single_file_conversion() -> anyhow::Result<()> {
         (matrix, TensorView::new(Dtype::F32, vec![1, 256], &data)?),
         (point, TensorView::new(Dtype::F32, vec![1, 256, 1], &data)?),
         (
-            "aux_ctc.head.bias",
-            TensorView::new(Dtype::F32, vec![256], &data)?,
+            "aux_ctc.heads.8.net.1.weight",
+            TensorView::new(Dtype::BF16, vec![14965, 768, 1], &ctc)?,
+        ),
+        (
+            "aux_ctc.boundary_head.out.weight",
+            TensorView::new(Dtype::F32, vec![2, 256, 1], &norm[..2048])?,
+        ),
+        (
+            "aux_ctc.boundary_head.sub",
+            TensorView::new(Dtype::F32, vec![8, 256], &ctc[..8192])?,
         ),
         (
             "conv.num_batches_tracked",
@@ -139,6 +148,8 @@ fn nano_profiles_and_single_file_conversion() -> anyhow::Result<()> {
     ];
     fs::write(root.join("model.safetensors"), serialize(inputs, None)?)?;
     fs::write(root.join("tokenizer.json"), "{}")?;
+    fs::create_dir(root.join("alignment_tokenizer"))?;
+    fs::write(root.join("alignment_tokenizer/tokenizer.json"), "alignment")?;
     let mut profile: serde_json::Value =
         serde_json::from_str(include_str!("../profiles/transcribe-2-nano.json"))?;
     profile["matrix"] = "Q4_K".into();
@@ -163,22 +174,54 @@ fn nano_profiles_and_single_file_conversion() -> anyhow::Result<()> {
         );
         let loader = GgufLoader::open(output.to_str().unwrap())?;
         assert_eq!(loader.model().model_family(), "cohere_asr_v2");
-        assert_eq!(loader.model().tensors().len(), 4);
+        assert_eq!(loader.model().tensors().len(), 7);
+        let ctc = loader.tensor_info("aux_ctc.heads.8.net.1.weight")?;
+        assert_eq!(ctc.shape, [768, 14965]);
+        let dtype = kind as u32;
+        assert_eq!(ctc.kind, dtype);
+        for name in [
+            "aux_ctc.boundary_head.out.weight",
+            "aux_ctc.boundary_head.sub",
+        ] {
+            assert_eq!(loader.tensor_info(name)?.kind, GGMLType::F32 as u32);
+        }
         let meta = loader.model().metadata();
         assert_eq!(
             meta.get("tokenizer.huggingface.json").unwrap().as_str(),
             Some("{}")
         );
+        assert_eq!(
+            meta.get("tokenizer.alignment.json").unwrap().as_str(),
+            Some("alignment")
+        );
         if id == "custom.json" {
             assert_eq!(meta.get("general.name").unwrap().as_str(), Some("custom"));
         }
-        let dtype = kind as u32;
         for name in [matrix, point] {
             let info = loader.tensor_info(name)?;
             assert_eq!(info.kind, dtype);
             assert_eq!(info.shape, [256, 1]);
         }
         assert!(!cmd.output()?.status.success());
+    }
+    for file in [
+        "../tokenizer.json",
+        "/tokenizer.json",
+        "foo/../../tokenizer.json",
+    ] {
+        let mut invalid = profile.clone();
+        invalid["files"]["tokenizer.alignment.json"] = file.into();
+        let path = root.join("invalid.json");
+        fs::write(&path, serde_json::to_vec(&invalid)?)?;
+        let result = Command::new(bin)
+            .arg(root)
+            .arg("--profile")
+            .arg(path)
+            .arg("-o")
+            .arg(root.join("invalid.gguf"))
+            .output()?;
+        assert!(!result.status.success());
+        assert!(String::from_utf8_lossy(&result.stderr).contains("relative checkpoint asset path"));
     }
     profile["required_shapes"]["encoder.final_norm.weight"] = serde_json::json!([1536]);
     fs::write(root.join("bad.json"), serde_json::to_vec(&profile)?)?;

@@ -17,6 +17,9 @@ struct Args {
     language: Option<String>,
     #[arg(long)]
     clean: bool,
+    /// Emit JSON with word start and end times in seconds
+    #[arg(long)]
+    timestamps: bool,
 }
 fn main() -> Result<()> {
     let args = Args::parse();
@@ -40,6 +43,11 @@ fn main() -> Result<()> {
     } else {
         TranscriptMode::Verbatim
     };
+    if args.timestamps {
+        let result = model.transcribe_with_timestamps(&pcm, args.language.as_deref(), mode)?;
+        println!("{}", serde_json::to_string(&result)?);
+        return Ok(());
+    }
     println!(
         "{}",
         model.transcribe(&pcm, args.language.as_deref(), mode)?

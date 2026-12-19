@@ -5,23 +5,32 @@
     ],
     "transf_decoder._decoder.final_norm.weight": [
       1024
+    ],
+    "aux_ctc.heads.8.net.1.weight": [
+      14965,
+      768,
+      1
+    ],
+    "aux_ctc.boundary_head.out.weight": [
+      2,
+      256,
+      1
     ]
   },
   "detect": "transf_decoder._decoder.encoder_bridge.weight",
   "layout": "identity",
   "matrix": "Q8_0",
-  "skip_prefixes": [
-    "aux_ctc."
-  ],
   "skip_suffixes": [
     ".num_batches_tracked"
   ],
   "flatten_suffixes": [
     ".pointwise_conv1.weight",
-    ".pointwise_conv2.weight"
+    ".pointwise_conv2.weight",
+    "aux_ctc.heads.8.net.1.weight"
   ],
   "files": {
-    "tokenizer.huggingface.json": "tokenizer.json"
+    "tokenizer.huggingface.json": "tokenizer.json",
+    "tokenizer.alignment.json": "alignment_tokenizer/tokenizer.json"
   },
   "metadata": {
     "general.architecture": "cohere_asr_v2",
@@ -38,6 +47,12 @@
     "cohere_asr_v2.decoder.attention.head_count": 8,
     "cohere_asr_v2.decoder.attention.head_count_kv": 4,
     "cohere_asr_v2.context_length": 4096,
-    "cohere_asr_v2.vocab_size": 16384
-  }
+    "cohere_asr_v2.vocab_size": 16384,
+    "cohere_asr_v2.alignment.ctc_layer": 8,
+    "cohere_asr_v2.alignment.boundary_layer": 18,
+    "cohere_asr_v2.alignment.blank_id": 14964
+  },
+  "float_suffixes": [
+    "aux_ctc.boundary_head.sub"
+  ]
 }

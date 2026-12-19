@@ -17,6 +17,9 @@ struct Args {
     /// Number of timed passes after one full warm-up pass
     #[arg(long, default_value_t = 2)]
     rounds: usize,
+    /// Include auxiliary heads and word alignment in measured time
+    #[arg(long)]
+    timestamps: bool,
     #[arg(long, hide = true)]
     bench: bool,
 }
@@ -75,17 +78,29 @@ fn main() -> Result<()> {
             for j in [first, 1 - first] {
                 let (path, model) = &models[j];
                 let t = Instant::now();
-                let text =
-                    model.transcribe(pcm, Some(&sample.language), TranscriptMode::Verbatim)?;
+                let lang = Some(sample.language.as_str());
+                let (text, timing) = if args.timestamps {
+                    let timed =
+                        model.transcribe_with_timestamps(pcm, lang, TranscriptMode::Verbatim)?;
+                    (
+                        timed.text,
+                        Some((timed.words, timed.unaligned_words, timed.refined)),
+                    )
+                } else {
+                    (model.transcribe(pcm, lang, TranscriptMode::Verbatim)?, None)
+                };
                 device.sync()?;
                 let elapsed = t.elapsed().as_secs_f64();
-                println!(
-                    "{}",
-                    serde_json::json!({
-                        "pass":pass,"model":path,"sample":sample.sample_id,"language":sample.language,
-                        "audio_s":pcm.len() as f64/16000.,"elapsed_s":elapsed,"text":text
-                    })
-                );
+                let mut record = serde_json::json!({
+                    "pass":pass,"model":path,"sample":sample.sample_id,"language":sample.language,
+                    "audio_s":pcm.len() as f64/16000.,"elapsed_s":elapsed,"text":text
+                });
+                if let Some((words, unaligned, refined)) = timing {
+                    record["words"] = serde_json::to_value(words)?;
+                    record["unaligned_words"] = serde_json::to_value(unaligned)?;
+                    record["refined"] = refined.into();
+                }
+                println!("{record}");
             }
         }
     }

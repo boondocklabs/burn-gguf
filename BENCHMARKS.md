@@ -67,7 +67,7 @@ cargo bench --locked --bench gguf -- gpu/north/inference
 ## Transcribe 2 Nano on Metal and CUDA
 
 Use the [Cohere Nano snapshot](https://huggingface.co/CohereLabs/cohere-transcribe-2.0-nano)
-including `tests/samples.json` and `tests/audio/`. Set `nano` to that directory.
+including `alignment_tokenizer/tokenizer.json`, `tests/samples.json` and `tests/audio/`. Set `nano` to that directory.
 Build the [converter](README.md#convert-safetensors-to-gguf) first.
 
 ```sh
@@ -79,6 +79,10 @@ BURN_GGUF_BENCH_DEVICE=metal cargo bench --locked --no-default-features \
   "$nano/tests" nano-q8.gguf nano-q4.gguf > nano.jsonl
 python3 benches/score_transcribe.py "$nano/tests/samples.json" nano.jsonl
 ```
+
+Add `--timestamps` after the two GGUF paths to include CTC alignment and word
+boundary refinement in the measured time. Each JSON record then includes
+`words`, `unaligned_words` and `refined`. The rates below use text-only decoding.
 
 The benchmark preloads mono 16 kHz WAV samples and both GGUFs. Each clip runs
 alone with its supplied language and greedy verbatim decoding. Pass zero warms
@@ -123,6 +127,78 @@ This small sample does not establish a consistent accuracy advantage.
 Both formats repeated a sentence on `pt_br-1829__row_000739`, accounting for
 139 character edits each. Excluding only that clip gives 3.97% CER for Q8_0
 and 4.10% for Q4_K. The table includes all clips.
+
+### Decoder replay and single-row RMSNorm
+
+Starting from `b658368`, we tested two more changes in `auto` with the same
+28 clips, a warm-up and two timed passes per run. Each GPU ran one build
+at a time. The last column gives the range of two runs with both changes.
+All timed transcripts matched the baseline for their format.
+
+| GPU | Format | Baseline | RMSNorm alone | RMSNorm and four-step replay |
+| --- | --- | ---: | ---: | ---: |
+| RTX 4090 | Q8_0 | 325.79× | 335.70× | 347.09–350.70× |
+| RTX 4090 | Q4_K | 353.73× | 358.63× | 368.68–368.69× |
+| RTX 4080 | Q8_0 | 287.02× | 299.67× | 296.73–297.97× |
+| RTX 4080 | Q4_K | 326.30× | 334.48× | 327.16–328.07× |
+
+For a single 1,024-element row, CubeCL keeps the input values in registers
+across the RMSNorm reduction. With just this change, summed RMSNorm time
+on the English clip across both formats fell from 4.69 to 2.97 ms on the
+4090 and from 4.41 to 2.78 ms on the 4080.
+
+A CubeCL kernel feeds the next token and position into the next graph
+replay. The host checks for EOS every four steps and discards up to three
+extra predictions. CUPTI recorded 10 history reads per format on the English
+clip instead of 39 scalar reads during replay, plus two unchanged eager
+reads. Each history read transfers 2 KiB. The tradeoff favored the 4090.
+The 4080 was fastest with RMSNorm alone, and its combined Q4_K gain over
+baseline was below 1%. An eight-step replay experiment without the RMSNorm
+change yielded no consistent improvement.
+
+The combined build also ran on the M3 Pro at 83.30× for Q8_0 and 93.06×
+for Q4_K. All 112 timed outputs matched the earlier Metal run. This was
+a separate validation run without a paired Metal baseline.
+
+### Matched RTX 4080 and 4090 profile
+
+Both hosts ran `auto` at `6b17e76` and then the same CubeCL changes on top
+of that commit. The optimized build uses the decoder's fused RMSNorm for
+multi-frame inputs and a packed Q8_0 matrix-vector kernel for one-token
+projections. Each lane reads four signed weights and accumulates in FP32.
+Both changes use device capabilities and retain the generic fallback.
+
+| GPU | Format | Baseline | Optimized | Throughput gain |
+| --- | --- | ---: | ---: | ---: |
+| RTX 4090 | Q8_0 | 263.10× | 327.39× | +24.4% |
+| RTX 4090 | Q4_K | 302.33× | 353.91× | +17.1% |
+| RTX 4080 | Q8_0 | 232.35× | 283.82× | +22.2% |
+| RTX 4080 | Q4_K | 272.02× | 320.81× | +17.9% |
+
+Each measurement covers two timed passes after warm-up with alternating
+model order. All 112 timed outputs on each GPU matched the corresponding
+baseline transcripts. Host CPUs, drivers and CUDA toolkits differ, so the
+ratios describe these two systems.
+
+In separate synchronized baseline runs, the 4090 spent about 29 ms per
+clip in encoder input upload, encoder and bridge versus 34 ms on the 4080.
+Q4_K graph replay including token readback averaged 18.38 ms on the 4090
+and 18.26 ms on the 4080. Q8_0 replay took 26.95 and 29.13 ms respectively.
+These stage timers add synchronization and are excluded from throughput.
+
+CUPTI kernel activity on the English clip below explains why Q4_K decode
+scales poorly. The 4090 saved 0.41 ms on graph matrix-vector kernels
+(4.28 vs 4.69 ms), but spent 0.12 ms more in RMSNorm and 0.07 ms more
+in binary operations. Attention partition and merge took about 1.6 ms
+on either GPU. Total Q4_K graph kernel time was 8.82 vs 9.02 ms.
+
+The optimized build removed 499 kernel launches before graph replay per
+format on each GPU. On the 4090 the summed kernel time outside the graphs
+only fell from 22.61 to 21.57 ms across both formats. Much of the benefit
+came from shorter gaps between kernels. Q8_0 graph kernel time fell from
+13.06 to 10.45 ms on the 4090 and from 14.51 to 11.98 ms on the 4080.
+Q4_K graph kernel time stayed nearly flat at 8.84 and 8.97 ms respectively.
+These sums exclude host work and gaps between kernels.
 
 ### GeForce RTX 4090 results
 

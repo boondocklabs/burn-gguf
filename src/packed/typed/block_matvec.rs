@@ -44,6 +44,48 @@ pub(super) fn try_launch(
     format: u32,
     operation: &Operation,
 ) -> bool {
+    if format == super::GGMLType::Q8_0 as u32
+        && let Operation::Matmul {
+            plane: PLANE,
+            expert,
+            ..
+        } = operation
+        && input.meta.shape()[0] == 1
+        && columns.is_multiple_of(128)
+        && crate::packed::simd32::word_aligned(packed, 2)
+        && input
+            .client
+            .features()
+            .supports_type(cubecl::ir::UIntKind::U16)
+        && input
+            .client
+            .features()
+            .supports_type(cubecl::ir::FloatKind::F16)
+    {
+        let words = CubeTensor::new_contiguous(
+            packed.client.clone(),
+            packed.device.clone(),
+            super::Shape::new([packed.meta.num_elements() / 2]),
+            packed.handle.clone(),
+            super::DType::U16,
+        );
+        // The packed dispatch checks storage bounds. Each plane reads whole
+        // Q8_0 blocks, and any extra planes exit before accessing storage.
+        unsafe {
+            kernel::block_matvec::matvec_q8::launch_unchecked(
+                &input.client,
+                matvec_grid(input, rows.div_ceil(THREADS / PLANE)),
+                CubeDim::new_1d(THREADS as u32),
+                input.clone().into_tensor_arg(),
+                words.into_tensor_arg(),
+                output.clone().into_tensor_arg(),
+                rows * expert,
+                columns,
+                can_vectorize(input),
+            );
+        }
+        return true;
+    }
     if format == 0 {
         let Operation::Matmul {
             plane: PLANE,

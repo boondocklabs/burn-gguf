@@ -700,32 +700,44 @@ fn stage_block_weights<Q: QuantFormat, T: Float>(
 ) {
     // Each MMA slice keeps the same 16x16 layout and shared-memory row stride.
     let packet = comptime!(if columns.is_multiple_of(4) { 4 } else { 1 });
-    let mut index = UNIT_POS as usize * packet;
-    while index < stage_tiles * WEIGHT_TILE_ELEMENTS {
-        let tile = index / WEIGHT_TILE_ELEMENTS;
-        let within = index % WEIGHT_TILE_ELEMENTS;
-        let row = first_row + within / K_TILE;
-        let column = first_column + tile * K_TILE + within % K_TILE;
-        if (comptime!(rows % TENSOR_CORE_ROWS == 0) || row < rows)
-            && (comptime!(columns % (stage_tiles * K_TILE) == 0) || column < columns)
-        {
-            let source = weight_offset + row * columns + column;
-            if comptime!(packet == 4) {
-                let values = packed.dequantize_range_comptime::<T, 4>(source);
-                #[unroll]
-                for i in 0..4 {
-                    stage[index + i] = values.extract(i);
+    let stride = comptime!(planes * WARP_SIZE * packet);
+    // This layout gives each lane eight independent four-value packets.
+    // Unroll four at a time to overlap loads while limiting register use.
+    let group = comptime!(if stage_tiles == 16 && planes == 4 && packet == 4 {
+        4usize
+    } else {
+        1usize
+    });
+    let mut base = UNIT_POS as usize * packet;
+    while base < stage_tiles * WEIGHT_TILE_ELEMENTS {
+        #[unroll]
+        for offset in 0usize..group {
+            let index = base + offset * stride;
+            let tile = index / WEIGHT_TILE_ELEMENTS;
+            let within = index % WEIGHT_TILE_ELEMENTS;
+            let row = first_row + within / K_TILE;
+            let column = first_column + tile * K_TILE + within % K_TILE;
+            if (comptime!(rows % TENSOR_CORE_ROWS == 0) || row < rows)
+                && (comptime!(columns % (stage_tiles * K_TILE) == 0) || column < columns)
+            {
+                let source = weight_offset + row * columns + column;
+                if comptime!(packet == 4) {
+                    let values = packed.dequantize_range_comptime::<T, 4>(source);
+                    #[unroll]
+                    for i in 0..4 {
+                        stage[index + i] = values.extract(i);
+                    }
+                } else {
+                    stage[index] = packed.dequantize::<T>(source);
                 }
             } else {
-                stage[index] = packed.dequantize::<T>(source);
-            }
-        } else {
-            #[unroll]
-            for i in 0..packet {
-                stage[index + i] = T::cast_from(0.0f32);
+                #[unroll]
+                for i in 0..packet {
+                    stage[index + i] = T::cast_from(0.0f32);
+                }
             }
         }
-        index += planes * WARP_SIZE * packet;
+        base += stride * group;
     }
 }
 

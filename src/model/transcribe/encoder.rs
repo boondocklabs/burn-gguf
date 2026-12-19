@@ -11,6 +11,7 @@ struct Conv {
 }
 pub(super) struct Encoder {
     convs: Vec<Conv>,
+    fused_conv: bool,
     projection: Linear,
     layers: Vec<Block>,
     norm: Norm,
@@ -36,12 +37,20 @@ impl Encoder {
         }
         Ok(Self {
             convs,
+            fused_conv: w.fused()
+                && crate::kernel::capabilities::client(w.1).is_some_and(|c| {
+                    crate::kernel::capabilities::workgroup(&c, 128, 768 * size_of::<f32>())
+                }),
             projection: w.linear("encoder.pre_encode.out", 4096, 768, true)?,
             layers: (0..24).map(|i| Block::load(w, i)).collect::<Result<_>>()?,
             norm: w.norm("encoder.final_norm", 768)?,
         })
     }
-    pub fn apply(&self, features: Tensor<2>) -> Tensor<2> {
+    pub fn apply(
+        &self,
+        features: Tensor<2>,
+        mut observe: impl FnMut(usize, &Tensor<2>),
+    ) -> Tensor<2> {
         let frames = features.dims()[0];
         let mut x = features.reshape([1, 1, frames, 128]);
         for c in &self.convs {
@@ -60,10 +69,13 @@ impl Encoder {
         let mut hidden = self
             .projection
             .apply(x.swap_dims(1, 2).reshape([seq, 4096]));
-        for layer in &self.layers {
-            hidden = layer.apply(hidden, &tables);
+        let mut normalized = self.layers[0].first.0.apply(hidden.clone());
+        for (i, layer) in self.layers.iter().enumerate() {
+            let next = self.layers.get(i + 1).map_or(&self.norm, |l| &l.first.0);
+            (hidden, normalized) = layer.apply(hidden, normalized, &tables, self.fused_conv, next);
+            observe(i, &hidden);
         }
-        self.norm.apply(hidden)
+        normalized
     }
 }
 
@@ -106,23 +118,44 @@ impl Block {
             shift: shift.unsqueeze(),
         })
     }
-    fn apply(&self, x: Tensor<2>, tables: &Tables) -> Tensor<2> {
-        let x = x.clone() + self.first.1.apply(self.first.0.apply(x)) * 0.5;
-        let y = self.att_norm.apply(x.clone());
+    fn apply(
+        &self,
+        x: Tensor<2>,
+        normalized: Tensor<2>,
+        tables: &Tables,
+        fused_conv: bool,
+        next: &Norm,
+    ) -> (Tensor<2>, Tensor<2>) {
+        let (x, y) = self
+            .att_norm
+            .add_normalize(x, self.first.1.apply(normalized) * 0.5);
         let kv = self.attention.keys_values(y.clone(), Some(tables));
-        let x = x + self.attention.apply(y, &kv, Some(tables));
+        let (x, y) = self
+            .conv_norm
+            .add_normalize(x, self.attention.apply(y, &kv, Some(tables)));
         let seq = x.dims()[0];
-        let y = self.input.apply(self.conv_norm.apply(x.clone()));
-        let glu =
-            y.clone().slice([0..seq, 0..768]) * activation::sigmoid(y.slice([0..seq, 768..1536]));
-        let y = module::conv1d(
-            glu.transpose().unsqueeze(),
-            self.kernel.clone(),
-            Some(self.bias.clone()),
-            ConvOptions::new([1], [4], [1], 768),
-        );
-        let y = y.reshape([768, seq]).transpose() * self.scale.clone() + self.shift.clone();
-        let x = x + self.output.apply(activation::silu(y));
-        x.clone() + self.second.1.apply(self.second.0.apply(x)) * 0.5
+        let y = self.input.apply(y);
+        let y = if fused_conv {
+            super::encoder_kernels::convolution(
+                y,
+                self.kernel.clone(),
+                self.bias.clone(),
+                self.scale.clone(),
+                self.shift.clone(),
+            )
+        } else {
+            let glu = y.clone().slice([0..seq, 0..768])
+                * activation::sigmoid(y.slice([0..seq, 768..1536]));
+            let y = module::conv1d(
+                glu.transpose().unsqueeze(),
+                self.kernel.clone(),
+                Some(self.bias.clone()),
+                ConvOptions::new([1], [4], [1], 768),
+            );
+            let y = y.reshape([768, seq]).transpose() * self.scale.clone() + self.shift.clone();
+            activation::silu(y)
+        };
+        let (x, y) = self.second.0.add_normalize(x, self.output.apply(y));
+        next.add_normalize(x, self.second.1.apply(y) * 0.5)
     }
 }

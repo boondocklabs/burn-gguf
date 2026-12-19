@@ -214,3 +214,40 @@ fn dot(input: Vector<f32, Const<4>>, weight: DotWord) -> f32 {
     }
     sum
 }
+
+/// Each 32-lane plane consumes four Q8_0 blocks per iteration. Eight lanes
+/// share a scale and each reads two consecutive pairs of signed bytes.
+#[cube(launch_unchecked)]
+pub(crate) fn matvec_q8(
+    input: &Tensor<f32>,
+    words: &Tensor<u16>,
+    output: &mut Tensor<f32>,
+    first_row: usize,
+    #[comptime] columns: usize,
+    #[comptime] vectorized_input: bool,
+) {
+    let row = CUBE_POS * (CUBE_DIM as usize / 32) + PLANE_POS as usize;
+    if row >= output.len() {
+        terminate!();
+    }
+    let lane = UNIT_POS_PLANE as usize;
+    let mut sum = 0.0f32;
+    for i in 0..columns / 128 {
+        let block = (first_row + row) * (columns / 32) + i * 4 + lane / 8;
+        let scale = f32::cast_from(half::f16::reinterpret(words[block * 17]));
+        let pair = block * 17 + 1 + (lane % 8) * 2;
+        let x = load_quartet(input, i * 128 + lane * 4, vectorized_input);
+        #[unroll]
+        for j in 0usize..2 {
+            let bits = u32::cast_from(words[pair + j]);
+            let lo = (i32::cast_from(bits & 255) ^ 128) - 128;
+            let hi = (i32::cast_from(bits >> 8) ^ 128) - 128;
+            sum += x.extract(j * 2) * (scale * f32::cast_from(lo));
+            sum += x.extract(j * 2 + 1) * (scale * f32::cast_from(hi));
+        }
+    }
+    let value = plane_sum(sum);
+    if lane == 0 {
+        output[row] = value;
+    }
+}
