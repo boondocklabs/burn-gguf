@@ -49,7 +49,6 @@ fn fb(x: usize) -> f32 {
 fn fl(x: usize) -> f32 {
     f32::cast_from(x)
 }
-#[cfg(feature = "metal")]
 #[cube]
 pub(super) fn basic_weight(raw: &Tensor<u8>, i: usize, #[comptime] format: u32) -> f32 {
     dequantize_f32(raw, ComptimeOption::new_None(), i, format)

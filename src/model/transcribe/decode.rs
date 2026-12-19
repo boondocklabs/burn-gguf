@@ -105,6 +105,9 @@ pub(in crate::model::transcribe) fn decode(
         if graphs && pos == 2 {
             match capture_step(device, step) {
                 Ok(recording) => captured = Some(recording),
+                Err(error) if model.execution == super::super::Execution::Graph => {
+                    return Err(error);
+                }
                 Err(error) => {
                     tracing::warn!(%error,"Nano graph capture failed, continuing with fused steps")
                 }

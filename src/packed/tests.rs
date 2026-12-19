@@ -4,6 +4,56 @@ use crate::loader::{
     tests::{f32_bytes, new_quant_fixture, quant_fixture},
 };
 
+#[test]
+#[ignore = "requires a CubeCL device"]
+fn typed_prefill_matches_decoded_weights_on_partial_tiles() {
+    const ROWS: usize = 32;
+    const COLS: usize = 256;
+    let device = Device::default();
+    for (format, size, blocks) in [(8, 34, 8), (12, 144, 1), (13, 176, 1)] {
+        // Binary fractions keep both operands exactly representable in FP16.
+        let mut raw = new_quant_fixture(format, size);
+        raw.truncate(ROWS * blocks * size);
+        for block in raw.chunks_exact_mut(size) {
+            block[..2].copy_from_slice(&half::f16::from_f32(1.0 / 256.0).to_le_bytes());
+            if format != 8 {
+                block[2..4].copy_from_slice(&half::f16::from_f32(0.125).to_le_bytes());
+            }
+        }
+        let shape = Shape::new([ROWS, COLS]);
+        let reference = floats(
+            decode_tensor(
+                &raw,
+                shape.clone(),
+                gguf_rs::GGMLType::try_from(format).unwrap(),
+            )
+            .unwrap(),
+        );
+        let weight = PackedWeight::from_gguf(&raw, shape, format, &device)
+            .unwrap()
+            .with_typed_kernels(TensorCoreMode::Prefill);
+        for tokens in [17, 65] {
+            let values = (0..tokens * COLS)
+                .map(|i| ((i * 13 % 31) as f32 - 15.0) / 16.0)
+                .collect::<Vec<_>>();
+            let input =
+                Tensor::<2>::from_data(TensorData::new(values.clone(), [tokens, COLS]), &device);
+            let output = weight.matmul(input, 0);
+            assert_eq!(output.dims(), [tokens, ROWS]);
+            let actual = floats(output.into_data());
+            for (i, &value) in actual.iter().enumerate() {
+                let x = &values[i / ROWS * COLS..];
+                let w = &reference[i % ROWS * COLS..][..COLS];
+                let expected = x.iter().zip(w).map(|(a, b)| a * b).sum::<f32>();
+                assert!(
+                    (value - expected).abs() < 0.001,
+                    "format {format}, index {i}: {value} != {expected}"
+                );
+            }
+        }
+    }
+}
+
 #[cfg(feature = "cuda")]
 #[test]
 #[ignore = "requires FP8 tensor cores"]

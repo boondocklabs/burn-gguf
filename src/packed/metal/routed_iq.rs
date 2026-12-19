@@ -4,6 +4,7 @@ use super::{CubeTensor, DType, Shape, portable};
 
 pub(crate) const MAX_MATRIX_ROUTES: usize = 2048;
 pub(crate) const MAX_GROUPED_EXPERTS: usize = 256;
+pub(super) use crate::packed::matrix8::routed_matrix_accumulator;
 use cubecl::prelude::*;
 use half::f16;
 
@@ -561,18 +562,6 @@ fn matrix_tile_sync(#[comptime] threads: usize) {
     } else {
         sync_cube();
     }
-}
-
-#[cube]
-pub(super) fn routed_matrix_accumulator() -> cmma::Matrix<f32> {
-    cmma::Matrix::<f32>::from_value(
-        cmma::MatrixIdent::Accumulator,
-        8usize,
-        8usize,
-        8usize,
-        cmma::MatrixLayout::Undefined,
-        0.0f32,
-    )
 }
 
 // Grouped prefill: stage packed weights into a threadgroup-local tile,

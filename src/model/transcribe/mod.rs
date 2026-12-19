@@ -2,7 +2,6 @@
 mod encoder;
 mod features;
 mod layers;
-#[cfg(feature = "cuda")]
 mod rotary;
 
 use super::{Model, ModelInfo, dense::rope_tables};
@@ -20,34 +19,36 @@ const DECODER: &str = "transf_decoder._decoder";
 #[derive(Clone, Copy, PartialEq)]
 enum Execution {
     Reference,
-    #[cfg(feature = "cuda")]
     Fused,
-    #[cfg(feature = "cuda")]
     Graph,
-    #[cfg(feature = "cuda")]
-    TensorCores,
+    Auto,
 }
 
 impl Execution {
-    fn gguf(_device: &Device) -> Result<Self> {
-        #[cfg(feature = "cuda")]
-        if crate::target::Target::of(_device) == crate::target::Target::Cuda
-            && !_device.is_autodiff()
-        {
-            return match std::env::var("BURN_GGUF_NANO_CUDA").as_deref() {
-                Ok("reference") => Ok(Self::Reference),
-                Ok("fused") => Ok(Self::Fused),
-                Ok("graph") => Ok(Self::Graph),
-                Ok("auto") | Err(std::env::VarError::NotPresent) => Ok(Self::TensorCores),
-                _ => anyhow::bail!("BURN_GGUF_NANO_CUDA expects auto, graph, fused or reference"),
-            };
+    fn gguf(device: &Device) -> Result<Self> {
+        let requested = std::env::var("BURN_GGUF_NANO_EXECUTION").or_else(|e| match e {
+            std::env::VarError::NotPresent => std::env::var("BURN_GGUF_NANO_CUDA"),
+            _ => Err(e),
+        });
+        let mode = match requested.as_deref() {
+            Ok("reference") => Self::Reference,
+            Ok("fused") => Self::Fused,
+            Ok("graph") => Self::Graph,
+            Ok("auto") | Err(std::env::VarError::NotPresent) => Self::Auto,
+            _ => anyhow::bail!("BURN_GGUF_NANO_EXECUTION expects auto, graph, fused or reference"),
+        };
+        if mode != Self::Reference && !rotary::supported(device) {
+            ensure!(
+                mode == Self::Auto,
+                "Nano fused decoding requires fixed-width CubeCL plane operations"
+            );
+            return Ok(Self::Reference);
         }
-        Ok(Self::Reference)
+        Ok(mode)
     }
 }
 
 pub struct TranscribeNano {
-    #[cfg(feature = "cuda")]
     execution: Execution,
     features: Features,
     encoder: Encoder,
@@ -120,8 +121,8 @@ fn prompt(tokenizer: &Tokenizer, language: Option<&str>, mode: TranscriptMode) -
 
 impl TranscribeNano {
     /// Load a self-contained Nano GGUF or a directory of original model files.
-    /// CUDA GGUF defaults to CubeCL tensor-core prefill and captured decoder steps.
-    /// Set BURN_GGUF_NANO_CUDA=graph for FP32 projections or reference for
+    /// GGUF uses CubeCL graph replay and tensor-core prefill where supported.
+    /// Set BURN_GGUF_NANO_EXECUTION=graph for FP32 projections or reference for
     /// the original eager implementation.
     pub fn load(path: impl AsRef<Path>, device: &Device) -> Result<Self> {
         let dir = path.as_ref();
@@ -187,7 +188,6 @@ impl TranscribeNano {
         );
 
         Ok(Self {
-            #[cfg(feature = "cuda")]
             execution: match &w.0 {
                 Source::Gguf(_, mode) => *mode,
                 Source::Safe(_) => Execution::Reference,
@@ -227,7 +227,6 @@ impl TranscribeNano {
         let frames = features.len() / 128;
         let mel = Tensor::from_data(TensorData::new(features, [frames, 128]), &device);
         let audio = self.bridge.apply(self.encoder.apply(mel));
-        #[cfg(feature = "cuda")]
         if self.execution != Execution::Reference
             && let Some(weights) = self.embedding.packed()
         {

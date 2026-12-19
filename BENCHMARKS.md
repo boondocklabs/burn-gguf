@@ -93,18 +93,30 @@ excludes Japanese and Chinese. Both rates sum edit counts across clips and
 divide by the total reference length. No number or abbreviation expansion is
 applied.
 
+Set `BURN_GGUF_NANO_EXECUTION` before loading a GGUF. The default `auto`
+uses fused decoding on supported CubeCL planes and attempts graph replay.
+If capture fails, decoding continues with fused steps. Multi-frame projections
+use FP16 operands and FP32 accumulation where supported, including 16×8×16
+and 8×8×8 cooperative matrices. Use `graph` to require capture with FP32
+projections, `fused` to skip capture with FP32 projections, or `reference` for
+the original eager path. The older `BURN_GGUF_NANO_CUDA` variable remains
+a fallback. These settings leave safetensors inference unchanged.
+
 ### Apple M3 Pro results
 
 Native Metal, optimized build, 28 FLEURS clips from the Nano snapshot (two
-per language, 488.4 seconds total). Only the matrix format changed.
+per language, 488.4 seconds total). The earlier eager run and the new
+`auto` run used the same files. The M3 Pro supports 8×8×8 cooperative
+matrices for packed multi-frame projections.
 
-| Format | GGUF size | Mean time per pass | Real-time multiple | CER, 14 languages | WER, 12 languages |
-| --- | ---: | ---: | ---: | ---: | ---: |
-| Q8_0 | 452.7 MiB | 35.41 s | 13.79× | 7.18% | 11.53% |
-| Q4_K | 242.0 MiB | 43.77 s | 11.16× | 7.30% | 11.39% |
+| Format | GGUF size | Eager | Auto | Auto time per pass | Speedup | CER, 14 languages | WER, 12 languages |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Q8_0 | 452.7 MiB | 13.79× | 75.88× | 6.44 s | 5.50× | 7.18% | 11.53% |
+| Q4_K | 242.0 MiB | 11.16× | 86.45× | 5.65 s | 7.75× | 7.30% | 11.39% |
 
-Q8_0 was faster in all 56 timed pairs. Each format gave identical text across
-passes. The two formats agreed on 21 of 28 clips after CER normalization.
+Throughput is measured relative to real time. Q4_K was faster in all 56
+timed pairs with `auto`. All 112 timed transcripts matched the eager outputs
+for their respective formats exactly. The two formats agreed on 21 of 28 clips after CER normalization.
 Q4_K made five more character edits and one fewer word edit per pass.
 This small sample does not establish a consistent accuracy advantage.
 
@@ -114,9 +126,7 @@ and 4.10% for Q4_K. The table includes all clips.
 
 ### GeForce RTX 4080 results
 
-The tables below use the same 28 clips as Metal. Set `BURN_GGUF_NANO_CUDA`
-before loading a GGUF to compare execution modes. This setting leaves the
-safetensors, Metal and Vulkan paths unchanged.
+The tables below use the same 28 clips as Metal.
 
 | Mode | Decoder | Multi-frame projections | Q8_0 | Q4_K |
 | --- | --- | --- | ---: | ---: |
@@ -172,7 +182,7 @@ with the same files and scoring script as above, run each mode separately.
 ```sh
 export CUDARC_CUDA_VERSION=13040 BURN_GGUF_BENCH_DEVICE=cuda
 for mode in reference fused graph auto; do
-  BURN_GGUF_NANO_CUDA="$mode" \
+  BURN_GGUF_NANO_EXECUTION="$mode" \
     cargo bench --locked --features speech --bench transcribe-bench -- \
       "$nano/tests" nano-q8.gguf nano-q4.gguf > "nano-$mode.jsonl"
   python3 benches/score_transcribe.py "$nano/tests/samples.json" "nano-$mode.jsonl"

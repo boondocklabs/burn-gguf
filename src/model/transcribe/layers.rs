@@ -1,10 +1,8 @@
-#[cfg(feature = "cuda")]
 #[path = "decode.rs"]
 mod decode;
 use super::super::dense::rope;
 use anyhow::{Result, ensure};
 use burn::tensor::{Device, Tensor, TensorData, activation};
-#[cfg(feature = "cuda")]
 pub(super) use decode::decode;
 use safetensors::{Dtype, SafeTensors};
 
@@ -49,10 +47,9 @@ impl Weights<'_> {
     pub fn linear(&self, name: &str, input: usize, output: usize, bias: bool) -> Result<Linear> {
         let key = format!("{name}.weight");
         let weight = match &self.0 {
-            Source::Gguf(loader, _mode) => {
+            Source::Gguf(loader, mode) => {
                 let packed = loader.tensor_gpu(&key, self.1)?;
-                #[cfg(feature = "cuda")]
-                let packed = if *_mode == super::Execution::TensorCores {
+                let packed = if *mode == super::Execution::Auto {
                     packed.with_typed_kernels(crate::packed::TensorCoreMode::Prefill)
                 } else {
                     packed
@@ -122,7 +119,6 @@ pub(super) struct Linear {
     bias: Option<Tensor<1>>,
 }
 impl Linear {
-    #[cfg(feature = "cuda")]
     pub fn packed(&self) -> Option<&PackedWeight> {
         match &self.weight {
             Matrix::Dense(_) => None,

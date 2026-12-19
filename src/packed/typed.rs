@@ -89,6 +89,26 @@ pub(super) fn launch(
     precision: PackedMatmulPrecision,
     q8_input: Option<CubeTensor>,
 ) -> CubeTensor {
+    // Prefer the existing 16x8x16 MMA path where available. Devices with
+    // 8x8x8 cooperative matrices can also project directly from packed weights.
+    if !embedding
+        && precision == PackedMatmulPrecision::F16
+        && !tensor_core::supports(&input.client)
+        && super::matrix8::supports_half(&input, &packed, format, rows)
+    {
+        return super::matrix8::launch(
+            input,
+            packed,
+            format,
+            rows,
+            columns,
+            expert,
+            shape,
+            matches!(format, 12 | 13),
+            false,
+            true,
+        );
+    }
     let operation = if embedding {
         Operation::Embedding
     } else {

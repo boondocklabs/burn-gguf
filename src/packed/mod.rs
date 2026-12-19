@@ -22,6 +22,7 @@ pub(crate) use descriptor::WeightDesc;
 use descriptor::{Format, format_layout};
 #[cfg(any(feature = "metal", test))]
 mod iq;
+mod matrix8;
 #[cfg(feature = "metal")]
 mod metal;
 mod portable;

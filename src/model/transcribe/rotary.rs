@@ -1,4 +1,4 @@
-//! A warp per Nano decoder head. Fuse Q/K RMSNorm, split-half RoPE and
+//! A CubeCL plane per Nano decoder head. Fuse Q/K RMSNorm, split-half RoPE and
 //! insertion of the four new KV heads into the fixed-size decode cache.
 use burn::{
     backend::{
@@ -12,6 +12,21 @@ use cubecl::prelude::*;
 
 pub(super) const LIMIT: usize = 512;
 pub(super) type Pair = (BurnTensor<4>, BurnTensor<4>);
+
+// The RMSNorm and attention reductions require one fixed-width plane.
+// Each lane handles a whole number of pairs from the two 64-element halves.
+pub(super) fn supported(device: &burn::tensor::Device) -> bool {
+    if device.is_autodiff() || !crate::kernel::attention::supports_gqa(device, 128) {
+        return false;
+    }
+    let burn::backend::DispatchDevice::Cube(cube) = device.as_dispatch() else {
+        return false;
+    };
+    matches!(
+        cube.client().properties().hardware.plane_size_max,
+        16 | 32 | 64
+    )
+}
 
 pub(super) fn append(
     q: BurnTensor<2>,
@@ -91,13 +106,16 @@ impl NanoBackend for CubeBackend {
             q.client.empty(1024 * 4),
             DType::F32,
         );
-        // The clip owns both contiguous caches. The only caller supplies a
-        // single CUDA warp per head and monotonically increasing positions.
+        let hw = &out.client.properties().hardware;
+        let plane = hw.plane_size_max;
+        assert_eq!(hw.plane_size_min, plane);
+        assert!(matches!(plane, 16 | 32 | 64));
+        // One complete plane per head. Both contiguous caches belong to this clip.
         unsafe {
             normalize_rotate_append::launch_unchecked(
                 &out.client,
                 CubeCount::new_1d(12),
-                CubeDim::new_1d(32),
+                CubeDim::new_1d(plane as u32),
                 q.into_tensor_arg(),
                 k.into_tensor_arg(),
                 v.into_tensor_arg(),
@@ -108,6 +126,7 @@ impl NanoBackend for CubeBackend {
                 out.clone().into_tensor_arg(),
                 keys.clone().into_tensor_arg(),
                 values.clone().into_tensor_arg(),
+                plane as usize,
             );
         }
         (out, keys, values)
@@ -126,6 +145,7 @@ fn normalize_rotate_append(
     out: &mut Tensor<f32>,
     keys: &mut Tensor<f32>,
     values: &mut Tensor<f32>,
+    #[comptime] plane: usize,
 ) {
     let head = CUBE_POS_X as usize;
     let lane = UNIT_POS_X as usize;
@@ -136,21 +156,22 @@ fn normalize_rotate_append(
     let query = head < 8;
     let row = if query { head } else { head - 8 };
     let base = row * 128;
-    let mut x = Array::<f32>::new(4usize);
+    let pairs = comptime!(64usize / plane);
+    let mut x = Array::<f32>::new(comptime!(2 * pairs));
     let mut squares = 0.0f32;
     #[unroll]
-    for i in 0usize..4 {
-        let at = base + lane + i * 32;
+    for i in 0usize..comptime!(2 * pairs) {
+        let at = base + lane + i * plane;
         let a = if query { q[at] } else { k[at] };
         x[i] = a;
         squares += a * a;
     }
     let scale = 1.0f32 / (plane_sum(squares) / 128.0f32 + 2.44140625e-10f32).sqrt();
     #[unroll]
-    for i in 0usize..2 {
-        let d = lane + i * 32;
+    for i in 0usize..pairs {
+        let d = lane + i * plane;
         let a = (x[i] * scale) * if query { qw[d] } else { kw[d] };
-        let b = (x[i + 2] * scale) * if query { qw[d + 64] } else { kw[d + 64] };
+        let b = (x[i + pairs] * scale) * if query { qw[d + 64] } else { kw[d + 64] };
         let cos = phases[position * 128 + d];
         let sin = phases[position * 128 + d + 64];
         let lo = a * cos - b * sin;
@@ -175,9 +196,10 @@ mod tests {
     use burn::tensor::{Device, Int, Tensor, TensorData};
 
     #[test]
-    #[ignore = "requires CUDA"]
+    #[ignore = "requires a CubeCL device with fixed-width planes"]
     fn fused_append_matches_split_half_rope_and_preserves_other_slots() -> anyhow::Result<()> {
-        let device = Device::cuda(0);
+        let device = Device::default();
+        assert!(super::supported(&device));
         let data = |n: usize, seed: usize| {
             (0..n)
                 .map(|i| ((i * seed % 127) as f32 - 63.) / 71.)
