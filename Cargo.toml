@@ -119,3 +119,9 @@ required-features = ["cuda"]
 [[example]]
 name = "transcribe"
 required-features = ["speech"]
+
+[[bench]]
+name = "transcribe-bench"
+harness = false
+test = false
+required-features = ["speech"]

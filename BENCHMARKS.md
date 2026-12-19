@@ -63,3 +63,51 @@ BURN_GGUF_BENCH_NORTH_IDS=/path/to/token-fixtures \
 BURN_GGUF_BENCH_PREFILL_CHUNK=1024 \
 cargo bench --locked --bench gguf -- gpu/north/inference
 ```
+
+## Transcribe 2 Nano on Metal
+
+Use the [Cohere Nano snapshot](https://huggingface.co/CohereLabs/cohere-transcribe-2.0-nano)
+including `tests/samples.json` and `tests/audio/`. Set `nano` to that directory.
+Build the [converter](README.md#convert-safetensors-to-gguf) first.
+
+```sh
+sed 's/"matrix": "Q8_0"/"matrix": "Q4_K"/' profiles/transcribe-2-nano.json > nano-q4.json
+target/release/quantize "$nano" -o nano-q8.gguf
+target/release/quantize "$nano" --profile nano-q4.json -o nano-q4.gguf
+BURN_GGUF_BENCH_DEVICE=metal cargo bench --locked --no-default-features \
+  --features metal,speech,chat-tui --bench transcribe-bench -- \
+  "$nano/tests" nano-q8.gguf nano-q4.gguf > nano.jsonl
+python3 benches/score_transcribe.py "$nano/tests/samples.json" nano.jsonl
+```
+
+The benchmark preloads mono 16 kHz WAV samples and both GGUFs. Each clip runs
+alone with its supplied language and greedy verbatim decoding. Pass zero warms
+both models. Two timed passes alternate model order by clip and reverse it on
+the second pass. Wall time includes log-Mel preprocessing, recognition, text
+decoding and device synchronization. It excludes file reads and model loading.
+
+The scorer compares against the dataset's `reference` field. It case-folds,
+normalizes to Unicode NFC and removes punctuation. Character error rate (CER)
+also ignores whitespace. Word error rate (WER) splits on whitespace and
+excludes Japanese and Chinese. Both rates sum edit counts across clips and
+divide by the total reference length. No number or abbreviation expansion is
+applied.
+
+### Apple M3 Pro results
+
+Native Metal, optimized build, 28 FLEURS clips from the Nano snapshot (two
+per language, 488.4 seconds total). Only the matrix format changed.
+
+| Format | GGUF size | Mean time per pass | Real-time multiple | CER, 14 languages | WER, 12 languages |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Q8_0 | 452.7 MiB | 35.41 s | 13.79× | 7.18% | 11.53% |
+| Q4_K | 242.0 MiB | 43.77 s | 11.16× | 7.30% | 11.39% |
+
+Q8_0 was faster in all 56 timed pairs. Each format gave identical text across
+passes. The two formats agreed on 21 of 28 clips after CER normalization.
+Q4_K made five more character edits and one fewer word edit per pass.
+This small sample does not establish a consistent accuracy advantage.
+
+Both formats repeated a sentence on `pt_br-1829__row_000739`, accounting for
+139 character edits each. Excluding only that clip gives 3.97% CER for Q8_0
+and 4.10% for Q4_K. The table includes all clips.
