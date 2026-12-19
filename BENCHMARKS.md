@@ -111,3 +111,28 @@ This small sample does not establish a consistent accuracy advantage.
 Both formats repeated a sentence on `pt_br-1829__row_000739`, accounting for
 139 character edits each. Excluding only that clip gives 3.97% CER for Q8_0
 and 4.10% for Q4_K. The table includes all clips.
+
+### GeForce RTX 4080 results
+
+Linux x86-64, driver 620.70.10, CUDA Toolkit 13.5, 320 W power limit.
+The pinned cudarc release supported bindings through CUDA 13.4, so this run
+selected those bindings with a process-local environment variable. To repeat
+with the same files and scoring script as above, run
+
+```sh
+CUDARC_CUDA_VERSION=13040 BURN_GGUF_BENCH_DEVICE=cuda \
+  cargo bench --locked --features speech --bench transcribe-bench -- \
+  "$nano/tests" nano-q8.gguf nano-q4.gguf > nano-cuda.jsonl
+python3 benches/score_transcribe.py "$nano/tests/samples.json" nano-cuda.jsonl
+```
+
+| Format | Timed passes (488.4 s audio each) | Mean time | Real-time multiple | CER, 14 languages | WER, 12 languages |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Q8_0 | 15.40 s, 15.03 s | 15.21 s | 32.10× | 7.18% | 11.53% |
+| Q4_K | 15.98 s, 15.78 s | 15.88 s | 30.76× | 7.30% | 11.39% |
+
+Q8_0 delivered 4.4% higher throughput and was faster in 46 of 56 timed
+pairs. The RTX 4080 processed the same clips 2.33× faster than the M3 Pro for
+Q8_0 and 2.76× faster for Q4_K. All 112 timed transcripts matched the
+corresponding Metal outputs exactly. The GGUF and audio checksums matched
+across hosts.
