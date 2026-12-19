@@ -4,7 +4,7 @@ use cubecl::prelude::*;
 
 pub(super) const PARTITION: usize = 256;
 pub(super) const FLASH_QUERIES: usize = 4;
-const KV_TILE: usize = 8;
+pub(super) const KV_TILE: usize = 8;
 
 #[cube]
 fn current_position(position: usize, device_position: ComptimeOption<&Tensor<i32>>) -> usize {
@@ -46,7 +46,7 @@ fn rotation<P: Float>(
 }
 
 #[cube(launch_unchecked)]
-pub(super) fn rotary_factors(
+pub(super) fn rotary_factors<P: Float>(
     factors: &mut Tensor<f32>,
     position: usize,
     #[comptime] dim: usize,
@@ -57,7 +57,7 @@ pub(super) fn rotary_factors(
     if index >= factors.len() / 2 {
         terminate!();
     }
-    let (sine, cosine) = rotation::<f64>(position + index / pairs, index % pairs, dim, base_bits);
+    let (sine, cosine) = rotation::<P>(position + index / pairs, index % pairs, dim, base_bits);
     factors[index * 2] = sine;
     factors[index * 2 + 1] = cosine;
 }
@@ -379,7 +379,12 @@ pub(super) fn single_row_topk(
     let mut third = min(mid_a, mid_b);
     let mut fourth = min(ab_lo, cd_lo);
     for rank in 0..count {
-        let winner = plane_max(first);
+        // Metal supports u64 arithmetic but only 32-bit SIMD reductions.
+        // Compare the score first, then the inverted ID among tied scores.
+        let score = u32::cast_from(first >> 32);
+        let best = plane_max(score);
+        let tie = plane_max(select(score == best, u32::cast_from(first), 0u32));
+        let winner = (u64::cast_from(best) << 32) | u64::cast_from(tie);
         if lane == 0 {
             let id = u32::MAX - u32::cast_from(winner);
             ids[rank] = i32::reinterpret(id);

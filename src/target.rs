@@ -6,6 +6,10 @@ use burn_cubecl::CubeDevice;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Target {
     Cuda,
+    /// Native CubeCL Metal runs CubeCL kernels without WGPU resources.
+    #[cfg(feature = "metal")]
+    NativeMetal,
+    /// Metal via WGPU, including the specialized WGPU kernels.
     #[cfg(any(feature = "metal", feature = "vulkan"))]
     Metal,
     Vulkan,
@@ -25,6 +29,8 @@ impl Target {
     pub(crate) fn cube(device: &CubeDevice) -> Self {
         match device {
             CubeDevice::Cuda(_) => Self::Cuda,
+            #[cfg(feature = "metal")]
+            CubeDevice::Metal(_) => Self::NativeMetal,
             #[cfg(any(feature = "metal", feature = "vulkan"))]
             CubeDevice::Wgpu(device) => {
                 use cubecl::wgpu::WgpuBackend;
@@ -48,6 +54,14 @@ impl Target {
 mod tests {
     use super::*;
     use cubecl::wgpu::{WgpuBackend, WgpuDevice};
+
+    #[cfg(all(feature = "metal", target_os = "macos"))]
+    #[test]
+    fn native_metal_is_distinct_from_wgpu() {
+        let target = Target::of(&Device::metal());
+        assert_eq!(target, Target::NativeMetal);
+        assert!(!target.is_wgpu());
+    }
 
     #[test]
     fn wgpu_tag_selects_only_compiled_specializations() {

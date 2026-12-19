@@ -32,7 +32,7 @@ pub fn device(name: &str) -> Result<BenchDevice> {
         #[cfg(feature = "cuda")]
         "cuda" => Ok(BenchDevice::Burn(Device::cuda(0))),
         #[cfg(all(feature = "metal", target_os = "macos", target_arch = "aarch64"))]
-        "metal" => Ok(BenchDevice::Burn(burn_gguf::metal_upload::loading_device())),
+        "metal" => Ok(BenchDevice::Burn(Device::metal())),
         #[cfg(all(feature = "metal", target_os = "macos", not(target_arch = "aarch64")))]
         "metal" => Ok(BenchDevice::Burn(Device::wgpu_msl(
             burn_gguf::burn::tensor::DeviceKind::DefaultDevice,

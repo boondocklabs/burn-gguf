@@ -40,12 +40,6 @@ impl PackedWeight {
                 Bytes::from_elems(bytes)
             });
         }
-        #[cfg(all(feature = "metal", target_os = "macos", target_arch = "aarch64"))]
-        if let Some(weight) =
-            crate::metal_upload::try_upload(mapping.clone(), range.clone(), desc, device)
-        {
-            return Ok(weight);
-        }
         // A queued WGPU upload can outlive the loader. The shared slice owns
         // the read-only file mapping until the transfer finishes.
         #[cfg(any(feature = "metal", feature = "vulkan"))]

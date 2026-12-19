@@ -38,11 +38,6 @@ mod upload;
 mod vulkan_q8;
 use autodiff::TrainingBackend;
 
-#[cfg(all(feature = "metal", target_os = "macos"))]
-pub(crate) fn force_portable() -> bool {
-    portable::force()
-}
-
 /// Operand precision for the typed packed projection kernels.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 #[repr(u8)]
@@ -289,7 +284,8 @@ impl PackedWeight {
     ) -> Result<Self, EngineError> {
         if Target::of(device) == Target::Unsupported {
             return Err(EngineError::InvalidTensorShape(
-                "packed GGUF weights require a CUDA or WGPU device".into(),
+                "packed GGUF weights require a supported CubeCL device (CUDA, Metal or WGPU)"
+                    .into(),
             ));
         }
         let len = desc.bytes();
@@ -314,17 +310,6 @@ impl PackedWeight {
             typed_kernels: false,
             tensor_cores: TensorCoreMode::Off,
         }
-    }
-
-    #[cfg(all(feature = "metal", target_os = "macos", target_arch = "aarch64"))]
-    pub(crate) fn from_blit_upload(desc: WeightDesc, device: &Device, job: usize) -> Self {
-        let len = desc.bytes();
-        let storage = device.memory_persistent_allocations(len, |n| {
-            Tensor::<1, Int>::empty([n], (device, DType::U8))
-        });
-        let storage =
-            Tensor::from_dispatch(Dispatch::gguf_blit_upload(storage.into_dispatch(), job));
-        Self::from_storage(desc, storage)
     }
 
     /// Round each block of 32 activation values to signed 8-bit precision
@@ -826,8 +811,6 @@ pub trait PackedBackend: burn::backend::Backend {
         cols: usize,
     ) -> (FloatTensor<Self>, FloatTensor<Self>, FloatTensor<Self>);
 
-    #[fusion(dtype = dst, shape = Shape::new([dst[0]]))]
-    fn gguf_blit_upload(dst: IntTensor<Self>, job: usize) -> IntTensor<Self>;
     #[fusion(dtype = lhs, shape = Shape::new([lhs[0], *rows]))]
     fn gguf_typed_matmul(
         lhs: FloatTensor<Self>,
@@ -974,17 +957,6 @@ impl PackedBackend for CubeBackend {
         portable::launch_q8_three(lhs, q, k, v, q_rows, k_rows, v_rows, cols)
     }
 
-    fn gguf_blit_upload(dst: CubeTensor, job: usize) -> CubeTensor {
-        #[cfg(all(feature = "metal", target_os = "macos", target_arch = "aarch64"))]
-        crate::metal_upload::blit(&dst, job);
-        #[cfg(not(all(feature = "metal", target_os = "macos", target_arch = "aarch64")))]
-        panic!(
-            "Metal mapped uploads not available: job {job}, destination {:?}",
-            dst.device
-        );
-        #[cfg(all(feature = "metal", target_os = "macos", target_arch = "aarch64"))]
-        dst
-    }
     fn gguf_typed_matmul(
         lhs: CubeTensor,
         packed: CubeTensor,

@@ -1,4 +1,4 @@
-//! Owned decode session: stable token/position/KV buffers and bounded CUDA replay.
+//! Owned decode session: stable token/position/KV buffers and bounded CubeCL graph replay.
 use super::{NorthCache, NorthMiniCode};
 use crate::kernel::attention;
 use crate::model::{
@@ -83,7 +83,7 @@ impl<'a> NorthDecodeSession<'a> {
         self
     }
     pub fn step(&mut self, token: u32) -> anyhow::Result<Vec<f32>> {
-        if !self.model.uses_cuda_graphs(&self.device) {
+        if !self.model.uses_graphs(&self.device) {
             let token = Tensor::<2, Int>::from_data([[i32::try_from(token)?]], &self.device);
             return Ok(self
                 .model
@@ -211,7 +211,10 @@ impl Drop for NorthDecodeSession<'_> {
     }
 }
 
-#[cfg(all(test, feature = "cuda"))]
+#[cfg(all(
+    test,
+    any(feature = "cuda", all(feature = "metal", target_os = "macos"))
+))]
 mod tests {
     use super::*;
     use crate::{
@@ -220,6 +223,7 @@ mod tests {
     };
     use cubecl::config::{CubeClRuntimeConfig, RuntimeConfig};
 
+    #[cfg(feature = "cuda")]
     #[test]
     #[ignore = "requires CUDA FP8 tensor cores and NORTH_GGUF"]
     fn graph_decode_matches_eager_after_fp8_prefill_cuda() {
@@ -270,18 +274,29 @@ mod tests {
         assert_eq!(graph.replays, 22);
     }
 
+    #[cfg(feature = "cuda")]
     #[test]
     #[ignore = "requires CUDA and NORTH_GGUF"]
     fn graph_decode_matches_eager_half_cache_across_buckets_cuda() {
+        check_graph_decode(Device::cuda(0), NorthTensorCores::QuantizedPrefill);
+    }
+
+    #[cfg(all(feature = "metal", target_os = "macos"))]
+    #[test]
+    #[ignore = "requires native Metal and NORTH_GGUF"]
+    fn graph_decode_matches_eager_half_cache_across_buckets_metal() {
+        check_graph_decode(Device::metal(), NorthTensorCores::Off);
+    }
+
+    fn check_graph_decode(device: Device, tensor_cores: NorthTensorCores) {
         let mut runtime = CubeClRuntimeConfig::from_current_dir().override_from_env();
         runtime.compilation.cache = true;
         CubeClRuntimeConfig::try_set(runtime);
         let loader = GgufLoader::open(&std::env::var("NORTH_GGUF").unwrap()).unwrap();
         let mut cfg = NorthConfig::from_gguf(&loader).unwrap();
         cfg.kv_cache_f16 = true;
-        cfg.execution.tensor_cores = NorthTensorCores::QuantizedPrefill;
+        cfg.execution.tensor_cores = tensor_cores;
         cfg.q8_activations = std::env::var("NORTH_TEST_Q8").is_ok_and(|v| v == "1");
-        let device = Device::cuda(0);
         let mut model = NorthMiniCode::new(cfg, &device);
         model.load_gguf(&loader, &device).unwrap();
         let prompt = Tensor::<2, Int>::from_data(

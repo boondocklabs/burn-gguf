@@ -25,10 +25,11 @@ Ctrl-C exits. F2 toggles thinking for models that support it.
 Assistant replies render Markdown with headings, lists, tables, links, and
 code blocks. Use `--prompt` to print the original Markdown to standard output.
 
-For North Mini Code on CUDA, the footer's steady decode rate measures graph
-replays after warm-up, compilation, autotuning, and the first replay of each
-capture. The rate appears once a steady sample is available. Time to first
-token (TTFT) is reported separately.
+North Mini Code uses CubeCL graph replay on both CUDA and native Metal when
+shared attention is available. Graph sessions start each turn with a fresh KV
+cache. The footer reports steady decode speed after warm-up, compilation,
+autotuning, and the first replay of each capture. It reports time to first
+token (TTFT) separately.
 
 ![North Mini Code Q4_K_M in the chat TUI on an RTX 4090. The warmed reply shows 253.3 steady tokens per second, 0.09 seconds to first token, and zero cached prompt tokens.](docs/images/chat-tui-4090.png)
 

@@ -16,7 +16,7 @@ pub use dispatch::{
     graph_cache_write, graph_rope, refresh_inputs, rope, topk,
 };
 pub(crate) use dispatch::{
-    attention_prefill, cuda_flash_enabled, graph_rotate_and_cache, turnsense_causal,
+    attention_prefill, flash_enabled, graph_rotate_and_cache, supports_gqa, turnsense_causal,
 };
 pub(crate) use reference::{RotaryTable, attention_mask, partial_rotary};
 
@@ -37,9 +37,7 @@ impl RotaryCache {
         base: f64,
     ) -> Option<&RotaryFactors> {
         const MIN_TOKENS: usize = 64;
-        (seq >= MIN_TOKENS
-            && base > 0.0
-            && crate::target::Target::of(device) == crate::target::Target::Cuda)
+        (seq >= MIN_TOKENS && base > 0.0)
             .then(|| RotaryFactors::get(&mut self.factors, device, seq, dim, position, base))
     }
 }

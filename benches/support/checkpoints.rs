@@ -1,4 +1,4 @@
-use super::{finish_upload, kernels::gpu_case};
+use super::kernels::gpu_case;
 use burn_gguf::{GgufLoader, LoadOptions, burn::tensor::Device, load_text_model};
 use criterion::{BatchSize, Criterion, Throughput};
 use std::{
@@ -29,7 +29,7 @@ fn inference(
     let loader = GgufLoader::open(path).unwrap();
     let model = load_text_model(&loader, LoadOptions::default(), device).unwrap();
     drop(loader);
-    finish_upload(device);
+    device.sync().unwrap();
     let chunk = env::var("BURN_GGUF_BENCH_PREFILL_CHUNK")
         .map_or(32, |n| n.parse::<usize>().expect("valid prefill chunk"));
     assert!(chunk > 0);
@@ -175,7 +175,7 @@ pub(super) fn startup(c: &mut Criterion, device: &Device, path: &str, tokenizer_
     let index = || GgufLoader::open(path).expect("index GGUF");
     let load_weights = |loader: &GgufLoader| {
         let model = load_text_model(loader, LoadOptions::default(), device).unwrap();
-        finish_upload(device);
+        device.sync().unwrap();
         model
     };
     let mut group = c.benchmark_group("gpu/startup_warm_cache");

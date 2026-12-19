@@ -13,8 +13,6 @@ pub mod attention;
 pub mod attention_shard;
 pub mod decode;
 mod lora;
-#[cfg(all(feature = "metal", target_os = "macos", target_arch = "aarch64"))]
-mod metal_router;
 mod routed;
 
 use attention::{AttentionCache, NorthAttention};
@@ -59,13 +57,13 @@ impl NorthTensorCores {
     }
 }
 
-/// North kernel choices. Supported CUDA devices use FlashAttention for prefill
-/// and capture decode by default. Other devices select their own CubeCL path.
+/// North uses shared CubeCL attention and captures eligible decode sessions by default.
 #[derive(Clone, Copy, Debug)]
 pub struct NorthExecution {
     pub tensor_cores: NorthTensorCores,
     pub flash_prefill: bool,
-    pub cuda_graphs: bool,
+    /// Enable CubeCL graph replay for inference.
+    pub graphs: bool,
     pub reference_attention: bool,
 }
 
@@ -74,7 +72,7 @@ impl Default for NorthExecution {
         Self {
             tensor_cores: NorthTensorCores::Off,
             flash_prefill: true,
-            cuda_graphs: true,
+            graphs: true,
             reference_attention: false,
         }
     }
@@ -352,16 +350,6 @@ impl NorthMoe {
             .reshape([tokens, self.router.weight.as_ref().unwrap().desc.rows]);
         let (mut weights, ids) = if autodiff {
             probabilities.topk_with_indices(self.top_k, 1)
-        } else if crate::target::Target::of(&probabilities.device()) != crate::target::Target::Cuda
-        {
-            #[cfg(all(feature = "metal", target_os = "macos", target_arch = "aarch64"))]
-            {
-                metal_router::topk(probabilities, self.top_k)
-            }
-            #[cfg(not(all(feature = "metal", target_os = "macos", target_arch = "aarch64")))]
-            {
-                probabilities.topk_with_indices(self.top_k, 1)
-            }
         } else {
             kernels::topk(probabilities, self.top_k)
         };
@@ -587,7 +575,7 @@ impl super::decoder::DecoderModel for NorthMiniCode {
     }
 
     fn supports_continuation(&self, device: &Device) -> bool {
-        !self.uses_cuda_graphs(device)
+        !self.uses_graphs(device)
     }
 
     fn rewind_cache(&self, cache: &mut Self::Cache, position: usize) -> bool {
@@ -627,23 +615,38 @@ impl NorthMiniCode {
         cfg.q8_activations = options.q8_activations;
         cfg.kv_cache_f16 = options.kv_f16;
         cfg.execution.tensor_cores = tensor_cores;
-        let mut model = Self::new(cfg, device);
+        let mut model = Self::try_new(cfg, device)?;
         model.load_gguf(loader, device)?;
         Ok(model)
     }
 
-    pub(super) fn uses_cuda_graphs(&self, device: &Device) -> bool {
-        cfg!(feature = "cuda")
-            && self.execution.cuda_graphs
-            && crate::target::Target::of(device) == crate::target::Target::Cuda
+    pub(super) fn uses_graphs(&self, device: &Device) -> bool {
+        self.execution.graphs
+            && !device.is_autodiff()
             && self.layers.iter().all(|layer| {
                 let attn = &layer.attn;
                 !attn.reference && attn.q_lora.is_none() && attn.v_lora.is_none()
             })
     }
 
+    fn ensure_cubecl(device: &Device) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            crate::target::Target::of(device) != crate::target::Target::Unsupported,
+            "North Mini Code requires a supported CubeCL device"
+        );
+        Ok(())
+    }
+
+    /// Initialize North on a supported CubeCL device.
+    ///
+    /// Panics if the device is unsupported.
     pub fn new(cfg: NorthConfig, device: &Device) -> Self {
-        Self {
+        Self::try_new(cfg, device).expect("initialize North Mini Code")
+    }
+
+    fn try_new(cfg: NorthConfig, device: &Device) -> anyhow::Result<Self> {
+        Self::ensure_cubecl(device)?;
+        Ok(Self {
             tok_embeddings: PackedEmbedding::new(cfg.vocab_size, cfg.hidden_size),
             layers: (0..cfg.num_layers)
                 .map(|i| NorthBlock::new(&cfg, i, device))
@@ -657,7 +660,7 @@ impl NorthMiniCode {
             execution: cfg.execution,
             context: 8192,
             vocab: cfg.vocab_size,
-        }
+        })
     }
 
     pub(crate) fn prefill_chunk_size(&self, prompt_tokens: usize) -> usize {
@@ -766,6 +769,7 @@ impl NorthMiniCode {
         resident_experts: bool,
         load_io: bool,
     ) -> anyhow::Result<()> {
+        Self::ensure_cubecl(device)?;
         let q8_activations = self.q8_activations;
         let mode = self.execution.tensor_cores.projection_mode();
         if load_io {
@@ -832,7 +836,10 @@ impl NorthMiniCode {
             block.attn.o_proj.load(output);
             // Avoid queueing a second model-sized copy of uploads on unified memory.
             #[cfg(feature = "metal")]
-            if crate::target::Target::of(device) == crate::target::Target::Metal {
+            if matches!(
+                crate::target::Target::of(device),
+                crate::target::Target::Metal | crate::target::Target::NativeMetal
+            ) {
                 device.sync()?;
             }
         }
@@ -847,14 +854,28 @@ impl NorthMiniCode {
     }
 }
 
-#[cfg(all(test, feature = "cuda"))]
+#[cfg(all(
+    test,
+    any(feature = "cuda", all(feature = "metal", target_os = "macos"))
+))]
 mod tests {
     use super::*;
     use crate::loader::tests::{f32_bytes, fixture, new_quant_fixture};
+    #[cfg(feature = "cuda")]
     #[test]
     #[ignore = "requires CUDA"]
     fn north_packed_embedding_head_on_cuda() {
-        let device: Device = burn::backend::CudaDevice::default().into();
+        north_packed_embedding_head_on(burn::backend::CudaDevice::default().into());
+    }
+
+    #[cfg(all(feature = "metal", target_os = "macos"))]
+    #[test]
+    #[ignore = "requires native Metal"]
+    fn north_packed_embedding_head_on_native_metal() {
+        north_packed_embedding_head_on(Device::metal());
+    }
+
+    fn north_packed_embedding_head_on(device: Device) {
         let raw = new_quant_fixture(16, 66);
         let f = fixture(vec![
             ("token_embd.weight", vec![256, 512], 16, raw.clone()),
@@ -900,6 +921,7 @@ mod tests {
         );
     }
 
+    #[cfg(feature = "cuda")]
     #[test]
     #[ignore = "requires CUDA and NORTH_GGUF; loads the packed model into VRAM"]
     fn north_all_weights_resident_packed_cuda() {
@@ -962,10 +984,47 @@ mod tests {
         );
         device.sync().unwrap();
     }
+    #[cfg(feature = "cuda")]
     #[test]
     #[ignore = "requires CUDA"]
     fn north_topk_routing_cuda() {
         let device = Device::cuda(0);
+        let (moe, input) = north_topk_routing(device.clone());
+        let tracked_device = device.autodiff();
+        let tracked = Tensor::<2>::from_floats(input, &tracked_device)
+            .reshape([1, 2, 3])
+            .require_grad();
+        let loss = moe.forward(tracked.clone()).sum();
+        let analytic = tracked
+            .grad(&loss.backward())
+            .expect("routed MoE input gradient")
+            .to_data()
+            .try_to_vec::<f32>()
+            .unwrap()[0];
+        let mut values = Vec::new();
+        for delta in [-0.001f32, 0.001] {
+            let mut shifted = input;
+            shifted[0][0] += delta;
+            let x = Tensor::<2>::from_floats(shifted, &tracked_device)
+                .reshape([1, 2, 3])
+                .require_grad();
+            values.push(moe.forward(x).sum().into_scalar::<f32>());
+        }
+        let numerical = (values[1] - values[0]) / 0.002;
+        assert!(
+            (analytic - numerical).abs() < 0.01 * analytic.abs() + 1e-4,
+            "routed input gradient: analytic={analytic}, numerical={numerical}"
+        );
+    }
+
+    #[cfg(all(feature = "metal", target_os = "macos"))]
+    #[test]
+    #[ignore = "requires native Metal"]
+    fn north_topk_routing_native_metal() {
+        north_topk_routing(Device::metal());
+    }
+
+    fn north_topk_routing(device: Device) -> (NorthMoe, [[f32; 3]; 2]) {
         let cfg = NorthConfig {
             hidden_size: 3,
             intermediate_size: 2,
@@ -1024,30 +1083,6 @@ mod tests {
         for (a, b) in actual.iter().zip(&expected) {
             assert!((a - b).abs() < 1e-5 * (1.0 + b.abs()), "{a} != {b}");
         }
-        let tracked_device = device.autodiff();
-        let tracked = Tensor::<2>::from_floats(input, &tracked_device)
-            .reshape([1, 2, 3])
-            .require_grad();
-        let loss = moe.forward(tracked.clone()).sum();
-        let analytic = tracked
-            .grad(&loss.backward())
-            .expect("routed MoE input gradient")
-            .to_data()
-            .try_to_vec::<f32>()
-            .unwrap()[0];
-        let mut values = Vec::new();
-        for delta in [-0.001f32, 0.001] {
-            let mut shifted = input;
-            shifted[0][0] += delta;
-            let x = Tensor::<2>::from_floats(shifted, &tracked_device)
-                .reshape([1, 2, 3])
-                .require_grad();
-            values.push(moe.forward(x).sum().into_scalar::<f32>());
-        }
-        let numerical = (values[1] - values[0]) / 0.002;
-        assert!(
-            (analytic - numerical).abs() < 0.01 * analytic.abs() + 1e-4,
-            "routed input gradient: analytic={analytic}, numerical={numerical}"
-        );
+        (moe, input)
     }
 }
