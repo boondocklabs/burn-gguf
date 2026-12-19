@@ -4,6 +4,39 @@ use super::Model;
 use crate::GgufLoader;
 use burn::tensor::{Device, Int, Tensor, TensorData};
 
+/// Plan and record one shape-stable step. The caller must retain its inputs
+/// and output for as long as it replays the graph.
+pub(super) fn capture_step<T>(
+    device: &Device,
+    step: impl Fn() -> T,
+) -> anyhow::Result<(burn::backend::BackendGraph<burn::backend::Dispatch>, T)> {
+    use burn::backend::{Backend, Dispatch};
+    let dispatch = device.as_dispatch();
+    Dispatch::graph_prepare(dispatch)?;
+    let capture = (|| {
+        // Match Burn's planning protocol. Hold each run's result until
+        // end_run accounts for its allocations, then drop it.
+        for run in 0..4 {
+            if run != 0 {
+                Dispatch::graph_start_run(dispatch)?;
+            }
+            let output = step();
+            let settled = Dispatch::graph_end_run(dispatch)?;
+            drop(output);
+            if settled {
+                break;
+            }
+        }
+        Dispatch::graph_start_capture(dispatch)?;
+        let output = step();
+        Ok((Dispatch::graph_stop_capture(dispatch)?, output))
+    })();
+    if capture.is_err() {
+        let _ = Dispatch::graph_stop_capture(dispatch);
+    }
+    capture
+}
+
 #[derive(Clone, Copy, Debug)]
 pub struct LoadOptions {
     pub q8_activations: bool,

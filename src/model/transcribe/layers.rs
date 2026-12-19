@@ -1,20 +1,25 @@
+#[cfg(feature = "cuda")]
+#[path = "decode.rs"]
+mod decode;
 use super::super::dense::rope;
 use anyhow::{Result, ensure};
 use burn::tensor::{Device, Tensor, TensorData, activation};
+#[cfg(feature = "cuda")]
+pub(super) use decode::decode;
 use safetensors::{Dtype, SafeTensors};
 
 use crate::{GgufLoader, PackedWeight};
 
 pub(super) enum Source<'a> {
     Safe(SafeTensors<'a>),
-    Gguf(&'a GgufLoader),
+    Gguf(&'a GgufLoader, super::Execution),
 }
 pub(super) struct Weights<'a>(pub Source<'a>, pub &'a Device);
 impl Weights<'_> {
     pub fn values(&self, name: &str, shape: &[usize]) -> Result<Vec<f32>> {
         let t = match &self.0 {
             Source::Safe(t) => t.tensor(name)?,
-            Source::Gguf(loader) => {
+            Source::Gguf(loader, _) => {
                 let data = loader.tensor(name)?;
                 ensure!(
                     data.shape().as_slice() == shape,
@@ -44,8 +49,14 @@ impl Weights<'_> {
     pub fn linear(&self, name: &str, input: usize, output: usize, bias: bool) -> Result<Linear> {
         let key = format!("{name}.weight");
         let weight = match &self.0 {
-            Source::Gguf(loader) => {
+            Source::Gguf(loader, _mode) => {
                 let packed = loader.tensor_gpu(&key, self.1)?;
+                #[cfg(feature = "cuda")]
+                let packed = if *_mode == super::Execution::TensorCores {
+                    packed.with_typed_kernels(crate::packed::TensorCoreMode::Prefill)
+                } else {
+                    packed
+                };
                 ensure!(packed.shape() == [1, output, input], "invalid matrix {key}");
                 Matrix::Packed(Box::new(packed))
             }
@@ -111,6 +122,14 @@ pub(super) struct Linear {
     bias: Option<Tensor<1>>,
 }
 impl Linear {
+    #[cfg(feature = "cuda")]
+    pub fn packed(&self) -> Option<&PackedWeight> {
+        match &self.weight {
+            Matrix::Dense(_) => None,
+            Matrix::Packed(w) => Some(w),
+        }
+    }
+
     pub fn embedding(&self, token: u32, device: &Device) -> Result<Tensor<2>> {
         let row = token as usize;
         Ok(match &self.weight {

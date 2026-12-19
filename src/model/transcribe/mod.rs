@@ -2,6 +2,8 @@
 mod encoder;
 mod features;
 mod layers;
+#[cfg(feature = "cuda")]
+mod rotary;
 
 use super::{Model, ModelInfo, dense::rope_tables};
 use anyhow::{Context, Result, ensure};
@@ -15,7 +17,38 @@ use tokenizers::Tokenizer;
 
 const DECODER: &str = "transf_decoder._decoder";
 
+#[derive(Clone, Copy, PartialEq)]
+enum Execution {
+    Reference,
+    #[cfg(feature = "cuda")]
+    Fused,
+    #[cfg(feature = "cuda")]
+    Graph,
+    #[cfg(feature = "cuda")]
+    TensorCores,
+}
+
+impl Execution {
+    fn gguf(_device: &Device) -> Result<Self> {
+        #[cfg(feature = "cuda")]
+        if crate::target::Target::of(_device) == crate::target::Target::Cuda
+            && !_device.is_autodiff()
+        {
+            return match std::env::var("BURN_GGUF_NANO_CUDA").as_deref() {
+                Ok("reference") => Ok(Self::Reference),
+                Ok("fused") => Ok(Self::Fused),
+                Ok("graph") => Ok(Self::Graph),
+                Ok("auto") | Err(std::env::VarError::NotPresent) => Ok(Self::TensorCores),
+                _ => anyhow::bail!("BURN_GGUF_NANO_CUDA expects auto, graph, fused or reference"),
+            };
+        }
+        Ok(Self::Reference)
+    }
+}
+
 pub struct TranscribeNano {
+    #[cfg(feature = "cuda")]
+    execution: Execution,
     features: Features,
     encoder: Encoder,
     bridge: Linear,
@@ -87,6 +120,9 @@ fn prompt(tokenizer: &Tokenizer, language: Option<&str>, mode: TranscriptMode) -
 
 impl TranscribeNano {
     /// Load a self-contained Nano GGUF or a directory of original model files.
+    /// CUDA GGUF defaults to CubeCL tensor-core prefill and captured decoder steps.
+    /// Set BURN_GGUF_NANO_CUDA=graph for FP32 projections or reference for
+    /// the original eager implementation.
     pub fn load(path: impl AsRef<Path>, device: &Device) -> Result<Self> {
         let dir = path.as_ref();
         if dir.is_file() {
@@ -137,7 +173,10 @@ impl TranscribeNano {
             .context("missing Nano tokenizer")?;
         let tokenizer =
             Tokenizer::from_bytes(json.as_bytes()).map_err(anyhow::Error::from_boxed)?;
-        Self::build(Weights(Source::Gguf(loader), device), tokenizer)
+        Self::build(
+            Weights(Source::Gguf(loader, Execution::gguf(device)?), device),
+            tokenizer,
+        )
     }
 
     fn build(w: Weights, tokenizer: Tokenizer) -> Result<Self> {
@@ -148,6 +187,11 @@ impl TranscribeNano {
         );
 
         Ok(Self {
+            #[cfg(feature = "cuda")]
+            execution: match &w.0 {
+                Source::Gguf(_, mode) => *mode,
+                Source::Safe(_) => Execution::Reference,
+            },
             features: Features {
                 window: w.values("preprocessor.featurizer.window", &[400])?,
                 filters: w.values("preprocessor.featurizer.fb", &[1, 128, 257])?,
@@ -183,6 +227,13 @@ impl TranscribeNano {
         let frames = features.len() / 128;
         let mel = Tensor::from_data(TensorData::new(features, [frames, 128]), &device);
         let audio = self.bridge.apply(self.encoder.apply(mel));
+        #[cfg(feature = "cuda")]
+        if self.execution != Execution::Reference
+            && let Some(weights) = self.embedding.packed()
+        {
+            let ids = layers::decode(self, weights, audio, &prompt)?;
+            return self.text(&ids);
+        }
         let mut caches: Vec<_> = self
             .layers
             .iter()
@@ -211,9 +262,13 @@ impl TranscribeNano {
             token = next as u32;
             generated.push(token);
         }
+        self.text(&generated)
+    }
+
+    fn text(&self, generated: &[u32]) -> Result<String> {
         Ok(self
             .tokenizer
-            .decode(&generated, true)
+            .decode(generated, true)
             .map_err(anyhow::Error::from_boxed)?
             .trim()
             .to_owned())

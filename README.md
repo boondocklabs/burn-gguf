@@ -56,7 +56,12 @@ cargo run --locked --release --no-default-features --features metal,speech \
 ```
 
 For CUDA, replace `--no-default-features --features metal,speech` with
-`--features speech`. Omit `--language` for automatic language detection.
+`--features speech`. CUDA GGUF inference uses CubeCL tensor cores for
+multi-frame projections and graph replay for decoding. Set
+`BURN_GGUF_NANO_CUDA=graph` to retain FP32 projections. See the
+[RTX 4080 benchmark](BENCHMARKS.md#geforce-rtx-4080-results) for all modes.
+
+Omit `--language` for automatic language detection.
 Add `--clean` to remove disfluencies. The default is verbatim transcription.
 The library accepts normalized mono samples as `&[f32]` and returns text only.
 Split longer recordings before calling it.
