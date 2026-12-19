@@ -124,6 +124,28 @@ Both formats repeated a sentence on `pt_br-1829__row_000739`, accounting for
 139 character edits each. Excluding only that clip gives 3.97% CER for Q8_0
 and 4.10% for Q4_K. The table includes all clips.
 
+### GeForce RTX 4090 results
+
+Ryzen 9 5950X, GeForce RTX 4090 (450 W power limit), Linux x86-64,
+driver 595.104.02, CUDA Toolkit 13.1, commit `8def33f`. Both GGUFs, the
+manifest and the audio files matched the Metal benchmark inputs by SHA-256.
+
+| Mode | Q8_0 mean time | Q8_0 real-time multiple | Q4_K mean time | Q4_K real-time multiple |
+| --- | ---: | ---: | ---: | ---: |
+| `reference` | 12.80 s | 38.15× | 13.19 s | 37.02× |
+| `fused` | 3.48 s | 140.47× | 3.98 s | 122.63× |
+| `graph` | 2.20 s | 221.93× | 2.47 s | 198.08× |
+| `auto` (default) | 1.84 s | 265.56× | 1.61 s | 304.07× |
+
+Mean times cover one 488.4-second pass. Compared with `reference`, `auto`
+was 6.96× faster for Q8_0 and 8.21× faster for Q4_K. Q8_0 led in the three
+FP32 modes. With mixed-precision prefill enabled, Q4_K delivered 14.5%
+higher throughput and finished first in all 56 timed pairs.
+
+All 448 timed transcripts across the four modes matched the corresponding
+Metal and RTX 4080 `auto` outputs for the same format. Q8_0 scored 7.18% CER
+and 11.53% WER. Q4_K scored 7.30% CER and 11.39% WER.
+
 ### GeForce RTX 4080 results
 
 The tables below use the same 28 clips as Metal.
@@ -174,13 +196,16 @@ above was measured separately without the profiler.
 
 #### Reproducing the comparison
 
-Linux x86-64, driver 620.70.10, CUDA Toolkit 13.5, 320 W power limit.
-The pinned cudarc release supported bindings through CUDA 13.4, so this run
-selected those bindings with a process-local environment variable. To repeat
-with the same files and scoring script as above, run each mode separately.
+The RTX 4080 used Linux x86-64, driver 620.70.10, CUDA Toolkit 13.5 and a
+320 W power limit. The pinned cudarc release supported bindings through CUDA
+13.4, so the 4080 run selected those bindings explicitly. The RTX 4090 used
+the installed CUDA 13.1 toolkit without an override. Run each mode separately
+with the same files and scoring script as above.
 
 ```sh
-export CUDARC_CUDA_VERSION=13040 BURN_GGUF_BENCH_DEVICE=cuda
+# For the RTX 4080 setup with CUDA 13.5 only, uncomment the next line.
+# export CUDARC_CUDA_VERSION=13040
+export BURN_GGUF_BENCH_DEVICE=cuda
 for mode in reference fused graph auto; do
   BURN_GGUF_NANO_EXECUTION="$mode" \
     cargo bench --locked --features speech --bench transcribe-bench -- \
