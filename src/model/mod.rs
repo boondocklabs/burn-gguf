@@ -8,6 +8,8 @@ pub mod llama;
 pub mod qwen;
 pub mod strategy;
 pub mod training;
+#[cfg(feature = "speech")]
+pub mod transcribe;
 pub mod turnsense;
 mod turnsense_kernels;
 

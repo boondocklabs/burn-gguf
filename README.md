@@ -23,6 +23,26 @@ See the [benchmark setup and full results](BENCHMARKS.md#north-mini-code-on-rtx-
 
 ## Examples
 
+### Transcribe speech with Cohere Transcribe 2 Nano
+
+Enable `speech` to use [TranscribeNano](src/model/transcribe/mod.rs) with
+[the original checkpoint](https://huggingface.co/CohereLabs/cohere-transcribe-2.0-nano).
+Place `model.safetensors` and `tokenizer.json` in the same directory. The loader
+expands BF16 weights to FP32 on the Burn device. This path does not use GGUF.
+
+For a mono 16-bit PCM WAV at 16 kHz (20 ms to 35 seconds), run on Metal with
+
+```sh
+cargo run --locked --release --no-default-features --features metal,speech \
+  --example transcribe -- /path/to/nano clip.wav --language en
+```
+
+For CUDA, replace `--no-default-features --features metal,speech` with
+`--features speech`. Omit `--language` for automatic language detection.
+Add `--clean` to remove disfluencies. The default is verbatim transcription.
+The library accepts normalized mono samples as `&[f32]` and returns text only.
+Split longer recordings before calling it.
+
 ### Chat with North Mini Code
 
 From the repository root, run with the

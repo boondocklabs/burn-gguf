@@ -17,6 +17,7 @@ vulkan = ["burn/vulkan", "burn-cubecl/vulkan", "cubecl/vulkan"]
 chat-tui = ["dep:ratatui", "dep:crossterm", "dep:tokenizers", "dep:tracing-subscriber", "dep:hf-hub", "dep:tui-markdown", "sampling"]
 sampling = ["dep:rand"]
 turnsense-text = ["dep:tokenizers"]
+speech = ["dep:tokenizers", "dep:rustfft", "dep:hound"]
 gguf-train = ["burn/train", "burn/tui", "dep:tokenizers"]
 
 [[bin]]
@@ -37,6 +38,8 @@ required-features = ["gguf-train", "cuda"]
 ane = { git = "https://github.com/computer-graphics-tools/ane", rev = "ffcb30fe6db81e0644eb52052935845f327e28eb", optional = true }
 
 [dependencies]
+rustfft = { version = "6.4", optional = true }
+hound = { version = "3.5", optional = true }
 libloading = "0.8.9"
 anyhow = "1.0.103"
 clap = { version = "4.5", features = ["derive"] }
@@ -112,3 +115,7 @@ required-features = ["chat-tui", "cuda"]
 [[example]]
 name = "north_lora"
 required-features = ["cuda"]
+
+[[example]]
+name = "transcribe"
+required-features = ["speech"]

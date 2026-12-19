@@ -569,7 +569,7 @@ impl DenseBackbone {
         Ok(normalize(hidden, &self.norm))
     }
 }
-fn rope_tables(
+pub(super) fn rope_tables(
     position: usize,
     seq: usize,
     dim: usize,
@@ -599,7 +599,7 @@ fn rope_tables(
     );
     (cos, sin)
 }
-fn rope(x: Tensor<4>, cos: Tensor<4>, sin: Tensor<4>) -> Tensor<4> {
+pub(super) fn rope(x: Tensor<4>, cos: Tensor<4>, sin: Tensor<4>) -> Tensor<4> {
     let [batch, seq, heads, dim] = x.dims();
     let half = dim / 2;
     let a = x.clone().slice([0..batch, 0..seq, 0..heads, 0..half]);
