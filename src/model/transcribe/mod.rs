@@ -7,6 +7,8 @@ mod features;
 mod layers;
 #[cfg(not(target_arch = "wasm32"))]
 mod rotary;
+#[cfg(all(target_arch = "wasm32", feature = "webgpu"))]
+mod words;
 
 use super::{Model, ModelInfo, rope::rope_tables};
 pub use alignment::{TimedTranscript, WordTimestamp};

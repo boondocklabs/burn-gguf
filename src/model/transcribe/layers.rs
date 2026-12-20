@@ -73,6 +73,16 @@ impl Weights<'_> {
                 ensure!(packed.shape() == [1, output, input], "invalid matrix {key}");
                 Matrix::Packed(Box::new(packed))
             }
+            #[cfg(all(target_arch = "wasm32", feature = "webgpu"))]
+            Source::Gguf(loader, _) => {
+                if let Some(packed) =
+                    super::words::Packed::load(loader, &key, self.1, output, input)?
+                {
+                    Matrix::Words(packed)
+                } else {
+                    Matrix::Dense(self.get(&key, [output, input])?)
+                }
+            }
             _ => {
                 let shape = if matches!(self.0, Source::Safe(_))
                     && (name.contains(".pointwise_conv") || name == "aux_ctc.heads.8.net.1")
@@ -131,6 +141,8 @@ impl Weights<'_> {
 }
 
 enum Matrix {
+    #[cfg(all(target_arch = "wasm32", feature = "webgpu"))]
+    Words(super::words::Packed),
     Dense(Tensor<2>),
     #[cfg(not(target_arch = "wasm32"))]
     Packed(Box<PackedWeight>),
@@ -154,6 +166,8 @@ impl Linear {
         let _ = device;
         let row = token as usize;
         Ok(match &self.weight {
+            #[cfg(all(target_arch = "wasm32", feature = "webgpu"))]
+            Matrix::Words(w) => w.embedding(row)?,
             Matrix::Dense(w) => w.clone().slice([row..row + 1, 0..w.dims()[1]]),
             #[cfg(not(target_arch = "wasm32"))]
             Matrix::Packed(w) => w
@@ -163,6 +177,8 @@ impl Linear {
     }
     fn project(&self, x: Tensor<2>) -> Tensor<2> {
         match &self.weight {
+            #[cfg(all(target_arch = "wasm32", feature = "webgpu"))]
+            Matrix::Words(w) => w.project(x),
             Matrix::Dense(w) => x.matmul(w.clone().transpose()),
             #[cfg(not(target_arch = "wasm32"))]
             Matrix::Packed(w) => w.matmul(x, 0),
