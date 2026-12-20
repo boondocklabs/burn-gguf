@@ -374,6 +374,11 @@ fn func_to_wgsl(ctx: &Context, op: &FuncOp) -> core::result::Result<String, fmt:
     if let Some(entry) = op.get_entrypoint_abi(ctx) {
         let layout = ctx.aux_ty::<KernelInfo>().layout;
         let (x, y, z) = layout.workgroup_size(entry.cube_dim).into();
+        #[cfg(target_family = "wasm")]
+        writeln!(
+            f,
+            "fn cubecl_float_from_bits(bits: u32) -> f32 {{ return bitcast<f32>(bits); }}"
+        )?;
         writeln!(f, "@compute @workgroup_size({x}, {y}, {z})")?;
     }
     let name = op.get_symbol_name(ctx);

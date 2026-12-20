@@ -1,4 +1,4 @@
-use super::{super::dense::rope_tables, layers::*};
+use super::{super::rope::rope_tables, layers::*};
 use anyhow::Result;
 use burn::tensor::{Tensor, activation, module, ops::ConvOptions};
 
@@ -37,10 +37,13 @@ impl Encoder {
         }
         Ok(Self {
             convs,
+            #[cfg(not(target_arch = "wasm32"))]
             fused_conv: w.fused()
                 && crate::kernel::capabilities::client(w.1).is_some_and(|c| {
                     crate::kernel::capabilities::workgroup(&c, 128, 768 * size_of::<f32>())
                 }),
+            #[cfg(target_arch = "wasm32")]
+            fused_conv: false,
             projection: w.linear("encoder.pre_encode.out", 4096, 768, true)?,
             layers: (0..24).map(|i| Block::load(w, i)).collect::<Result<_>>()?,
             norm: w.norm("encoder.final_norm", 768)?,
@@ -123,7 +126,7 @@ impl Block {
         x: Tensor<2>,
         normalized: Tensor<2>,
         tables: &Tables,
-        fused_conv: bool,
+        _fused_conv: bool,
         next: &Norm,
     ) -> (Tensor<2>, Tensor<2>) {
         let (x, y) = self
@@ -135,7 +138,8 @@ impl Block {
             .add_normalize(x, self.attention.apply(y, &kv, Some(tables)));
         let seq = x.dims()[0];
         let y = self.input.apply(y);
-        let y = if fused_conv {
+        #[cfg(not(target_arch = "wasm32"))]
+        let y = if _fused_conv {
             super::encoder_kernels::convolution(
                 y,
                 self.kernel.clone(),
@@ -144,18 +148,23 @@ impl Block {
                 self.shift.clone(),
             )
         } else {
-            let glu = y.clone().slice([0..seq, 0..768])
-                * activation::sigmoid(y.slice([0..seq, 768..1536]));
-            let y = module::conv1d(
-                glu.transpose().unsqueeze(),
-                self.kernel.clone(),
-                Some(self.bias.clone()),
-                ConvOptions::new([1], [4], [1], 768),
-            );
-            let y = y.reshape([768, seq]).transpose() * self.scale.clone() + self.shift.clone();
-            activation::silu(y)
+            self.convolve(y, seq)
         };
+        #[cfg(target_arch = "wasm32")]
+        let y = self.convolve(y, seq);
         let (x, y) = self.second.0.add_normalize(x, self.output.apply(y));
         next.add_normalize(x, self.second.1.apply(y) * 0.5)
+    }
+    fn convolve(&self, y: Tensor<2>, seq: usize) -> Tensor<2> {
+        let glu =
+            y.clone().slice([0..seq, 0..768]) * activation::sigmoid(y.slice([0..seq, 768..1536]));
+        let y = module::conv1d(
+            glu.transpose().unsqueeze(),
+            self.kernel.clone(),
+            Some(self.bias.clone()),
+            ConvOptions::new([1], [4], [1], 768),
+        );
+        let y = y.reshape([768, seq]).transpose() * self.scale.clone() + self.shift.clone();
+        activation::silu(y)
     }
 }

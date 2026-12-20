@@ -166,10 +166,17 @@ impl AttrToWgsl for FloatAttr {
 /// `bitcast<vec2<f16>>`.
 fn non_finite_literal(ty: &str, value: f64) -> String {
     let single = (value as f32).to_bits();
+    // Browser WGSL rejects non-finite constant expressions. A function
+    // parameter makes the bitcast a runtime expression.
+    let cast = if cfg!(target_family = "wasm") {
+        "cubecl_float_from_bits"
+    } else {
+        "bitcast<f32>"
+    };
     match ty {
-        "f16" => format!("f16(bitcast<f32>({single:#x}u))"),
-        "f64" => format!("f64(bitcast<f32>({single:#x}u))"),
-        _ => format!("bitcast<f32>({single:#x}u)"),
+        "f16" => format!("f16({cast}({single:#x}u))"),
+        "f64" => format!("f64({cast}({single:#x}u))"),
+        _ => format!("{cast}({single:#x}u)"),
     }
 }
 

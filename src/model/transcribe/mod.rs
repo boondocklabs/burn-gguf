@@ -1,19 +1,23 @@
 //! Cohere Transcribe 2 Nano greedy speech recognition with packed GGUF or BF16 safetensors.
 mod alignment;
 mod encoder;
+#[cfg(not(target_arch = "wasm32"))]
 mod encoder_kernels;
 mod features;
 mod layers;
+#[cfg(not(target_arch = "wasm32"))]
 mod rotary;
 
-use super::{Model, ModelInfo, dense::rope_tables};
+use super::{Model, ModelInfo, rope::rope_tables};
 pub use alignment::{TimedTranscript, WordTimestamp};
 use anyhow::{Context, Result, ensure};
 use burn::tensor::{Device, Tensor, TensorData};
 use encoder::Encoder;
 use features::Features;
 use layers::*;
+#[cfg(not(target_arch = "wasm32"))]
 use safetensors::SafeTensors;
+#[cfg(not(target_arch = "wasm32"))]
 use std::path::Path;
 use tokenizers::Tokenizer;
 
@@ -22,12 +26,21 @@ const DECODER: &str = "transf_decoder._decoder";
 #[derive(Clone, Copy, PartialEq)]
 enum Execution {
     Reference,
+    #[cfg(not(target_arch = "wasm32"))]
     Fused,
+    #[cfg(not(target_arch = "wasm32"))]
     Graph,
+    #[cfg(not(target_arch = "wasm32"))]
     Auto,
 }
 
 impl Execution {
+    #[cfg(target_arch = "wasm32")]
+    fn gguf(_: &Device) -> Result<Self> {
+        Ok(Self::Reference)
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
     fn gguf(device: &Device) -> Result<Self> {
         let requested = std::env::var("BURN_GGUF_NANO_EXECUTION").or_else(|e| match e {
             std::env::VarError::NotPresent => std::env::var("BURN_GGUF_NANO_CUDA"),
@@ -52,7 +65,9 @@ impl Execution {
 }
 
 pub struct TranscribeNano {
+    #[cfg(not(target_arch = "wasm32"))]
     execution: Execution,
+    #[cfg(not(target_arch = "wasm32"))]
     decoder_phases: Option<Tensor<2>>,
     alignment: Option<alignment::Heads>,
     features: Features,
@@ -129,6 +144,7 @@ impl TranscribeNano {
     /// GGUF uses CubeCL graph replay and tensor-core prefill where supported.
     /// Set BURN_GGUF_NANO_EXECUTION=graph for FP32 projections or reference for
     /// the original eager implementation.
+    #[cfg(not(target_arch = "wasm32"))]
     pub fn load(path: impl AsRef<Path>, device: &Device) -> Result<Self> {
         let dir = path.as_ref();
         if dir.is_file() {
@@ -217,11 +233,13 @@ impl TranscribeNano {
             "incompatible Nano tokenizer"
         );
 
+        #[cfg(not(target_arch = "wasm32"))]
         let execution = match &w.0 {
             Source::Gguf(_, mode) => *mode,
             Source::Safe(_) => Execution::Reference,
         };
         // Positions are fixed for the lifetime of the packed decoder.
+        #[cfg(not(target_arch = "wasm32"))]
         let decoder_phases = (execution != Execution::Reference).then(|| {
             let (cos, sin) = rope_tables(0, rotary::LIMIT, 128, 10000., w.1);
             Tensor::cat(
@@ -233,7 +251,9 @@ impl TranscribeNano {
             )
         });
         Ok(Self {
+            #[cfg(not(target_arch = "wasm32"))]
             execution,
+            #[cfg(not(target_arch = "wasm32"))]
             decoder_phases,
             alignment: alignment_json
                 .map(|json| alignment::Heads::load(&w, json))
@@ -261,7 +281,18 @@ impl TranscribeNano {
 
     /// Transcribe one normalized 16 kHz mono clip (20 ms to 35 s).
     /// Pass None for automatic language detection or a supported two-letter code.
+    #[cfg(not(target_arch = "wasm32"))]
     pub fn transcribe(
+        &self,
+        pcm: &[f32],
+        language: Option<&str>,
+        mode: TranscriptMode,
+    ) -> Result<String> {
+        futures_lite::future::block_on(self.transcribe_async(pcm, language, mode))
+    }
+
+    /// Async version for devices that require nonblocking readback.
+    pub async fn transcribe_async(
         &self,
         pcm: &[f32],
         language: Option<&str>,
@@ -270,11 +301,23 @@ impl TranscribeNano {
         let prompt = prompt(&self.tokenizer, language, mode)?;
         let mel = self.mel(pcm)?;
         self.decode(self.encoder.apply(mel, |_, _| {}), &prompt)
+            .await
     }
 
     /// Time words in seconds using the auxiliary CTC and boundary heads.
     /// The encoder runs once. Older text-only checkpoints need reconversion.
+    #[cfg(not(target_arch = "wasm32"))]
     pub fn transcribe_with_timestamps(
+        &self,
+        pcm: &[f32],
+        language: Option<&str>,
+        mode: TranscriptMode,
+    ) -> Result<TimedTranscript> {
+        futures_lite::future::block_on(self.transcribe_with_timestamps_async(pcm, language, mode))
+    }
+
+    /// Async version for devices that require nonblocking readback.
+    pub async fn transcribe_with_timestamps_async(
         &self,
         pcm: &[f32],
         language: Option<&str>,
@@ -293,15 +336,17 @@ impl TranscribeNano {
             alignment::BOUNDARY_LAYER => boundary = Some(x.clone()),
             _ => {}
         });
-        let text = self.decode(encoded, &prompt)?;
-        heads.align(
-            &self.tokenizer,
-            text,
-            language,
-            mel,
-            ctc.context("missing CTC layer")?,
-            boundary.context("missing boundary layer")?,
-        )
+        let text = self.decode(encoded, &prompt).await?;
+        heads
+            .align(
+                &self.tokenizer,
+                text,
+                language,
+                mel,
+                ctc.context("missing CTC layer")?,
+                boundary.context("missing boundary layer")?,
+            )
+            .await
     }
 
     fn mel(&self, pcm: &[f32]) -> Result<Tensor<2>> {
@@ -314,9 +359,10 @@ impl TranscribeNano {
         ))
     }
 
-    fn decode(&self, encoded: Tensor<2>, prompt: &[u32]) -> Result<String> {
+    async fn decode(&self, encoded: Tensor<2>, prompt: &[u32]) -> Result<String> {
         let device = self.device.clone();
         let audio = self.bridge.apply(encoded);
+        #[cfg(not(target_arch = "wasm32"))]
         if let Some(phases) = &self.decoder_phases
             && let Some(weights) = self.embedding.packed()
         {
@@ -344,7 +390,7 @@ impl TranscribeNano {
                 continue;
             }
             let logits = self.embedding.apply(self.norm.apply(x));
-            let next: i64 = logits.argmax(1).into_scalar();
+            let next: i64 = logits.argmax(1).into_scalar_async().await?;
             if next == 3 {
                 break;
             }

@@ -8,6 +8,7 @@ license = "Apache-2.0"
 readme = "README.md"
 
 [features]
+webgpu = ["burn/webgpu"]
 default = ["cuda"]
 cuda = ["burn/cuda", "burn-cubecl/cuda", "cubecl/cuda", "cubecl/cuda-cpp"]
 kernel-bench = []
@@ -17,7 +18,7 @@ vulkan = ["burn/vulkan", "burn-cubecl/vulkan", "cubecl/vulkan"]
 chat-tui = ["dep:ratatui", "dep:crossterm", "dep:tokenizers", "dep:tracing-subscriber", "dep:hf-hub", "dep:tui-markdown", "sampling"]
 sampling = ["dep:rand"]
 turnsense-text = ["dep:tokenizers"]
-speech = ["dep:tokenizers", "dep:rustfft", "dep:hound", "dep:caseless", "dep:unicode-normalization"]
+speech = ["dep:futures-lite", "dep:tokenizers", "dep:rustfft", "dep:hound", "dep:caseless", "dep:unicode-normalization"]
 gguf-train = ["burn/train", "burn/tui", "dep:tokenizers"]
 
 [[bin]]
@@ -37,13 +38,35 @@ required-features = ["gguf-train", "cuda"]
 [target.'cfg(target_os = "macos")'.dependencies]
 ane = { git = "https://github.com/computer-graphics-tools/ane", rev = "ffcb30fe6db81e0644eb52052935845f327e28eb", optional = true }
 
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+getrandom = { version = "0.4", features = ["wasm_js"] }
+burn = { git = "https://github.com/tracel-ai/burn.git", rev = "3d5e8423ed5c7770bf54ee6a6e4518421934cae8", default-features = false, features = ["std", "flex"] }
+tokenizers = { version = "0.22.2", optional = true, default-features = false, features = ["unstable_wasm"] }
+
 [dependencies]
 caseless = { version = "0.2.2", optional = true }
 unicode-normalization = { version = "0.1", optional = true }
 rustfft = { version = "6.4", optional = true }
 hound = { version = "3.5", optional = true }
-libloading = "0.8.9"
 anyhow = "1.0.103"
+gguf-rs = { path = "vendor/gguf-rs", version = "0.1.8", features = ["mmap"] }
+safetensors = "0.8"
+bytes = "1"
+half = "2.7.1"
+thiserror = "2.0.18"
+tracing = "0.1.44"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1.0"
+tracing-subscriber = { version = "0.3.23", optional = true, features = ["env-filter"] }
+ratatui = { version = "0.30.2", optional = true, features = ["unstable-rendered-line-info"] }
+tui-markdown = { version = "0.3.13", optional = true, default-features = false }
+crossterm = { version = "0.29", optional = true }
+hf-hub = { version = "0.4.3", optional = true, default-features = false, features = ["ureq"] }
+rand = { version = "0.9", optional = true }
+
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+futures-lite = { version = "2", optional = true }
+libloading = "0.8.9"
 clap = { version = "4.5", features = ["derive"] }
 rayon = "1.11"
 # Cargo.lock preserves the tested Burn revision. Keep these sources aligned
@@ -55,25 +78,11 @@ cubecl = { git = "https://github.com/tracel-ai/cubecl", rev = "afd818fe8d618ff53
 cubek-attention = { git = "https://github.com/tracel-ai/cubek", rev = "d4f1f5c177485eff8562422c3b89468aef1d8877" }
 cubek-std = { git = "https://github.com/tracel-ai/cubek", rev = "d4f1f5c177485eff8562422c3b89468aef1d8877", default-features = false }
 cubecl-runtime = { git = "https://github.com/tracel-ai/cubecl", rev = "afd818fe8d618ff53df8c8d3f2ea6325cab1c2b7" }
-gguf-rs = { path = "vendor/gguf-rs", version = "0.1.8", features = ["mmap"] }
 memmap2 = "0.9"
-safetensors = "0.8"
-bytes = "1"
 cubecl-environment = { git = "https://github.com/tracel-ai/cubecl", rev = "afd818fe8d618ff53df8c8d3f2ea6325cab1c2b7", features = ["shared-bytes"] }
-half = "2.7.1"
-thiserror = "2.0.18"
-tracing = "0.1.44"
-serde = { version = "1", features = ["derive"] }
-serde_json = "1.0"
 minijinja = { version = "2.24", features = ["loader", "json", "fuel", "loop_controls"] }
 minijinja-contrib = { version = "2.24", features = ["pycompat"] }
 tokenizers = { version = "0.22.2", optional = true, default-features = false, features = ["fancy-regex"] }
-tracing-subscriber = { version = "0.3.23", optional = true, features = ["env-filter"] }
-ratatui = { version = "0.30.2", optional = true, features = ["unstable-rendered-line-info"] }
-tui-markdown = { version = "0.3.13", optional = true, default-features = false }
-crossterm = { version = "0.29", optional = true }
-hf-hub = { version = "0.4.3", optional = true, default-features = false, features = ["ureq"] }
-rand = { version = "0.9", optional = true }
 tempfile = "3.27"
 
 [dev-dependencies]
