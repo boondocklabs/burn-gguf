@@ -1,6 +1,9 @@
 #[cfg(not(target_arch = "wasm32"))]
 #[path = "decode.rs"]
 mod decode;
+#[cfg(all(target_arch = "wasm32", feature = "webgpu"))]
+#[path = "webgraph.rs"]
+pub(super) mod webgraph;
 use super::super::rope::rope;
 use anyhow::{Result, ensure};
 use burn::tensor::{Device, Tensor, TensorData, activation};

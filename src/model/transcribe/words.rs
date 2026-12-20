@@ -71,6 +71,15 @@ impl Packed {
         ))
     }
 
+    pub fn current(&self, state: &BurnTensor<1, Int>) -> BurnTensor<2> {
+        BurnTensor::from_dispatch(Dispatch::nano_current(
+            self.words.clone().into_dispatch(),
+            state.clone().into_dispatch(),
+            self.cols,
+            self.q4,
+        ))
+    }
+
     pub fn embedding(&self, row: usize) -> Result<BurnTensor<2>> {
         ensure!(row < self.rows, "invalid Nano token {row}");
         Ok(BurnTensor::from_dispatch(Dispatch::nano_row(
@@ -88,6 +97,12 @@ trait WordBackend: burn::backend::Backend {
         x: FloatTensor<Self>,
         words: IntTensor<Self>,
         rows: usize,
+        cols: usize,
+        q4: bool,
+    ) -> FloatTensor<Self>;
+    fn nano_current(
+        words: IntTensor<Self>,
+        state: IntTensor<Self>,
         cols: usize,
         q4: bool,
     ) -> FloatTensor<Self>;
@@ -129,6 +144,22 @@ impl WordBackend for CubeBackend {
                 cols,
                 q4,
                 tile,
+            );
+        }
+        out
+    }
+
+    fn nano_current(words: CubeTensor, state: CubeTensor, cols: usize, q4: bool) -> CubeTensor {
+        let out = output(&words, 1, cols);
+        unsafe {
+            current::launch_unchecked(
+                &out.client,
+                CubeCount::new_1d(cols.div_ceil(128) as u32),
+                CubeDim::new_1d(128),
+                words.into_tensor_arg(),
+                state.into_tensor_arg(),
+                out.clone().into_tensor_arg(),
+                q4,
             );
         }
         out
@@ -248,5 +279,14 @@ fn project(
             sum += partial[start + i];
         }
         out[(first + lane) * rows + row] = sum;
+    }
+}
+
+#[cube(launch_unchecked)]
+fn current(words: &Tensor<u32>, state: &Tensor<i32>, out: &mut Tensor<f32>, #[comptime] q4: bool) {
+    let i = ABSOLUTE_POS as usize;
+    let token = usize::cast_from(state[usize::cast_from(state[0]) + 1]);
+    if i < out.len() {
+        out[i] = weight(words, token * out.len() + i, q4);
     }
 }

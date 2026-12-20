@@ -371,6 +371,10 @@ impl TranscribeNano {
             let ids = layers::decode(self, weights, audio, prompt, phases)?;
             return self.text(&ids);
         }
+        #[cfg(all(target_arch = "wasm32", feature = "webgpu"))]
+        if let Some(ids) = layers::webgraph::decode(self, audio.clone(), prompt).await? {
+            return self.text(&ids);
+        }
         let mut caches: Vec<_> = self
             .layers
             .iter()
