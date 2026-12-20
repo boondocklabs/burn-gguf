@@ -30,6 +30,7 @@ use cubecl_environment::backtrace::BackTrace;
 use cubecl_environment::future::DynFut;
 use cubecl_environment::stream::StreamId;
 use cubecl_ir::MemoryDeviceProperties;
+#[cfg(not(target_family = "wasm"))]
 use cubecl_server::command::PeerLaunch;
 use cubecl_server::compiler::{ArtifactId, KernelLoader};
 #[cfg(feature = "spirv")]
@@ -540,6 +541,8 @@ impl<C: WgpuCompiler> Server for WgpuServer<C> {
         // bytes nothing wrote.
         let mut written = self.write_set();
         written.extend(args.buffers_written(io.as_deref()).cloned());
+        // The single-threaded browser runtime has no peer launches.
+        #[cfg(not(target_family = "wasm"))]
         let Some(written) = PeerLaunch::default().refuse_forbidden_writes(
             self,
             stream_id,

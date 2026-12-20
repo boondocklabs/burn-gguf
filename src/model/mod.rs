@@ -1,19 +1,34 @@
+#[cfg(not(target_arch = "wasm32"))]
 mod adapter_checkpoint;
+#[cfg(not(target_arch = "wasm32"))]
 pub mod chat_template;
+#[cfg(not(target_arch = "wasm32"))]
 pub mod cohere;
+#[cfg(not(target_arch = "wasm32"))]
 pub mod decoder;
+#[cfg(not(target_arch = "wasm32"))]
 mod dense;
+#[cfg(not(target_arch = "wasm32"))]
 pub mod inference;
+#[cfg(not(target_arch = "wasm32"))]
 pub mod llama;
+#[cfg(not(target_arch = "wasm32"))]
 pub mod qwen;
+mod rope;
+#[cfg(not(target_arch = "wasm32"))]
 pub mod strategy;
+#[cfg(not(target_arch = "wasm32"))]
 pub mod training;
 #[cfg(feature = "speech")]
 pub mod transcribe;
+#[cfg(not(target_arch = "wasm32"))]
 pub mod turnsense;
+#[cfg(not(target_arch = "wasm32"))]
 mod turnsense_kernels;
 
+#[cfg(not(target_arch = "wasm32"))]
 pub use cohere::{attention, attention_shard, decode};
+#[cfg(not(target_arch = "wasm32"))]
 pub use qwen::{qwen2, qwen3, qwen35};
 
 /// Common model metadata available without a tokenizer or a decoding cache.

@@ -136,7 +136,7 @@ impl Heads {
         self.out.apply(x).reshape([2, frames]).transpose()
     }
 
-    pub fn align(
+    pub async fn align(
         &self,
         decoder: &Tokenizer,
         text: String,
@@ -203,13 +203,13 @@ impl Heads {
             Tensor::<1, Int>::from_data(TensorData::new(ids, [labels.len() + 1]), &ctc.device());
         let scores = self.ctc.apply(ctc).select(1, indices);
         let borders = self.boundaries(boundary, mel);
-        let scores = scores.into_data().try_to_vec::<f32>()?;
+        let scores = scores.into_data_async().await?.try_to_vec::<f32>()?;
         let spans = viterbi(&scores, &labels, if needed > steps { 2 } else { 1 });
         let anchors: Vec<_> = words
             .iter()
             .map(|&(_, a, b)| (spans[a].0, spans[b].1))
             .collect();
-        let borders = borders.into_data().try_to_vec::<f32>()?;
+        let borders = borders.into_data_async().await?.try_to_vec::<f32>()?;
         let refined = refine(&borders, &anchors);
         result.refined = refined.is_some();
         for ((text, ..), (a, b)) in words.into_iter().zip(refined.unwrap_or(anchors)) {
