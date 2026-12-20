@@ -9,9 +9,11 @@ pub enum Layout {
     Identity,
 }
 
-#[derive(Clone, Copy, Deserialize)]
+#[derive(Clone, Copy, Deserialize, clap::ValueEnum)]
+#[value(rename_all = "verbatim")]
 #[allow(non_camel_case_types)]
 pub enum Format {
+    BF16,
     Q8_0,
     Q4_0,
     Q4_K,
@@ -20,6 +22,7 @@ pub enum Format {
 impl Format {
     pub fn kind(self) -> GGMLType {
         match self {
+            Self::BF16 => GGMLType::BF16,
             Self::Q8_0 => GGMLType::Q8_0,
             Self::Q4_0 => GGMLType::Q4_0,
             Self::Q4_K => GGMLType::Q4_K,
@@ -28,6 +31,7 @@ impl Format {
     }
     fn file_type(self) -> u32 {
         match self {
+            Self::BF16 => 32,
             Self::Q8_0 => 7,
             Self::Q4_0 => 2,
             Self::Q4_K => 14,

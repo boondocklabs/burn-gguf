@@ -117,7 +117,8 @@ fn nano_profiles_and_single_file_conversion() -> anyhow::Result<()> {
     let point = "encoder.layers.0.conv.pointwise_conv1.weight";
     let data = 1f32.to_le_bytes().repeat(256);
     let norm = vec![0; 4096];
-    let ctc = vec![0u8; 14965 * 768 * 2];
+    let mut ctc = vec![0u8; 14965 * 768 * 2];
+    ctc[..2].copy_from_slice(&half::bf16::from_f32(-1.25).to_le_bytes());
     let inputs = [
         (
             "encoder.final_norm.weight",
@@ -155,15 +156,21 @@ fn nano_profiles_and_single_file_conversion() -> anyhow::Result<()> {
     profile["matrix"] = "Q4_K".into();
     profile["metadata"]["general.name"] = "custom".into();
     fs::write(root.join("custom.json"), serde_json::to_vec(&profile)?)?;
+    profile["matrix"] = "BF16".into();
+    fs::write(root.join("bf16.json"), serde_json::to_vec(&profile)?)?;
     for (id, kind) in [
         ("", GGMLType::Q8_0),
         ("transcribe-2-nano", GGMLType::Q8_0),
         ("custom.json", GGMLType::Q4_K),
+        ("bf16.json", GGMLType::BF16),
+        ("override", GGMLType::BF16),
     ] {
         let output = root.join(format!("{id}.gguf"));
         let mut cmd = Command::new(bin);
         cmd.current_dir(root).arg(root).arg("-o").arg(&output);
-        if !id.is_empty() {
+        if id == "override" {
+            cmd.args(["--profile", "transcribe-2-nano", "--matrix", "BF16"]);
+        } else if !id.is_empty() {
             cmd.arg("--profile").arg(id);
         }
         let result = cmd.output()?;
@@ -175,6 +182,17 @@ fn nano_profiles_and_single_file_conversion() -> anyhow::Result<()> {
         let loader = GgufLoader::open(output.to_str().unwrap())?;
         assert_eq!(loader.model().model_family(), "cohere_asr_v2");
         assert_eq!(loader.model().tensors().len(), 7);
+        if matches!(kind, GGMLType::BF16) {
+            assert_eq!(loader.model().metadata()["general.file_type"], 32);
+            assert_eq!(
+                loader.packed_tensor_bytes("aux_ctc.heads.8.net.1.weight")?,
+                ctc
+            );
+            assert_eq!(
+                loader.packed_tensor_bytes(matrix)?,
+                half::bf16::from_f32(1.).to_le_bytes().repeat(256)
+            );
+        }
         let ctc = loader.tensor_info("aux_ctc.heads.8.net.1.weight")?;
         assert_eq!(ctc.shape, [768, 14965]);
         let dtype = kind as u32;
