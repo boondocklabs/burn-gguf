@@ -756,13 +756,7 @@ impl NorthMiniCode {
         x
     }
     pub fn forward(&self, input_ids: Tensor<2, Int>, device: &Device) -> Tensor<3> {
-        self.lm_head
-            .forward(self.final_norm.forward(self.prefill_hidden(
-                input_ids,
-                device,
-                &mut self.new_cache(),
-            )))
-            * self.logit_scale
+        self.logits(self.prefill_hidden(input_ids, device, &mut self.new_cache()))
     }
     pub fn new_cache(&self) -> NorthCache {
         NorthCache::new(self.layers.len())
@@ -780,10 +774,14 @@ impl NorthMiniCode {
 
     fn last_logits(&self, x: Tensor<3>) -> Tensor<3> {
         let [batch, seq, hidden] = x.dims();
-        self.lm_head.forward(
-            self.final_norm
-                .forward(x.slice([0..batch, seq - 1..seq, 0..hidden])),
-        ) * self.logit_scale
+        self.logits(x.slice([0..batch, seq - 1..seq, 0..hidden]))
+    }
+
+    // Use the same normalization for one decoded row and every verifier row.
+    fn logits(&self, x: Tensor<3>) -> Tensor<3> {
+        self.lm_head
+            .forward(prefill::input_norm(x, &self.final_norm))
+            * self.logit_scale
     }
 
     pub(crate) fn prepare_graph_cache(

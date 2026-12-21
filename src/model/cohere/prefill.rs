@@ -1,5 +1,5 @@
-//! Preserve Burn's RMS reduction and square root. Fuse only the final division
-//! and scaling so rounding stays consistent with the unfused path.
+//! CUDA normalization for North. Keep the reduction order independent
+//! of whether Burn has seen the input shape before.
 use burn::{
     backend::{Dispatch, backend_extension, tensor::FloatTensor},
     nn::RmsNorm,
@@ -8,9 +8,14 @@ use burn::{
 use burn_cubecl::{CubeBackend, kernel::into_contiguous, tensor::CubeTensor};
 use cubecl::{calculate_cube_count_elemwise, prelude::*};
 
+const NORTH_WIDTH: usize = 2048;
+const PLANE: usize = 32;
+const VECTOR_WIDTH: usize = 4;
+const STEPS: usize = NORTH_WIDTH / (PLANE * VECTOR_WIDTH);
+
 pub(super) fn input_norm(x: BurnTensor<3>, norm: &RmsNorm) -> BurnTensor<3> {
     let [_, seq, width] = x.dims();
-    if seq < 32
+    if seq == 0
         || x.is_autodiff()
         || x.dtype() != DType::F32
         || crate::target::Target::of(&x.device()) != crate::target::Target::Cuda
@@ -19,6 +24,18 @@ pub(super) fn input_norm(x: BurnTensor<3>, norm: &RmsNorm) -> BurnTensor<3> {
     }
     let gamma = norm.gamma.val();
     if gamma.dtype() != DType::F32 || gamma.dims() != [width] {
+        return norm.forward(x);
+    }
+    // Fusion can materialize the squares on a cold call and contract them
+    // into the sum on replay. Even a one-ULP difference can change routing.
+    if width == NORTH_WIDTH && crate::kernel::capabilities::row_plane(&x.device()) == Some(PLANE) {
+        return BurnTensor::from_dispatch(Dispatch::north_rms(
+            x.into_dispatch(),
+            gamma.into_dispatch(),
+            norm.epsilon,
+        ));
+    }
+    if seq < 32 {
         return norm.forward(x);
     }
     let rms = (x.clone().cast(DType::F32).square().mean_dim(2) + norm.epsilon).sqrt();
@@ -32,6 +49,10 @@ pub(super) fn input_norm(x: BurnTensor<3>, norm: &RmsNorm) -> BurnTensor<3> {
 #[backend_extension(Cube, Fusion)]
 trait PrefillBackend: burn::backend::Backend {
     #[fusion(dtype = x, shape = x)]
+    fn north_rms(x: FloatTensor<Self>, gamma: FloatTensor<Self>, epsilon: f64)
+    -> FloatTensor<Self>;
+
+    #[fusion(dtype = x, shape = x)]
     fn north_scale_rms(
         x: FloatTensor<Self>,
         rms: FloatTensor<Self>,
@@ -40,6 +61,49 @@ trait PrefillBackend: burn::backend::Backend {
 }
 
 impl PrefillBackend for CubeBackend {
+    fn north_rms(x: CubeTensor, gamma: CubeTensor, epsilon: f64) -> CubeTensor {
+        // A contiguous view may still start at a scalar offset. The kernel
+        // reads four floats per lane, so realign such views before launch.
+        let aligned = |tensor: CubeTensor| {
+            let tensor = into_contiguous(tensor);
+            if tensor
+                .handle
+                .offset_start
+                .unwrap_or_default()
+                .is_multiple_of(16)
+            {
+                tensor
+            } else {
+                tensor.copy()
+            }
+        };
+        let x = aligned(x);
+        let gamma = aligned(gamma);
+        let len = x.meta.num_elements();
+        let out = CubeTensor::new_contiguous(
+            x.client.clone(),
+            x.device.clone(),
+            x.meta.shape().clone(),
+            x.client.empty(len * size_of::<f32>()),
+            DType::F32,
+        );
+        let block = CubeDim::new_1d(128);
+        let threads = len / NORTH_WIDTH * PLANE;
+        // Each plane covers a complete row. Padded planes exit before loading.
+        unsafe {
+            rms_2048::launch_unchecked(
+                &x.client,
+                calculate_cube_count_elemwise(&x.client, threads, block),
+                block,
+                x.clone().into_tensor_arg(),
+                gamma.into_tensor_arg(),
+                out.clone().into_tensor_arg(),
+                epsilon as f32,
+            );
+        }
+        out
+    }
+
     fn north_scale_rms(x: CubeTensor, rms: CubeTensor, gamma: CubeTensor) -> CubeTensor {
         let x = into_contiguous(x);
         let rms = into_contiguous(rms);
@@ -71,6 +135,49 @@ impl PrefillBackend for CubeBackend {
     }
 }
 
+// Match the fused FP32 reduction. Accumulate four strided sums per lane,
+// reduce each across the plane, then add the four results in column order.
+#[cube(launch_unchecked)]
+fn rms_2048(x: &Tensor<f32>, gamma: &Tensor<f32>, out: &mut Tensor<f32>, epsilon: f32) {
+    let row = ABSOLUTE_POS as usize / PLANE;
+    if row >= x.len() / NORTH_WIDTH {
+        terminate!();
+    }
+    let lane = UNIT_POS_PLANE as usize;
+    let x = x
+        .as_slice()
+        .as_vectorized()
+        .with_vector_size::<Const<VECTOR_WIDTH>>();
+    let gamma = gamma
+        .as_slice()
+        .as_vectorized()
+        .with_vector_size::<Const<VECTOR_WIDTH>>();
+    let len = out.len();
+    let out = (&mut out[0..len])
+        .as_vectorized_mut()
+        .with_vector_size_mut::<Const<VECTOR_WIDTH>>();
+    let base = row * (NORTH_WIDTH / VECTOR_WIDTH) + lane;
+    let mut acc = Vector::<f32, Const<VECTOR_WIDTH>>::new(0.0f32);
+    let mut values = Array::<Vector<f32, Const<VECTOR_WIDTH>>>::new(STEPS);
+    #[unroll]
+    for i in 0..STEPS {
+        let v = x[base + i * PLANE];
+        values[i] = v;
+        acc = fma(v, v, acc);
+    }
+    let reduced = plane_sum(acc);
+    let mut sum = 0.0f32;
+    #[unroll]
+    for j in 0..VECTOR_WIDTH {
+        sum += reduced.extract(j);
+    }
+    let rms = Vector::new(f32::sqrt(sum / comptime!(NORTH_WIDTH as f32) + epsilon));
+    #[unroll]
+    for i in 0..STEPS {
+        out[base + i * PLANE] = values[i] / rms * gamma[lane + i * PLANE];
+    }
+}
+
 #[cube(launch_unchecked)]
 fn scale_rms(
     x: &Tensor<f32>,
@@ -93,6 +200,29 @@ mod tests {
         nn::RmsNormConfig,
         tensor::{Device, Tensor, TensorData, activation},
     };
+
+    #[test]
+    #[ignore = "requires CUDA"]
+    fn prefill_rms_is_exact_from_first_use_cuda() {
+        let device = Device::cuda(0);
+        let width = super::NORTH_WIDTH;
+        let norm = RmsNormConfig::new(width).with_epsilon(1e-6).init(&device);
+        let values = (0..1024 * width)
+            .map(|i| ((i as u32).wrapping_mul(2654435761) as i32 as f32) / 1.0e9)
+            .collect::<Vec<_>>();
+        let x = Tensor::<3>::from_data(TensorData::new(values, [1, 1024, width]), &device);
+        // A 4093-token prompt ends with 1021 rows. The same row must
+        // normalize identically in either chunk, including the first call.
+        let first = input_norm(x.clone(), &norm).into_data();
+        for seq in [1, 2, 4, 8, 31, 1021, 1024, 1021] {
+            let chunk = x.clone().slice([0..1, 0..seq, 0..width]);
+            let actual = input_norm(chunk, &norm).into_data();
+            assert!(
+                actual.as_bytes() == &first.as_bytes()[..seq * width * size_of::<f32>()],
+                "normalization changed for {seq} rows"
+            );
+        }
+    }
 
     #[test]
     #[ignore = "requires CUDA"]

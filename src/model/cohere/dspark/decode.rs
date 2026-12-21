@@ -295,10 +295,7 @@ impl<'a, 'm> Session<'a, 'm> {
             };
             let (x, taps) = self.model.target_forward(target, ids, cache);
             let _ = self.context.write(self.model, taps, self.position.clone());
-            let predictions = (target.lm_head.forward(target.final_norm.forward(x))
-                * target.logit_scale)
-                .argmax(2)
-                .reshape([1, width]);
+            let predictions = target.logits(x).argmax(2).reshape([1, width]);
             // The draft graph owns a stable output until the next block.
             // Read its IDs with the target predictions in a single transfer.
             Tensor::cat(vec![predictions, block.clone()], 1)

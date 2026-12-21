@@ -394,7 +394,7 @@ impl RoutedNorth {
                 .as_ref()
                 .map(|_| &remote as &dyn Fn(_, _, _, _, _, _, _, _, _) -> _);
             if let Some(moe) = &layer.moe {
-                let norm = layer.input_norm.forward(hidden.clone());
+                let norm = super::prefill::input_norm(hidden.clone(), &layer.input_norm);
                 let measured = timing.is_some();
                 let mut attention = None;
                 let mut submit_time = Duration::ZERO;
@@ -438,7 +438,7 @@ impl RoutedNorth {
                 );
                 hidden = hidden + output.reshape([1, tokens.len(), moe.hidden_size]) + attention;
             } else if remote.is_some() {
-                let norm = layer.input_norm.forward(hidden.clone());
+                let norm = super::prefill::input_norm(hidden.clone(), &layer.input_norm);
                 let att = layer.attn.forward_cached_dispatch(
                     norm.clone(),
                     &self.device,
@@ -473,7 +473,7 @@ impl RoutedNorth {
             let tail = hidden
                 .clone()
                 .slice([0..batch, rows - logit_rows..rows, 0..width]);
-            model.lm_head.forward(model.final_norm.forward(tail)) * model.logit_scale
+            model.logits(tail)
         });
         next.position += tokens.len();
         *cache = next;
