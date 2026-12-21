@@ -304,3 +304,20 @@ pairs. The RTX 4080 processed the same clips 2.33× faster than the M3 Pro for
 Q8_0 and 2.76× faster for Q4_K. All 112 timed transcripts matched the
 corresponding Metal outputs exactly. The GGUF and audio checksums matched
 across hosts.
+
+## Nano WebGPU attention regression
+
+On the iPhone 14 Pro Max (iOS 27.2.1), WebKit reported no subgroup support.
+For a deterministic check of the attention products, create row-major
+`A[n,8,d]` and `B[32,h,d]` with these values at flat index `i`:
+
+- `A[i] = ((i * 971) % 751) as f32 / 376.0 - 1.0`
+- `B[i] = ((i * 561) % 751) as f32 / 376.0 - 1.0`
+
+Swap axes 0 and 1. For each query head `q`, use KV head `q * h / 8`.
+Compare the two products `S = A Bᵀ` and `C = S B` to scalar f32 dot products
+before testing softmax. Use absolute tolerances of 1e-4 for S and 1e-3 for C.
+Cover `(n,h,d)` values `(32,8,96)`, `(61,8,96)` and `(1,4,128)`.
+For the first shape, S starts with 1.23715 and -1.83125 and has RMS 1.62291.
+The generic batched matmul produced all zeros on this device for this shape,
+even with decoder graph replay disabled.
