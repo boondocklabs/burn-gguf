@@ -66,6 +66,8 @@ fn quantize_writes_readable_north_gguf() -> anyhow::Result<()> {
     burn_gguf::model::cohere::NorthConfig::from_gguf(&loader)?;
     let model = loader.model();
     assert_eq!(model.model_family(), "cohere2moe");
+    assert_eq!(model.metadata()["cohere2moe.context_length"], 256_000);
+    assert_eq!(model.metadata()["cohere2moe.max_output_tokens"], 64_000);
     assert_eq!(
         model
             .metadata()

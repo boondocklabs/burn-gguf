@@ -10,6 +10,13 @@ select one with `--profile NAME`. A JSON path loads an edited profile directly.
 | [north-mini-code](north-mini-code.json) | `chat_template.jinja` | Q2_K expert stacks, Q8_0 dense matrices and FP32 routers and norms. Supply the matching `tokenizer.json` separately for chat. |
 | [north-mini-code-dspark](north-mini-code-dspark.json) | `config.json` | Q8_0 companion matrices, FP32 norms and biases, and exact I64 `d2t` offsets. Uses the North target's embedding and tokenizer. |
 
+North Mini Code uses the [published limits](https://huggingface.co/CohereLabs/North-Mini-Code-1.0)
+of 256,000 tokens for the full context and 64,000 for output. The checkpoint's
+`max_position_embeddings` value of 500,000 exceeds the supported context. The profile records
+the output limit in the custom `cohere2moe.max_output_tokens` field. Consumers
+must enforce this limit separately. The DSpark companion keeps its own 65,536
+token window.
+
 ## Editing a profile
 
 Use `quantize CHECKPOINT --profile transcribe-2-nano --matrix BF16 -o nano.gguf`
