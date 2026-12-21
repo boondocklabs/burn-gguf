@@ -75,6 +75,7 @@ pub(crate) fn matmul_fp8_prefill<T: Fp8Operand>(
     #[comptime] row_tiles_per_warp: usize,
     #[comptime] token_tiles_per_warp: usize,
     #[comptime] stage_steps: usize,
+    #[comptime] full_tokens: bool,
 ) {
     let block_rows = comptime!(row_warps * row_tiles_per_warp * TENSOR_CORE_ROWS);
     let block_tokens = comptime!(token_warps * token_tiles_per_warp * TENSOR_CORE_TOKENS);
@@ -104,6 +105,7 @@ pub(crate) fn matmul_fp8_prefill<T: Fp8Operand>(
         row_tiles_per_warp,
         token_tiles_per_warp,
         stage_steps,
+        full_tokens,
     );
 }
 
@@ -129,6 +131,7 @@ pub(crate) fn matmul_fp8_group<T: Fp8Operand>(
     #[comptime] row_tiles_per_warp: usize,
     #[comptime] token_tiles_per_warp: usize,
     #[comptime] stage_steps: usize,
+    #[comptime] full_tokens: bool,
 ) {
     let block_rows = comptime!(row_warps * row_tiles_per_warp * TENSOR_CORE_ROWS);
     let block_tokens = comptime!(token_warps * token_tiles_per_warp * TENSOR_CORE_TOKENS);
@@ -162,6 +165,7 @@ pub(crate) fn matmul_fp8_group<T: Fp8Operand>(
             row_tiles_per_warp,
             token_tiles_per_warp,
             stage_steps,
+            full_tokens,
         );
     } else if tile < comptime!(first_tiles + second_tiles) {
         matmul_fp8_tile::<T>(
@@ -180,6 +184,7 @@ pub(crate) fn matmul_fp8_group<T: Fp8Operand>(
             row_tiles_per_warp,
             token_tiles_per_warp,
             stage_steps,
+            full_tokens,
         );
     } else if comptime!(third.is_some()) {
         let third = third.unwrap();
@@ -199,6 +204,7 @@ pub(crate) fn matmul_fp8_group<T: Fp8Operand>(
             row_tiles_per_warp,
             token_tiles_per_warp,
             stage_steps,
+            full_tokens,
         );
     }
 }
@@ -220,6 +226,7 @@ fn matmul_fp8_tile<T: Fp8Operand>(
     #[comptime] row_tiles_per_warp: usize,
     #[comptime] token_tiles_per_warp: usize,
     #[comptime] stage_steps: usize,
+    #[comptime] full_tokens: bool,
 ) {
     let tokens = out.len() / rows;
     let warps = comptime!(row_warps * token_warps);
@@ -261,8 +268,8 @@ fn matmul_fp8_tile<T: Fp8Operand>(
             line += warps * WARP_SIZE;
         }
         sync_cube();
-        let mut step = 0usize;
-        while step < stage_steps {
+        #[unroll(full_tokens)]
+        for step in 0usize..stage_steps {
             let column = first_column + step * K_TILE;
             if comptime!(columns.is_multiple_of(stage_steps * K_TILE)) || column < columns {
                 #[unroll]
@@ -273,7 +280,7 @@ fn matmul_fp8_tile<T: Fp8Operand>(
                         let token =
                             first_token + warp_token + t * TENSOR_CORE_TOKENS + token as usize;
                         let mut codes = 0u32;
-                        if token < tokens {
+                        if comptime!(full_tokens) || token < tokens {
                             codes = lhs[(token * columns + column + k as usize) / FP8_PER_WORD];
                         }
                         activations[t * 2 + i] = Vector::reinterpret(codes);
@@ -316,7 +323,6 @@ fn matmul_fp8_tile<T: Fp8Operand>(
                     }
                 }
             }
-            step += 1;
         }
         sync_cube();
         first_column += stage_steps * K_TILE;
@@ -331,7 +337,9 @@ fn matmul_fp8_tile<T: Fp8Operand>(
                 let (row, token) = mma.position_of_nth(lane, i as u32, MatrixIdent::Accumulator);
                 let row = first_row + warp_row + r * TENSOR_CORE_ROWS + row as usize;
                 let token = first_token + warp_token + t * TENSOR_CORE_TOKENS + token as usize;
-                if (comptime!(rows.is_multiple_of(block_rows)) || row < rows) && token < tokens {
+                if (comptime!(rows.is_multiple_of(block_rows)) || row < rows)
+                    && (comptime!(full_tokens) || token < tokens)
+                {
                     let scale = lhs_scales[token] * rhs_scales[row];
                     out[token * rows + row] =
                         accum[(r * token_tiles_per_warp + t) * 4 + i].extract(0usize) * scale;

@@ -40,6 +40,87 @@ For a CUDA build, omit `--no-default-features --features metal`. Conversion runs
 on the CPU. To customize quantization or metadata, copy a profile and pass its
 path with `--profile ./custom.json`.
 
+### Speculative decoding with North Mini Code
+
+Pair a North Mini Code GGUF and its tokenizer with
+[CohereLabs/North-Mini-Code-1.0-dspark](https://huggingface.co/CohereLabs/North-Mini-Code-1.0-dspark).
+Keep the drafter's `model.safetensors` and `config.json` together. To convert
+the companion to Q8_0 and run the [example](examples/north_dspark.rs) on Metal, use
+
+```sh
+target/release/quantize /path/to/dspark --profile north-mini-code-dspark -o dspark.gguf
+cargo run --locked --release --no-default-features --features metal \
+  --example north_dspark -- north.gguf dspark.gguf /path/to/tokenizer.json "Write a Python palindrome test."
+```
+
+For CUDA, omit `--no-default-features --features metal`. To use the original
+BF16 weights, replace `dspark.gguf` in the example with `/path/to/dspark`.
+
+[DSpark::load](src/model/cohere/dspark.rs) borrows a loaded `NorthMiniCode`.
+Call `generate(prompt_ids, limit, stop_ids)` for greedy decoding. The target
+verifies up to seven proposals per block. The result includes target token IDs
+and counts for proposals, comparisons and accepted tokens. A mismatch discards
+the rest of that draft. `accepted / proposed` measures how much of the draft
+was used, while `accepted / compared` excludes untested suffixes.
+`accepted_by_position[i]` counts blocks with at least `i + 1` matches.
+The combined prompt and generation limit must fit both the target context
+and the drafter's 65,536 positions.
+
+With CUDA graphs and a compatible target such as North Q4_K_M, DSpark
+automatically chooses the verification width for seven-proposal drafts.
+The budget excludes the first token, which comes from prefill.
+
+| Decode budget | Available positions per target replay |
+|---|---|
+| Below 256 | 2 |
+| 256–767 | 2, 4 |
+| 768 or more | 1, 2, 4, 8 |
+
+Call `draft.set_verification_width(2)?` to pin the previous default.
+Widths 4 and 8 also disable adaptive scheduling. Shorter drafts use the
+fixed width, initially two. Set the number of proposals independently with
+`draft.set_draft_length(3)?` (1–7, default 7). The example accepts verification
+width and draft length after the prompt, so `2 3` checks a three-token draft
+two positions at a time. At width eight the target can check all seven
+proposals and predict a bonus token in one replay. Each row uses the
+same FP32 projection arithmetic and attention reduction order as single-token
+decode. Prompt prefill keeps its configured precision. The draft and target
+graphs share the target's input embedding weights in GPU memory. Tokenization
+runs once on the host. At fixed width each verifier replay reads the draft IDs on the GPU,
+then returns the draft and predicted IDs together for the host to compare.
+The verifier commits only the matching prefix and the target's next token.
+Other backends and unsupported target formats verify one position at a time.
+Both paths use the configured draft length without confidence-based pruning.
+
+Adaptive verification pre-captures the eligible graphs, reads draft IDs,
+probabilities and top-two margins together once per block, then chooses a graph using
+the remaining budget and recent matches by position. Verifier replays
+return only predictions in this mode. `verification_counts` reports calls
+at widths 1, 2, 4 and 8 in that order. Use `draft.set_adaptive_verification(false)`
+to keep the configured fixed width and `true` to resume automatic selection.
+The cost estimates were tuned on an RTX 4090.
+Early stopping can leave too little work to recover the capture cost.
+
+For aligned CUDA Q4_K gate/up projections with eight routes per token,
+four- and eight-position batches pair routes with the same expert ID
+across the whole batch. Set `BURN_GGUF_CUDA_EXPERT_REUSE=0` before
+startup to disable pairing, or `=1` to include width two. See the
+[verification benchmarks](docs/north-dspark-verification.md).
+
+CUDA decode and verification can project queries, keys and values in a
+single launch for up to eight positions. This path supports Q4_K queries
+and keys with Q4_K or Q6_K values and keeps the FP32 dot product order.
+
+During CUDA decode with eight selected experts and FP32 Q4_K or Q6_K
+matrix-vector products, the down projection also weights and sums the
+expert outputs. Two warps share eight rounded products per output element
+and add them in route order. Multi-token prompt prefill and unsupported
+layouts keep separate projection and reduction kernels.
+
+The original companion stores BF16 weights. The Q8_0 profile reduces their
+size. Both use FP32 activations for draft projections. The target's FP8
+prefill option is independent of the companion format.
+
 ### Transcribe speech with Cohere Transcribe 2 Nano
 
 Enable `speech` to use [TranscribeNano](src/model/transcribe/mod.rs) with

@@ -365,8 +365,37 @@ pub fn graph_attention(
         dim,
         keys,
         window,
+        false,
     ))
 }
+
+/// All draft queries see the complete block, with a sliding left edge
+/// determined by their own absolute position.
+pub(crate) fn draft_attention(
+    q: Tensor<3>,
+    k: Tensor<4>,
+    v: Tensor<4>,
+    positions: Tensor<1, Int>,
+    window: usize,
+) -> Tensor<3> {
+    let [_, kv, capacity, dim] = k.dims();
+    let [_, length, width] = q.dims();
+    assert!(window > 0 && length > 0 && length <= capacity);
+    let keys = capacity.min(window + length - 1);
+    Tensor::from_dispatch(Dispatch::north_gqa_graph(
+        q.into_dispatch(),
+        k.into_dispatch(),
+        v.into_dispatch(),
+        positions.into_dispatch(),
+        width / dim,
+        kv,
+        dim,
+        keys,
+        window,
+        true,
+    ))
+}
+
 pub fn graph_cache_write(
     k: Tensor<3>,
     v: Tensor<3>,
@@ -429,7 +458,15 @@ pub fn topk(probabilities: Tensor<2>, count: usize) -> (Tensor<2>, Tensor<2, Int
     if probabilities.dims()[1] > 128 || count > 16 {
         return probabilities.topk_with_indices(count, 1);
     }
-    let (weights, ids) = Dispatch::north_topk(probabilities.into_dispatch(), count);
+    select_topk(probabilities, count, false)
+}
+
+pub(crate) fn sigmoid_topk(logits: Tensor<2>, count: usize) -> (Tensor<2>, Tensor<2, Int>) {
+    select_topk(logits, count, true)
+}
+
+fn select_topk(input: Tensor<2>, count: usize, sigmoid: bool) -> (Tensor<2>, Tensor<2, Int>) {
+    let (weights, ids) = Dispatch::north_topk(input.into_dispatch(), count, sigmoid);
     (Tensor::from_dispatch(weights), Tensor::from_dispatch(ids))
 }
 
@@ -451,13 +488,14 @@ trait AttentionBackend: burn::backend::Backend {
         factors: FloatTensor<Self>,
         position: usize,
     ) -> (FloatTensor<Self>, FloatTensor<Self>, FloatTensor<Self>);
-    #[fusion(meta = |probabilities,count| {
+    #[fusion(meta = |probabilities,count,_sigmoid| {
         let mut weights=probabilities.clone();weights.shape[1]=*count;
         let mut ids=weights.clone();ids.dtype=DType::I32;(weights,ids)
     })]
     fn north_topk(
         probabilities: FloatTensor<Self>,
         count: usize,
+        sigmoid: bool,
     ) -> (FloatTensor<Self>, IntTensor<Self>);
 
     #[fusion(dtype = x, shape = x)]
@@ -539,6 +577,7 @@ trait AttentionBackend: burn::backend::Backend {
         dim: usize,
         keys: usize,
         window: usize,
+        bidirectional: bool,
     ) -> FloatTensor<Self>;
     #[fusion(meta = |_k,_v,cache_k,cache_v,_positions,_base| (cache_k.clone(),cache_v.clone()))]
     fn north_cache_write_graph(
@@ -615,7 +654,11 @@ impl AttentionBackend for CubeBackend {
         (q.expect("rotated query"), k, v)
     }
 
-    fn north_topk(probabilities: CubeTensor, count: usize) -> (CubeTensor, CubeTensor) {
+    fn north_topk(
+        probabilities: CubeTensor,
+        count: usize,
+        sigmoid: bool,
+    ) -> (CubeTensor, CubeTensor) {
         let probabilities = into_contiguous(probabilities);
         let shape = probabilities.meta.shape();
         let tokens = shape[0];
@@ -636,7 +679,25 @@ impl AttentionBackend for CubeBackend {
         let ids = output(DType::I32);
         let plane = fixed_plane(&probabilities.client).unwrap_or(1);
         unsafe {
-            if tokens == 1
+            if !sigmoid
+                && (2..=8).contains(&tokens)
+                && experts == 128
+                && count == 8
+                && plane == 32
+                && crate::target::Target::cube(&probabilities.device) == crate::target::Target::Cuda
+            {
+                ops::top8::launch_unchecked(
+                    &probabilities.client,
+                    CubeCount::new_1d(tokens as u32),
+                    CubeDim::new_1d(32),
+                    probabilities.clone().into_tensor_arg(),
+                    weights.clone().into_tensor_arg(),
+                    ids.clone().into_tensor_arg(),
+                );
+                return (weights, ids);
+            }
+            if !sigmoid
+                && tokens == 1
                 && plane == 32
                 && probabilities.client.features().supports_type(UIntKind::U64)
             {
@@ -662,6 +723,7 @@ impl AttentionBackend for CubeBackend {
                 experts,
                 count,
                 plane,
+                sigmoid,
             );
         }
         (weights, ids)
@@ -689,7 +751,7 @@ impl AttentionBackend for CubeBackend {
         keys: usize,
     ) -> CubeTensor {
         gqa_impl(
-            q, k, v, heads, kv, dim, position, key_start, window, keys, None, None, true,
+            q, k, v, heads, kv, dim, position, key_start, window, keys, None, None, true, false,
         )
     }
     fn north_gqa(
@@ -705,7 +767,7 @@ impl AttentionBackend for CubeBackend {
         keys: usize,
     ) -> CubeTensor {
         gqa_impl(
-            q, k, v, heads, kv, dim, position, key_start, window, keys, None, None, false,
+            q, k, v, heads, kv, dim, position, key_start, window, keys, None, None, false, false,
         )
     }
     fn flash_indexed_gqa(
@@ -738,6 +800,7 @@ impl AttentionBackend for CubeBackend {
             2051,
             None,
             Some(blocks),
+            false,
             false,
         )
     }
@@ -816,6 +879,7 @@ impl AttentionBackend for CubeBackend {
         dim: usize,
         keys: usize,
         window: usize,
+        bidirectional: bool,
     ) -> CubeTensor {
         gqa_impl(
             q,
@@ -831,6 +895,7 @@ impl AttentionBackend for CubeBackend {
             Some(positions),
             None,
             false,
+            bidirectional,
         )
     }
     fn north_cache_write_graph(
@@ -971,6 +1036,63 @@ fn rotary_factors_arg(
     })
 }
 
+// The Ada kernel uses the same 16-query, 32-key reduction as the
+// swizzled CubeK strategy below. Keep other shapes on their current path.
+#[cfg(feature = "cuda")]
+fn long_prefill(
+    q: &CubeTensor,
+    k: &CubeTensor,
+    v: &CubeTensor,
+    position: usize,
+    key_start: usize,
+    window: usize,
+    keys: usize,
+) -> Option<CubeTensor> {
+    let [batch, seq, width] = q.meta.shape().dims::<3>();
+    let [_, kv, capacity, dim] = k.meta.shape().dims::<4>();
+    let props = q.client.properties();
+    if (batch, width, kv, dim) != (1, 4096, 4, 128)
+        || seq != 1024
+        || keys < 2048
+        || !matches!(window, 0 | 4096)
+        || position.checked_add(seq)? != key_start.checked_add(keys)?
+        || k.dtype != DType::F16
+        || k.meta.num_elements() > u32::MAX as usize
+        || props.identity.fingerprint != "ptx_sm89"
+        || !props.memory.alignment.is_multiple_of(16)
+        || [k, v]
+            .iter()
+            .any(|t| !t.handle.offset_start.unwrap_or_default().is_multiple_of(16))
+        || !crate::kernel::capabilities::workgroup(&q.client, 128, 32768 + 16)
+        || CopyEngine::AsyncCopy.runs_on(props).is_err()
+    {
+        return None;
+    }
+    let out = empty(q, q.meta.shape().clone(), q.dtype);
+    // gqa_impl has checked the contiguous shapes, types and cache capacity.
+    // A full window of 'keys' is equivalent to unrestricted causal attention.
+    const WARPS: usize = 4;
+    unsafe {
+        super::long_prefill::long_attention::launch_unchecked(
+            &q.client,
+            CubeCount::new_2d((seq / 16) as u32, (32 / WARPS) as u32),
+            CubeDim::new_1d((WARPS * 32) as u32),
+            q.clone().into_tensor_arg(),
+            k.clone().into_tensor_arg(),
+            v.clone().into_tensor_arg(),
+            out.clone().into_tensor_arg(),
+            keys,
+            capacity,
+            key_start % capacity,
+            seq,
+            if window == 0 { keys } else { window },
+            1.0 / (dim as f32).sqrt(),
+            WARPS,
+        );
+    }
+    Some(out)
+}
+
 /// Use CubeK's tiled attention when the queries align with the last keys.
 fn tiled_prefill(
     q: &CubeTensor,
@@ -1085,6 +1207,61 @@ fn tiled_prefill(
     ))
 }
 
+// Match the original 128-key reduction order. The M1 Max benefited on
+// both full and sliding layers. CUDA stays opt-in for long-context profiling.
+fn use_two_head_decode(target: &str, keys: usize) -> bool {
+    #[cfg(all(feature = "cuda", feature = "kernel-bench"))]
+    if target.starts_with("ptx_sm") && keys >= 8192 {
+        return std::env::var("BURN_GGUF_CUDA_GQA").is_ok_and(|v| v == "1");
+    }
+    target == "msl_Apple M1 Max" && keys > 4 * PARTITION
+}
+
+#[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
+struct MergePlan {
+    aligned: bool,
+    striped: bool,
+    pipelined: bool,
+}
+
+fn decode_merge(target: &str, parts: usize) -> MergePlan {
+    // On M1 Max the first winning prompt (1,024 + 104 reserved keys)
+    // spans nine tiles. Ada benefits beyond the 32-part unrolled merge.
+    let metal = target == "msl_Apple M1 Max";
+    let cuda = target == "ptx_sm89";
+    let plan = MergePlan {
+        aligned: cuda && parts > 32,
+        striped: metal && parts >= 9,
+        pipelined: cuda && parts > 32,
+    };
+    #[cfg(all(test, feature = "kernel-bench"))]
+    if let mode @ 0..=3 = super::MERGE_MODE.load(std::sync::atomic::Ordering::Relaxed) {
+        return MergePlan {
+            aligned: mode & 1 != 0,
+            striped: metal && mode & 2 != 0,
+            pipelined: !metal && mode & 2 != 0 && parts > 32,
+        };
+    }
+    plan
+}
+
+fn use_wide_key(target: &str, keys: usize, window: usize) -> bool {
+    #[cfg(all(test, feature = "kernel-bench"))]
+    {
+        match super::MERGE_MODE.load(std::sync::atomic::Ordering::Relaxed) {
+            0..=3 | 5 => return false,
+            6 => return true,
+            _ => {}
+        }
+        if let Ok(v) = std::env::var("BURN_GGUF_WIDE_K") {
+            return v == "1";
+        }
+    }
+    // SM89 coalesces the two adjacent K fragments as one 128-bit
+    // instruction. The 4K sliding path was faster with two 64-bit loads.
+    target == "ptx_sm89" && window == 0 && keys > 4096
+}
+
 fn gqa_impl(
     q: CubeTensor,
     k: CubeTensor,
@@ -1099,6 +1276,7 @@ fn gqa_impl(
     dynamic: Option<CubeTensor>,
     blocks: Option<CubeTensor>,
     flash_prefill: bool,
+    bidirectional: bool,
 ) -> CubeTensor {
     let q = into_contiguous(q);
     let k = into_contiguous(k);
@@ -1117,6 +1295,11 @@ fn gqa_impl(
     assert_eq!(k.meta.shape().as_slice(), [batch, kv, capacity, dim]);
     assert!(keys > 0 && keys <= capacity);
     assert_eq!(v.meta.shape().as_slice(), k.meta.shape().as_slice());
+    #[cfg(feature = "cuda")]
+    if flash_prefill && let Some(out) = long_prefill(&q, &k, &v, position, key_start, window, keys)
+    {
+        return out;
+    }
     if flash_prefill && let Some(out) = tiled_prefill(&q, &k, &v, position, key_start, window, keys)
     {
         return out;
@@ -1151,8 +1334,8 @@ fn gqa_impl(
         return output;
     }
 
-    let vector_aligned = |tensor: &CubeTensor| {
-        let bytes = (4 * tensor.dtype.size()) as u64;
+    let vector_aligned = |tensor: &CubeTensor, width: usize| {
+        let bytes = (width * tensor.dtype.size()) as u64;
         tensor
             .client
             .properties()
@@ -1165,19 +1348,22 @@ fn gqa_impl(
                 .unwrap_or_default()
                 .is_multiple_of(bytes)
     };
-    let vectorized = dim.is_multiple_of(4) && vector_aligned(&q) && vector_aligned(&k);
-    let vectorized_values = seq == 1 && blocks.is_none() && vector_aligned(&v);
+    let vectorized = dim.is_multiple_of(4) && vector_aligned(&q, 4) && vector_aligned(&k, 4);
+    // Dynamic multi-row verification must use the same partitions and
+    // summation order for each query as an independent decode step.
+    let decode = (seq == 1 || dynamic.is_some()) && blocks.is_none();
+    let vectorized_values = decode && vector_aligned(&v, 4);
     let vector_decode = vectorized_values && vectorized && dim == plane * 4;
     // Keep decode tiles small enough to retain the vectorized value pass
     // where its geometry allows it.
-    let part_keys = if seq == 1 && blocks.is_none() && (vector_decode || keys <= 4 * PARTITION) {
+    let part_keys = if decode && (vector_decode || keys <= 4 * PARTITION) {
         let sms = q
             .client
             .properties()
             .hardware
             .num_streaming_multiprocessors
             .unwrap_or(0) as usize;
-        let target_parts = (8 * sms).div_ceil(rows.max(1)).clamp(1, 32);
+        let target_parts = (8 * sms).div_ceil((batch * heads).max(1)).clamp(1, 32);
         let max_keys = if vector_decode {
             dim.min(PARTITION)
         } else {
@@ -1189,6 +1375,17 @@ fn gqa_impl(
     } else {
         PARTITION
     };
+    let paired = !bidirectional
+        && vector_decode
+        && half
+        && plane == 32
+        && dynamic.is_some()
+        && batch == 1
+        && heads == 32
+        && kv == 4
+        && part_keys == 128
+        && use_two_head_decode(&q.client.properties().identity.fingerprint, keys)
+        && crate::kernel::capabilities::workgroup(&q.client, 128, ops::PAIR_SHARED_BYTES);
     let threads = dim.max(part_keys).next_power_of_two().max(plane);
     let parts = keys.div_ceil(part_keys);
     let parallel_merge = (vector_decode && parts > plane)
@@ -1197,6 +1394,26 @@ fn gqa_impl(
             (weights + 2 * (dim / plane)) * size_of::<f32>()
                 <= q.client.properties().hardware.max_shared_memory_size
         });
+    let north = vector_decode
+        && half
+        && plane == 32
+        && batch == 1
+        && heads == 32
+        && kv == 4
+        && dynamic.is_some()
+        && parts > 1
+        && (parts <= 32 || parallel_merge.is_some());
+    let target = &q.client.properties().identity.fingerprint;
+    let wide_key = north
+        && keys > 4 * PARTITION
+        && vector_aligned(&k, 8)
+        && use_wide_key(target, keys, window);
+    let plan = if north {
+        decode_merge(target, parts)
+    } else {
+        MergePlan::default()
+    };
+    let aligned = plan.aligned;
     let scratch = if parts == 1 {
         output.clone()
     } else {
@@ -1212,35 +1429,67 @@ fn gqa_impl(
         ops::partition::launch_unchecked::<f32>
     };
     unsafe {
-        launch(
-            &q.client,
-            CubeCount::new_1d((rows * parts) as u32),
-            CubeDim::new_1d(threads as u32),
-            if vectorized { 4 } else { 1 },
-            q.clone().into_tensor_arg(),
-            k.into_tensor_arg(),
-            v.into_tensor_arg(),
-            scratch.clone().into_tensor_arg(),
-            layout,
-            positions_arg(dynamic).into(),
-            blocks
-                .map(|blocks| into_contiguous(blocks).into_tensor_arg())
-                .into(),
-            dim,
-            plane,
-            part_keys,
-            threads,
-            capacity.is_power_of_two(),
-            vectorized_values,
-            vector_decode && keys > 4 * PARTITION,
-            if vector_decode && keys > 4 * PARTITION {
-                2
-            } else {
-                1
-            },
-        );
+        if paired {
+            ops::decode_pair::launch_unchecked::<f16>(
+                &q.client,
+                CubeCount::new_1d((rows / 2 * parts) as u32),
+                CubeDim::new_1d(128),
+                4,
+                q.clone().into_tensor_arg(),
+                k.into_tensor_arg(),
+                v.into_tensor_arg(),
+                scratch.clone().into_tensor_arg(),
+                layout,
+                positions_arg(dynamic).unwrap(),
+                capacity.is_power_of_two(),
+                wide_key,
+                aligned,
+            );
+        } else {
+            launch(
+                &q.client,
+                CubeCount::new_1d((rows * parts) as u32),
+                CubeDim::new_1d(threads as u32),
+                if vectorized { 4 } else { 1 },
+                q.clone().into_tensor_arg(),
+                k.into_tensor_arg(),
+                v.into_tensor_arg(),
+                scratch.clone().into_tensor_arg(),
+                layout,
+                positions_arg(dynamic).into(),
+                blocks
+                    .map(|blocks| into_contiguous(blocks).into_tensor_arg())
+                    .into(),
+                dim,
+                plane,
+                part_keys,
+                threads,
+                capacity.is_power_of_two(),
+                vectorized_values,
+                vector_decode && keys > 4 * PARTITION,
+                if vector_decode && keys > 4 * PARTITION {
+                    2
+                } else {
+                    1
+                },
+                wide_key,
+                aligned,
+                bidirectional,
+            );
+        }
         if parts > 1 {
-            if let Some(weight_capacity) = parallel_merge {
+            if plan.striped {
+                ops::merge_stripe::launch_unchecked(
+                    &q.client,
+                    CubeCount::new_1d((rows * 4) as u32),
+                    CubeDim::new_1d(32),
+                    scratch.into_tensor_arg(),
+                    output.clone().into_tensor_arg(),
+                    parts,
+                    parts.next_power_of_two().max(32),
+                    aligned,
+                );
+            } else if let Some(weight_capacity) = parallel_merge {
                 ops::merge_parallel::launch_unchecked(
                     &q.client,
                     CubeCount::new_1d(rows as u32),
@@ -1251,6 +1500,8 @@ fn gqa_impl(
                     weight_capacity,
                     dim,
                     plane,
+                    plan.pipelined,
+                    aligned,
                 );
             } else {
                 ops::merge::launch_unchecked(
@@ -1266,6 +1517,7 @@ fn gqa_impl(
                     } else {
                         0
                     },
+                    aligned,
                 );
             }
         }
@@ -1318,7 +1570,7 @@ fn cache_write_impl(
     let query = query.map(into_contiguous);
     assert!(factors.is_none() || query.is_some());
     let rotated = query.as_ref().map(|q| {
-        assert!(seq == 1 || factors.is_some());
+        assert!(seq == 1 || factors.is_some() || dynamic.is_some());
         assert_eq!(q.dtype, DType::F32);
         assert_eq!(q.meta.shape()[0], batch);
         assert_eq!(q.meta.shape()[1], seq);
@@ -1372,6 +1624,78 @@ fn cache_write_impl(
 mod tests {
     use super::*;
     use burn::tensor::{Device, TensorData, activation};
+
+    #[test]
+    fn wide_keys_are_limited_to_long_full_attention_on_ada() {
+        assert!(!use_wide_key("ptx_sm89", 4096, 0));
+        assert!(use_wide_key("ptx_sm89", 4097, 0));
+        assert!(!use_wide_key("ptx_sm89", 8192, 4096));
+        assert!(!use_wide_key("ptx_sm90", 8192, 0));
+        assert!(!use_wide_key("msl_Apple M1 Max", 8192, 0));
+    }
+
+    #[test]
+    fn merge_plan_targets_profiled_devices_and_partition_counts() {
+        let baseline = MergePlan::default();
+        assert_eq!(decode_merge("ptx_sm89", 32), baseline);
+        assert_eq!(decode_merge("ptx_sm90", 65), baseline);
+        assert_eq!(decode_merge("msl_Apple M1 Max", 8), baseline);
+        assert_eq!(decode_merge("msl_Apple M2", 65), baseline);
+        assert!(decode_merge("msl_Apple M1 Max", 9).striped);
+        let long = decode_merge("ptx_sm89", 33);
+        assert!(long.pipelined && long.aligned && !long.striped);
+    }
+
+    #[test]
+    fn two_head_decode_defaults_to_long_m1_max_tiles() {
+        assert!(!use_two_head_decode("msl_Apple M1 Max", 1024));
+        assert!(use_two_head_decode("msl_Apple M1 Max", 4096));
+        assert!(!use_two_head_decode("msl_Apple M2", 8192));
+        assert!(!use_two_head_decode("ptx_sm89", 4096));
+        #[cfg(not(feature = "kernel-bench"))]
+        assert!(!use_two_head_decode("ptx_sm89", 32768));
+    }
+
+    #[cfg(feature = "cuda")]
+    #[test]
+    #[ignore = "requires CUDA"]
+    fn dspark_top8_matches_serial_routing_cuda() {
+        let device = Device::cuda(0);
+        for tokens in [2, 4, 8] {
+            let values = (0..tokens * 128)
+                .map(|i| match (i + i / 128) % 97 {
+                    0 => f32::INFINITY,
+                    1 => f32::NAN,
+                    2 => f32::NEG_INFINITY,
+                    3..=7 => 0.75f32,
+                    _ => -((i * 29 % 103) as f32) / 107.,
+                })
+                .collect::<Vec<_>>();
+            let (weights, ids) = topk(
+                Tensor::<2>::from_data(TensorData::new(values.clone(), [tokens, 128]), &device),
+                8,
+            );
+            let mut expected = Vec::new();
+            let mut indices = Vec::new();
+            for row in values.chunks_exact(128) {
+                let (w, id) = topk(
+                    Tensor::<2>::from_data(TensorData::new(row.to_vec(), [1, 128]), &device),
+                    8,
+                );
+                expected.push(w);
+                indices.push(id);
+            }
+            assert_eq!(
+                weights.into_data().as_bytes(),
+                Tensor::cat(expected, 0).into_data().as_bytes()
+            );
+            assert_eq!(
+                ids.into_data().as_bytes(),
+                Tensor::cat(indices, 0).into_data().as_bytes()
+            );
+        }
+    }
+
     #[cfg(feature = "cuda")]
     #[test]
     #[ignore = "requires CUDA"]
@@ -1545,6 +1869,110 @@ mod tests {
             }
         }
     }
+    #[cfg(feature = "cuda")]
+    #[test]
+    #[ignore = "requires CUDA"]
+    fn dspark_bidirectional_window_matches_reference_cuda() {
+        let device = Device::cuda(0);
+        const DIM: usize = 128;
+        for (window, length, pos) in [(256usize, 1usize, 24usize), (256, 3, 257), (4096, 7, 4101)] {
+            let capacity = window + length - 1;
+            // Place absolute positions in V. Uniform attention must average
+            // the visible interval, including all future rows of this draft.
+            let mut values = vec![-1e6f32; capacity * DIM];
+            for t in (pos + 1).saturating_sub(window)..pos + length {
+                let start = t % capacity * DIM;
+                values[start..start + DIM].fill(t as f32);
+            }
+            let result = draft_attention(
+                Tensor::zeros([1, length, 2 * DIM], &device),
+                Tensor::zeros([1, 1, capacity, DIM], &device),
+                Tensor::from_data(TensorData::new(values, [1, 1, capacity, DIM]), &device),
+                Tensor::<1, Int>::from_data([pos as i32], &device),
+                window,
+            )
+            .into_data()
+            .try_to_vec::<f32>()
+            .unwrap();
+            for (i, row) in result.chunks_exact(2 * DIM).enumerate() {
+                let first = (pos + i + 1).saturating_sub(window);
+                let expected = (first + pos + length - 1) as f32 / 2.;
+                assert!(
+                    row.iter().all(|v| (v - expected).abs() < 0.002),
+                    "position {pos}, row {i}, {} vs {expected}",
+                    row[0]
+                );
+            }
+        }
+    }
+
+    #[cfg(feature = "cuda")]
+    #[test]
+    #[ignore = "requires CUDA"]
+    fn dspark_graph_attention_matches_serial_across_wrap_cuda() {
+        let device = Device::cuda(0);
+        let (heads, kv, dim, window) = (32, 4, 128, 512);
+        let capacity = window + 7;
+        let data = |n, stride| {
+            (0..n)
+                .map(|i: usize| ((i * stride % 127) as f32 - 63.) / 67.)
+                .collect::<Vec<_>>()
+        };
+        let input = |width, stride| {
+            Tensor::<3>::from_data(
+                TensorData::new(data(8 * width, stride), [1, 8, width]),
+                &device,
+            )
+        };
+        let q = input(heads * dim, 7);
+        let k = input(kv * dim, 11);
+        let v = input(kv * dim, 17);
+        let cache = |stride| {
+            Tensor::<4>::from_data(
+                TensorData::new(data(kv * capacity * dim, stride), [1, kv, capacity, dim]),
+                &device,
+            )
+            .cast(FloatDType::F16)
+        };
+        // The writes straddle the physical ring boundary. The first
+        // query must still see the oldest key in its own logical window.
+        let run = |width: usize| {
+            let (mut keys, mut values) = (cache(19), cache(23));
+            let mut output = Vec::new();
+            for i in (0..8).step_by(width) {
+                let pos = Tensor::<1, Int>::from_data([(capacity - 1 + i) as i32], &device);
+                let rows = |x: &Tensor<3>| x.clone().slice([0..1, i..i + width, 0..x.dims()[2]]);
+                let (rotated, next_k, next_v) = graph_rotate_and_cache(
+                    rows(&q),
+                    rows(&k),
+                    rows(&v),
+                    keys,
+                    values,
+                    pos.clone(),
+                    50000.,
+                );
+                (keys, values) = (next_k, next_v);
+                let result = graph_attention(
+                    rotated,
+                    keys.clone(),
+                    values.clone(),
+                    pos,
+                    heads,
+                    kv,
+                    dim,
+                    window,
+                    window,
+                );
+                output.extend(result.into_data().try_to_vec::<f32>().unwrap());
+            }
+            output
+        };
+        let expected = run(1);
+        for width in [2, 4, 8] {
+            assert_eq!(run(width), expected, "width {width}");
+        }
+    }
+
     #[cfg(feature = "cuda")]
     #[test]
     #[ignore = "requires CUDA"]
@@ -1848,6 +2276,63 @@ mod tests {
     fn batched_and_native_attention_read_wrapped_ring_cuda() {
         for (dim, seq, keys) in [(64, 7, 513), (128, 32, 1024), (256, 5, 1025)] {
             check_attention_range(Device::cuda(0), dim, seq, keys, keys + 15, 4);
+        }
+    }
+
+    #[cfg(feature = "cuda")]
+    #[test]
+    #[ignore = "requires Ada CUDA"]
+    fn long_prefill_matches_cubek_on_contiguous_and_wrapped_cache_cuda() {
+        let device = cubecl::Device::cuda(0).unwrap();
+        let client = device.client();
+        if client.properties().identity.fingerprint != "ptx_sm89" {
+            return;
+        }
+        let mut seed = 42u32;
+        let mut tensor = |shape: Shape, dtype: DType| {
+            let mut data = Vec::with_capacity(shape.num_elements() * dtype.size());
+            for _ in 0..shape.num_elements() {
+                seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+                let value = seed as i32 as f32 / 1073741824.0;
+                if dtype == DType::F16 {
+                    data.extend(f16::from_f32(value).to_le_bytes());
+                } else {
+                    data.extend(value.to_le_bytes());
+                }
+            }
+            CubeTensor::new_contiguous(
+                client.clone(),
+                device.clone(),
+                shape,
+                client.create_from_slice(&data),
+                dtype,
+            )
+        };
+        let q = tensor(Shape::new([1, 1024, 4096]), DType::F32);
+        let k = tensor(Shape::new([1, 4, 8192, 128]), DType::F16);
+        let v = tensor(Shape::new([1, 4, 8192, 128]), DType::F16);
+        assert!(long_prefill(&q, &k, &v, 0, 0, 0, 1024).is_none());
+        for (keys, start, window) in [
+            (2048, 0, 0),
+            (8192, 0, 0),
+            (4096, 0, 4096),
+            (5119, 1, 4096),
+            (5119, 8192 + 4097, 4096),
+            (5127, 8191, 4096),
+            (4099, 12345, 0),
+        ] {
+            let position = start + keys - 1024;
+            let expected = tiled_prefill(&q, &k, &v, position, start, window, keys).unwrap();
+            let actual = long_prefill(&q, &k, &v, position, start, window, keys).unwrap();
+            let expected = client.read_one(expected.handle).unwrap();
+            let actual = client.read_one(actual.handle).unwrap();
+            let a: &[u8] = actual.as_ref();
+            let b: &[u8] = expected.as_ref();
+            assert!(
+                a == b,
+                "keys={keys}, start={start}, window={window}, first differing byte {:?}",
+                a.iter().zip(b).position(|(x, y)| x != y)
+            );
         }
     }
 

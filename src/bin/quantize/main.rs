@@ -298,6 +298,10 @@ fn main() -> Result<()> {
                 GGMLType::BF16 if view.dtype() == Dtype::BF16 => output.write_all(data)?,
                 GGMLType::BF16 => encode::<BF16, 1, 2>(data, view.dtype(), &mut output)?,
                 GGMLType::Q8_0 => encode::<Q8_0, 32, 34>(data, view.dtype(), &mut output)?,
+                GGMLType::I64 => {
+                    ensure!(view.dtype() == Dtype::I64, "expected I64 tensor {name}");
+                    output.write_all(data)?;
+                }
                 GGMLType::F32 if view.dtype() == Dtype::F32 => output.write_all(data)?,
                 GGMLType::F32 => encode::<F32, 1, 4>(data, view.dtype(), &mut output)?,
                 _ => unreachable!("target kind is decided above"),

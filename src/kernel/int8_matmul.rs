@@ -114,7 +114,9 @@ fn pack_activation_group(values: Vector<f32, Const<4>>, packed: &mut Tensor<u32>
     packed[code_base + lane * 2] = word;
     if lane == 0 {
         packed[metadata] = u32::reinterpret(select(finite, scale, f32::NAN));
-        packed[metadata + 1] = u32::reinterpret(sum);
+        // Each sum is bounded by 32 * 127 and exactly representable.
+        // Convert once here instead of in every consuming output tile.
+        packed[metadata + 1] = u32::reinterpret(f32::cast_from(sum));
     }
 }
 
@@ -244,9 +246,9 @@ fn activation_affine_pair(
         }
         let metadata = vectors[offset];
         scale0 = f32::reinterpret(metadata.extract(0usize));
-        sum0 = f32::cast_from(i32::reinterpret(metadata.extract(1usize)));
+        sum0 = f32::reinterpret(metadata.extract(1usize));
         scale1 = f32::reinterpret(metadata.extract(2usize));
-        sum1 = f32::cast_from(i32::reinterpret(metadata.extract(3usize)));
+        sum1 = f32::reinterpret(metadata.extract(3usize));
     }
     (scale0, sum0, scale1, sum1)
 }
@@ -338,6 +340,7 @@ fn dot_group<Q: Int8MmaFormat>(
     result: &mut Array<f32>,
     #[comptime] group: usize,
     #[comptime] tile: usize,
+    #[comptime] narrow: bool,
 ) {
     let mut c = Array::<Vector<i32, Const<1>>>::new(4usize);
     #[unroll]
@@ -345,32 +348,38 @@ fn dot_group<Q: Int8MmaFormat>(
         c[i] = Vector::new(0i32);
     }
     if comptime!(Q::SCALE_GROUP == 16) {
-        // Each half of the 32-column operand has a distinct weight scale.
-        // Center the packed bytes independently before masking the other half.
-        let mut codes = Array::<Vector<i8, Const<4>>>::new(4usize);
+        // Each 16-column half has a different scale. With K16 the MMA
+        // consumes exactly that half. K32 needs zeros in the other half.
+        let words = comptime!(if narrow { 1usize } else { 2usize });
         let shift = comptime!((128u32 - Q::ZERO_POINT) * 0x01010101);
-        #[unroll]
-        for i in 0usize..4 {
-            codes[i] = if comptime!(i < 2) {
-                let word = u32::reinterpret(a[i]);
-                Vector::reinterpret((word + shift) ^ 0x80808080u32)
-            } else {
-                Vector::new(0i8)
-            };
-        }
-        mma.execute_inplace(&codes, b, &mut c);
         let mut upper = Array::<Vector<i32, Const<1>>>::new(4usize);
         #[unroll]
         for i in 0usize..4 {
             upper[i] = Vector::new(0i32);
-            codes[i] = if comptime!(i < 2) {
-                Vector::new(0i8)
-            } else {
-                let word = u32::reinterpret(a[i]);
-                Vector::reinterpret((word + shift) ^ 0x80808080u32)
-            };
         }
-        mma.execute_inplace(&codes, b, &mut upper);
+        #[unroll]
+        for half in 0usize..2 {
+            let mut codes = Array::<Vector<i8, Const<4>>>::new(comptime!(2 * words));
+            #[unroll]
+            for i in 0usize..comptime!(2 * words) {
+                codes[i] = if comptime!(narrow || i / 2 == half) {
+                    let word = u32::reinterpret(a[half * 2 + i % 2]);
+                    Vector::reinterpret((word + shift) ^ 0x80808080u32)
+                } else {
+                    Vector::new(0i8)
+                };
+            }
+            let mut input = Array::<Vector<i8, Const<4>>>::new(words);
+            #[unroll]
+            for i in 0usize..words {
+                input[i] = b[comptime!(if narrow { half } else { i })];
+            }
+            if comptime!(half == 0) {
+                mma.execute_inplace(&codes, &input, &mut c);
+            } else {
+                mma.execute_inplace(&codes, &input, &mut upper);
+            }
+        }
         #[unroll]
         for i in 0usize..4 {
             let row = group * 2 + i / 2;
@@ -561,7 +570,10 @@ pub(crate) fn matmul<Q: Int8MmaFormat>(
     #[comptime] staging: Int8Staging,
     #[comptime] ordered_intermediate: bool,
     #[comptime] packed_output: bool,
+    #[comptime] compute_padded_tiles: bool,
+    #[comptime] narrow: bool,
 ) {
+    comptime!(assert!(!compute_padded_tiles || (padded && packed_output)));
     let staged_weights = comptime!(matches!(staging, Int8Staging::Weights { .. }));
     let stage_input = comptime!(matches!(staging, Int8Staging::Activations));
     let async_stage = comptime!(matches!(
@@ -738,7 +750,11 @@ pub(crate) fn matmul<Q: Int8MmaFormat>(
     });
     let mut stage = Shared::<[u32]>::new_aligned_slice(shared_words, STAGE_ALIGNMENT);
     if valid_expert {
-        let mma = MmaDefinition::<i8, i8, i32>::new(16usize, 8usize, 32usize);
+        let mma = MmaDefinition::<i8, i8, i32>::new(
+            16usize,
+            8usize,
+            comptime!(if narrow { 16usize } else { 32usize }),
+        );
         let weight_base = expert * comptime!(rows * (columns / 256));
         let barrier: ComptimeOption<Shared<Barrier>> = if comptime!(async_stage) {
             ComptimeOption::Some(Barrier::shared(CUBE_DIM, UNIT_POS == 0))
@@ -764,6 +780,8 @@ pub(crate) fn matmul<Q: Int8MmaFormat>(
             barrier.as_ref().unwrap().commit_copy_async();
             barrier.as_ref().unwrap().arrive_and_wait();
         }
+        // The K16 down path has exactly three activation blocks.
+        #[unroll(narrow)]
         for k_stage in 0usize..comptime!(columns / (256 * blocks_per_stage)) {
             let first_block = k_stage * blocks_per_stage;
             let more = first_block + blocks_per_stage < comptime!(columns / 256);
@@ -880,7 +898,9 @@ pub(crate) fn matmul<Q: Int8MmaFormat>(
                     };
                     #[unroll]
                     for t in 0..tiles_per_warp {
-                        if comptime!(t == 0) || first + t * TOKENS < end {
+                        // input_offset maps missing routes to the zero row.
+                        // The epilogue still stores only the active routes.
+                        if comptime!(t == 0 || compute_padded_tiles) || first + t * TOKENS < end {
                             dot_tile::<Q>(
                                 &mma,
                                 activation_words,
@@ -897,6 +917,7 @@ pub(crate) fn matmul<Q: Int8MmaFormat>(
                                 padded,
                                 stage_input,
                                 t,
+                                narrow,
                             );
                         }
                     }
@@ -980,6 +1001,7 @@ fn dot_tile<Q: Int8MmaFormat>(
     #[comptime] padded: bool,
     #[comptime] stage_input: bool,
     #[comptime] t: usize,
+    #[comptime] narrow: bool,
 ) {
     let (a, b, c, d) = activation_pair(
         input,
@@ -1018,11 +1040,19 @@ fn dot_tile<Q: Int8MmaFormat>(
         scales[i + 2] = scale1;
         sums[i + 2] = sum1;
     }
-    dot_group::<Q>(mma, &gate.lo, &b0, gate, &scales, &sums, result, 0usize, t);
-    dot_group::<Q>(mma, &gate.hi, &b1, gate, &scales, &sums, result, 1usize, t);
+    dot_group::<Q>(
+        mma, &gate.lo, &b0, gate, &scales, &sums, result, 0usize, t, narrow,
+    );
+    dot_group::<Q>(
+        mma, &gate.hi, &b1, gate, &scales, &sums, result, 1usize, t, narrow,
+    );
     if comptime!(up.is_some()) {
         let up = up.unwrap();
-        dot_group::<Q>(mma, &up.lo, &b0, up, &scales, &sums, up_result, 0usize, t);
-        dot_group::<Q>(mma, &up.hi, &b1, up, &scales, &sums, up_result, 1usize, t);
+        dot_group::<Q>(
+            mma, &up.lo, &b0, up, &scales, &sums, up_result, 0usize, t, narrow,
+        );
+        dot_group::<Q>(
+            mma, &up.hi, &b1, up, &scales, &sums, up_result, 1usize, t, narrow,
+        );
     }
 }

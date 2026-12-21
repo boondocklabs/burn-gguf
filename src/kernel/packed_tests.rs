@@ -118,7 +118,7 @@ fn expert_output_reduction_matches_burn() {
                 .into_data()
                 .try_to_vec::<f32>()
                 .unwrap();
-            let actual = combine_expert_outputs(x, w)
+            let actual = combine_expert_outputs(x, w, false)
                 .into_data()
                 .try_to_vec::<f32>()
                 .unwrap();
@@ -487,5 +487,45 @@ fn packed_gather_and_routed_kernels_match_cpu() {
                 half::f16::from_f32(x).to_f32()
             });
         }
+    }
+}
+
+#[cfg(feature = "cuda")]
+#[test]
+#[ignore = "requires CUDA"]
+fn dspark_expert_reduction_matches_serial_cuda() {
+    use burn::tensor::{Device, Tensor, TensorData};
+    let device = Device::cuda(0);
+    let x = Tensor::<3>::from_data(
+        TensorData::new(
+            (0..8 * 8 * 2048)
+                .map(|i| ((i * 43 % 173) as f32 - 86.) / 107.)
+                .collect::<Vec<_>>(),
+            [8, 8, 2048],
+        ),
+        &device,
+    );
+    let w = Tensor::<2>::from_data(
+        TensorData::new(
+            (0..64)
+                .map(|i| (i * 19 % 71) as f32 / 79.)
+                .collect::<Vec<_>>(),
+            [8, 8],
+        ),
+        &device,
+    );
+    let run = |range: std::ops::Range<usize>| {
+        combine_expert_outputs(
+            x.clone().slice([range.clone(), 0..8, 0..2048]),
+            w.clone().slice([range, 0..8]),
+            true,
+        )
+    };
+    for width in [2, 4, 8] {
+        let serial = Tensor::cat((0..width).map(|i| run(i..i + 1)).collect(), 0);
+        assert_eq!(
+            run(0..width).into_data().as_bytes(),
+            serial.into_data().as_bytes()
+        );
     }
 }

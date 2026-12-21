@@ -28,6 +28,47 @@ impl PackedLinear {
                 .as_ref()
                 .expect("load GGUF projection before forward")
         });
+        let eligible = |weight: &PackedWeight| {
+            weight.typed_kernels
+                && !weight.q8_activations
+                && !weight.is_trainable()
+                && weight.desc.columns == columns
+                && weight.desc.rows > 0
+                && weight.storage.device() == device
+                && weight.tensor_cores.precision(tokens) == PackedMatmulPrecision::F32
+                && typed::supports_block_matvec(weight.desc.format.id())
+                && weight.desc.bytes().is_multiple_of(4)
+        };
+        // A single grid can cover all three projections even when the
+        // value layout differs. Leave tensor-core prefill unchanged.
+        if let [q, k, v] = weights.as_slice()
+            && tokens <= 8
+            && q.desc.format.id() == 12
+            && k.desc.format == q.desc.format
+            && k.desc.rows == v.desc.rows
+            && weights.iter().all(|w| eligible(w))
+            && crate::target::Target::of(&device) == crate::target::Target::Cuda
+            && capabilities::client(&device).is_some_and(|c| typed::plane_size(&c) == Some(32))
+        {
+            let (q, k, v) = Dispatch::project_f32_qkv(
+                input
+                    .reshape([tokens, columns])
+                    .cast(FloatDType::F32)
+                    .into_dispatch(),
+                q.storage.clone().into_dispatch(),
+                k.storage.clone().into_dispatch(),
+                v.storage.clone().into_dispatch(),
+                v.desc.format.id(),
+                q.desc.rows,
+                k.desc.rows,
+            );
+            let mut results = [q, k, v].into_iter();
+            return std::array::from_fn(|i| {
+                let mut shape = dims;
+                shape[D - 1] = weights[i].desc.rows;
+                Tensor::<2>::from_dispatch(results.next().unwrap()).reshape(shape)
+            });
+        }
         if tokens == 1 {
             let DispatchDevice::Cube(cube) = device.as_dispatch() else {
                 return fallback(input);
@@ -35,17 +76,6 @@ impl PackedLinear {
             if typed::plane_size(&cube.client()) != Some(32) {
                 return fallback(input);
             }
-            let eligible = |weight: &PackedWeight| {
-                weight.typed_kernels
-                    && !weight.q8_activations
-                    && !weight.is_trainable()
-                    && weight.desc.columns == columns
-                    && weight.desc.rows > 0
-                    && weight.storage.device() == device
-                    && weight.tensor_cores.precision(1) == PackedMatmulPrecision::F32
-                    && typed::supports_block_matvec(weight.desc.format.id())
-                    && weight.desc.bytes().is_multiple_of(4)
-            };
             for right in (1..N).rev() {
                 let b = weights[right];
                 if !eligible(b) {
@@ -171,6 +201,23 @@ impl PackedLinear {
 
 #[backend_extension(Cube, Fusion)]
 trait SharedProjectionBackend: burn::backend::Backend {
+    #[fusion(meta = |lhs, _q, _k, _v, _v_format, q_rows, kv_rows| {
+        let mut q = lhs.clone();
+        let mut kv = lhs.clone();
+        q.shape[1] = *q_rows;
+        kv.shape[1] = *kv_rows;
+        (q, kv.clone(), kv)
+    })]
+    fn project_f32_qkv(
+        lhs: FloatTensor<Self>,
+        q: IntTensor<Self>,
+        k: IntTensor<Self>,
+        v: IntTensor<Self>,
+        v_format: u32,
+        q_rows: usize,
+        kv_rows: usize,
+    ) -> (FloatTensor<Self>, FloatTensor<Self>, FloatTensor<Self>);
+
     #[fusion(meta = |lhs, _left, _right, _format, left_rows, right_rows, _columns| {
         let mut left = lhs.clone();
         let mut right = lhs.clone();
@@ -204,6 +251,52 @@ trait SharedProjectionBackend: burn::backend::Backend {
 }
 
 impl SharedProjectionBackend for CubeBackend {
+    fn project_f32_qkv(
+        lhs: CubeTensor,
+        q: CubeTensor,
+        k: CubeTensor,
+        v: CubeTensor,
+        v_format: u32,
+        q_rows: usize,
+        kv_rows: usize,
+    ) -> (CubeTensor, CubeTensor, CubeTensor) {
+        let lhs = into_contiguous(lhs);
+        let tokens = lhs.meta.shape()[0];
+        let output = |rows| {
+            CubeTensor::new_contiguous(
+                lhs.client.clone(),
+                lhs.device.clone(),
+                Shape::new([tokens, rows]),
+                lhs.client.empty(tokens * rows * size_of::<f32>()),
+                DType::F32,
+            )
+        };
+        let outputs = [output(q_rows), output(kv_rows), output(kv_rows)];
+        if typed::launch_qkv(&lhs, [&q, &k, &v], outputs.each_ref(), v_format) {
+            return outputs.into();
+        }
+        let project = |weight, format, rows| {
+            launch_matmul(
+                lhs.clone(),
+                weight,
+                format,
+                rows,
+                lhs.meta.shape()[1],
+                0,
+                false,
+                PackedOp::TypedProjection {
+                    precision: PackedMatmulPrecision::F32,
+                    q8_input: None,
+                },
+            )
+        };
+        (
+            project(q, 12, q_rows),
+            project(k, 12, kv_rows),
+            project(v, v_format, kv_rows),
+        )
+    }
+
     fn project_f32_pair(
         lhs: CubeTensor,
         left: CubeTensor,

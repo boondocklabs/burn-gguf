@@ -108,35 +108,79 @@ impl Int8MmaFormat for Q4_K {
 impl BlockDotFormat for Q4_K {
     fn read_pair(raw: &[u32], block: usize, pair: usize, quartet: usize) -> (DotWord, DotWord) {
         let base = block * 36;
-        let d = raw[base];
-        let block_scale = f32::cast_from(half::f16::reinterpret(u16::cast_from(d)));
-        let block_min = f32::cast_from(half::f16::reinterpret(u16::cast_from(d >> 16)));
-        let shift = u32::cast_from((pair % 2) * 16);
-        let s = raw[base + 1] >> shift;
-        let m = raw[base + 2] >> shift;
-        let extra = raw[base + 3] >> shift;
-        let (scales, mins) = if pair < 2 {
-            (s & 0x3f3fu32, m & 0x3f3fu32)
-        } else {
-            (
-                (extra & 0x0f0fu32) | ((s & 0xc0c0u32) >> 2),
-                ((extra >> 4) & 0x0f0fu32) | ((m & 0xc0c0u32) >> 2),
-            )
-        };
-        let packed = raw[base + 4 + pair * 8 + quartet];
-        (
-            DotWord {
-                codes: packed & 0x0f0f0f0fu32,
-                scale: block_scale * f32::cast_from(scales & 255u32),
-                bias: -block_min * f32::cast_from(mins & 255u32),
-            },
-            DotWord {
-                codes: (packed >> 4) & 0x0f0f0f0fu32,
-                scale: block_scale * f32::cast_from((scales >> 8) & 255u32),
-                bias: -block_min * f32::cast_from((mins >> 8) & 255u32),
-            },
+        decode_pair(
+            raw,
+            base,
+            pair,
+            quartet,
+            raw[base],
+            raw[base + 1],
+            raw[base + 2],
+            raw[base + 3],
         )
     }
+}
+
+/// A Q4_K block spans nine 16-byte vectors. Its first vector holds
+/// both FP16 factors and all twelve bytes of group metadata.
+#[cube]
+pub(crate) fn read_pair_aligned(
+    raw: &[u32],
+    block: usize,
+    pair: usize,
+    quartet: usize,
+) -> (DotWord, DotWord) {
+    let header = raw.as_vectorized().with_vector_size::<Const<4>>()[block * 9];
+    decode_pair(
+        raw,
+        block * 36,
+        pair,
+        quartet,
+        header.extract(0usize),
+        header.extract(1usize),
+        header.extract(2usize),
+        header.extract(3usize),
+    )
+}
+
+#[cube]
+fn decode_pair(
+    raw: &[u32],
+    base: usize,
+    pair: usize,
+    quartet: usize,
+    d: u32,
+    scales: u32,
+    mins: u32,
+    high: u32,
+) -> (DotWord, DotWord) {
+    let block_scale = f32::cast_from(half::f16::reinterpret(u16::cast_from(d)));
+    let block_min = f32::cast_from(half::f16::reinterpret(u16::cast_from(d >> 16)));
+    let shift = u32::cast_from((pair % 2) * 16);
+    let s = scales >> shift;
+    let m = mins >> shift;
+    let extra = high >> shift;
+    let (scales, mins) = if pair < 2 {
+        (s & 0x3f3fu32, m & 0x3f3fu32)
+    } else {
+        (
+            (extra & 0x0f0fu32) | ((s & 0xc0c0u32) >> 2),
+            ((extra >> 4) & 0x0f0fu32) | ((m & 0xc0c0u32) >> 2),
+        )
+    };
+    let packed = raw[base + 4 + pair * 8 + quartet];
+    (
+        DotWord {
+            codes: packed & 0x0f0f0f0fu32,
+            scale: block_scale * f32::cast_from(scales & 255u32),
+            bias: -block_min * f32::cast_from(mins & 255u32),
+        },
+        DotWord {
+            codes: (packed >> 4) & 0x0f0f0f0fu32,
+            scale: block_scale * f32::cast_from((scales >> 8) & 255u32),
+            bias: -block_min * f32::cast_from((mins >> 8) & 255u32),
+        },
+    )
 }
 
 #[cube]
