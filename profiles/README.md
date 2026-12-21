@@ -8,6 +8,7 @@ select one with `--profile NAME`. A JSON path loads an edited profile directly.
 | --- | --- | --- |
 | [transcribe-2-nano](transcribe-2-nano.json) | `tokenizer.json` and `alignment_tokenizer/tokenizer.json` | Q8_0 CTC and encoder projections, pointwise convolutions and tied embedding. FP32 audio features, spatial and depthwise convolutions, biases and normalization. |
 | [north-mini-code](north-mini-code.json) | `chat_template.jinja` | Q2_K expert stacks, Q8_0 dense matrices and FP32 routers and norms. Supply the matching `tokenizer.json` separately for chat. |
+| [north-mini-code-dspark](north-mini-code-dspark.json) | `config.json` | Q8_0 companion matrices, FP32 norms and biases, and exact I64 `d2t` offsets. Uses the North target's embedding and tokenizer. |
 
 ## Editing a profile
 
@@ -22,6 +23,7 @@ select one with `--profile NAME`. A JSON path loads an edited profile directly.
   alignment heads and skips training counters. `flatten_suffixes` converts matching
   source shapes from [out, in, 1] to [out, in]. `float_suffixes` keeps matching
   output matrices in FP32.
+- `i64_tensors` lists exact output names to copy as signed 64-bit integers.
 - `metadata` maps GGUF keys to strings, unsigned 32-bit integers, 32-bit floats
   (write a decimal point or exponent), booleans or boolean arrays. `files`
   maps keys to relative UTF-8 file paths inside the checkpoint directory. The

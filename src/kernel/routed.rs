@@ -17,17 +17,19 @@ const MIN_EXPERT_ROW_WIDTH: usize = EXPERT_OUTPUT_VECTOR * 32;
 pub(crate) fn combine_expert_outputs(
     outputs: BurnTensor<3>,
     weights: BurnTensor<2>,
+    decode: bool,
 ) -> BurnTensor<3> {
     let [tokens, selected, rows] = outputs.dims();
     assert_eq!(weights.dims(), [tokens, selected]);
-    // Short prefill chunks use the backend reduction, which can use a
-    // different accumulation order for smaller batches.
+    // Keep the same ordered reduction for every row of graph verification.
+    // Ordinary short prefill retains the backend reduction.
+    let ordered = decode || tokens == 1;
     if rows >= MIN_EXPERT_ROW_WIDTH
         && rows.is_multiple_of(EXPERT_OUTPUT_VECTOR)
         && (EXPERT_REDUCTION_LANES..=16).contains(&selected)
         && selected.is_multiple_of(EXPERT_REDUCTION_LANES)
         && tokens.checked_mul(rows).is_some_and(|n| {
-            (tokens == 1 || n >= MIN_EXPERT_OUTPUT_ELEMENTS) && n <= u32::MAX as usize / selected
+            (ordered || n >= MIN_EXPERT_OUTPUT_ELEMENTS) && n <= u32::MAX as usize / selected
         })
         && capabilities::client(&outputs.device())
             .is_some_and(|c| capabilities::workgroup(&c, 128, 0))
@@ -39,6 +41,7 @@ pub(crate) fn combine_expert_outputs(
         return BurnTensor::from_dispatch(Dispatch::combine_experts(
             outputs.into_dispatch(),
             weights.into_dispatch(),
+            ordered,
         ));
     }
     (outputs * weights.unsqueeze_dim::<3>(2)).sum_dim(1)
@@ -46,17 +49,20 @@ pub(crate) fn combine_expert_outputs(
 
 #[backend_extension(Cube, Fusion)]
 trait ExpertCombineBackend: burn::backend::Backend {
-    #[fusion(meta = |outputs, _weights| {
+    #[fusion(meta = |outputs, _weights, _ordered| {
         let mut reduced = outputs.clone();
         reduced.shape[1] = 1;
         reduced
     })]
-    fn combine_experts(outputs: FloatTensor<Self>, weights: FloatTensor<Self>)
-    -> FloatTensor<Self>;
+    fn combine_experts(
+        outputs: FloatTensor<Self>,
+        weights: FloatTensor<Self>,
+        ordered: bool,
+    ) -> FloatTensor<Self>;
 }
 
 impl ExpertCombineBackend for CubeBackend {
-    fn combine_experts(outputs: CubeTensor, weights: CubeTensor) -> CubeTensor {
+    fn combine_experts(outputs: CubeTensor, weights: CubeTensor, ordered: bool) -> CubeTensor {
         let outputs = into_contiguous(outputs);
         let weights = into_contiguous(weights);
         let [tokens, selected, rows] = [0, 1, 2].map(|dim| outputs.meta.shape()[dim]);
@@ -99,7 +105,7 @@ impl ExpertCombineBackend for CubeBackend {
                 output.clone().into_tensor_arg(),
                 rows / width,
                 selected,
-                tokens == 1,
+                ordered,
             );
         }
         output
@@ -113,7 +119,7 @@ fn combine_experts_kernel<N: Size>(
     output: &mut Tensor<f32>,
     #[comptime] vectors_per_row: usize,
     #[comptime] selected: usize,
-    #[comptime] single_token: bool,
+    #[comptime] ordered: bool,
 ) {
     let i = ABSOLUTE_POS as usize;
     let len = output.len();
@@ -127,12 +133,13 @@ fn combine_experts_kernel<N: Size>(
     let token = i / vectors_per_row;
     let row = i % vectors_per_row;
     let first = token * selected;
-    if comptime!(single_token) {
+    if comptime!(ordered) {
         // Keep the FP32 accumulation ordered across the decoded token's routes.
         let mut sum = Vector::<f32, N>::new(0.0f32);
         #[unroll]
         for route in 0..selected {
-            sum += experts[route * vectors_per_row + row] * Vector::new(weights[route]);
+            sum += experts[(first + route) * vectors_per_row + row]
+                * Vector::new(weights[first + route]);
         }
         output[i] = sum;
         terminate!();

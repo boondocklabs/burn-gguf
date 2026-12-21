@@ -1,6 +1,8 @@
 //! Shared attention, rotary embeddings, and KV buffer operations.
 
 mod dispatch;
+#[cfg(feature = "cuda")]
+mod long_prefill;
 mod ops;
 pub(crate) mod partitioned;
 mod reference;
@@ -14,7 +16,8 @@ pub use dispatch::{
     graph_cache_write, graph_rope, refresh_inputs, rope, topk,
 };
 pub(crate) use dispatch::{
-    attention_prefill, flash_enabled, graph_rotate_and_cache, supports_gqa, turnsense_causal,
+    attention_prefill, draft_attention, flash_enabled, graph_rotate_and_cache, sigmoid_topk,
+    supports_gqa, turnsense_causal,
 };
 pub(crate) use reference::{RotaryTable, attention_mask, partial_rotary};
 
@@ -39,3 +42,9 @@ impl RotaryCache {
             .then(|| RotaryFactors::get(&mut self.factors, device, seq, dim, position, base))
     }
 }
+
+#[cfg(all(test, feature = "kernel-bench"))]
+// Dispatch runs on a separate backend worker. Only isolated GPU tests
+// override this during capture, never production or normal benchmark builds.
+pub(crate) static MERGE_MODE: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(4);

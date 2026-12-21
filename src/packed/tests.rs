@@ -57,6 +57,387 @@ fn typed_prefill_matches_decoded_weights_on_partial_tiles() {
 
 #[cfg(feature = "cuda")]
 #[test]
+#[ignore = "requires CUDA"]
+fn dspark_projections_match_individual_decode_rows_cuda() {
+    let device = Device::cuda(0);
+    let cols = 2048;
+    let rows = 32;
+    for batch in [2, 3, 4, 5, 7, 8] {
+        let input = Tensor::<2>::from_data(
+            TensorData::new(
+                (0..batch * cols)
+                    .map(|i| ((i * 43 % 173) as f32 - 86.) / 107.)
+                    .collect::<Vec<_>>(),
+                [batch, cols],
+            ),
+            &device,
+        );
+        for (format, size, block) in [
+            (0, 4, 1),
+            (8, 34, 32),
+            (12, 144, 256),
+            (14, 210, 256),
+            (30, 2, 1),
+        ] {
+            let len = rows * cols / block * size;
+            let raw = if format == 30 {
+                (0..rows * cols)
+                    .flat_map(|i| {
+                        half::bf16::from_f32(((i * 53 % 139) as f32 - 69.) / 71.).to_le_bytes()
+                    })
+                    .collect::<Vec<_>>()
+            } else if format == 0 {
+                (0..rows * cols)
+                    .flat_map(|i| (((i * 53 % 139) as f32 - 69.) / 71.).to_le_bytes())
+                    .collect::<Vec<_>>()
+            } else {
+                let fixture = new_quant_fixture(format, size);
+                let mut raw = fixture.repeat(len.div_ceil(fixture.len()));
+                raw.truncate(len);
+                if format == 12 {
+                    for block in raw.chunks_exact_mut(size) {
+                        block[2..4].copy_from_slice(&half::f16::from_f32(0.125).to_le_bytes());
+                    }
+                }
+                raw
+            };
+            let mut weight =
+                PackedWeight::from_gguf(&raw, Shape::new([rows, cols]), format, &device)
+                    .unwrap()
+                    .with_typed_kernels(TensorCoreMode::QuantizedPrefill);
+            let single = (0..batch)
+                .map(|i| weight.matmul(input.clone().slice([i..i + 1, 0..cols]), 0))
+                .collect();
+            let expected = Tensor::cat(single, 0).into_data();
+            if format == 30 {
+                // BF16 is a draft projection, independent of target eligibility.
+                weight = weight.with_typed_kernels(TensorCoreMode::Off);
+            } else {
+                weight.use_decode_matvec().unwrap();
+            }
+            let actual = weight.matmul(input.clone(), 0).into_data();
+            assert_eq!(
+                actual.as_bytes(),
+                expected.as_bytes(),
+                "format {format}, batch {batch}"
+            );
+        }
+    }
+}
+
+#[cfg(feature = "cuda")]
+#[test]
+#[ignore = "requires CUDA"]
+fn dspark_grouped_qkv_matches_separate_projections_cuda() {
+    let device = Device::cuda(0);
+    let cols = 512usize;
+    let project = |rows: usize, format: u32, aligned: bool| {
+        let size = if format == 12 { 144 } else { 210 };
+        let shape = Shape::new([rows, cols]);
+        let mut bytes = new_quant_fixture(format, size);
+        bytes.truncate(rows * 2 * size);
+        for block in bytes.chunks_exact_mut(size) {
+            let offset = if format == 12 { 0 } else { 208 };
+            block[offset..offset + 2].copy_from_slice(&half::f16::from_f32(0.001).to_le_bytes());
+            if format == 12 {
+                block[2..4].copy_from_slice(&half::f16::from_f32(0.002).to_le_bytes());
+            }
+        }
+        let n = bytes.len();
+        let desc = WeightDesc::new(n, &shape, format).unwrap();
+        let mut p = PackedLinear::new(cols, rows);
+        p.load(
+            PackedWeight::from_mapping(&bytes.into(), 0..n, desc, &device, aligned)
+                .unwrap()
+                .with_typed_kernels(TensorCoreMode::Off),
+        );
+        p
+    };
+    // The matrices start on different planes inside a workgroup. The
+    // final group also contains a plane beyond the end of the value rows.
+    let q = project(13, 12, false);
+    let k = project(5, 12, false);
+    for v in [
+        project(5, 12, false),
+        project(5, 14, false),
+        project(5, 14, true),
+    ] {
+        for tokens in [1, 2, 4, 8, 9] {
+            let x = Tensor::<3>::from_data(
+                TensorData::new(
+                    (0..tokens * cols)
+                        .map(|i| ((i * 43 % 173) as f32 - 86.) / 107.)
+                        .collect::<Vec<_>>(),
+                    [1, tokens, cols],
+                ),
+                &device,
+            );
+            let layers = [&q, &k, &v];
+            let actual = PackedLinear::forward_shared(layers, x.clone());
+            for (out, proj) in actual.into_iter().zip(layers) {
+                assert_eq!(
+                    out.into_data().as_bytes(),
+                    proj.forward(x.clone()).into_data().as_bytes()
+                );
+            }
+        }
+    }
+}
+
+#[cfg(feature = "cuda")]
+#[test]
+#[ignore = "requires CUDA"]
+fn dspark_routed_mlp_matches_individual_decode_rows_cuda() {
+    let device = Device::cuda(0);
+    let width = 256;
+    let weight = |format, size| {
+        let mut raw = new_quant_fixture(format, size);
+        for block in raw.chunks_exact_mut(size) {
+            let offset = if format == 14 { 208 } else { 0 };
+            block[offset..offset + 2].copy_from_slice(&half::f16::from_f32(0.001).to_le_bytes());
+            if format == 12 {
+                block[2..4].copy_from_slice(&half::f16::from_f32(0.002).to_le_bytes());
+            }
+        }
+        PackedWeight::from_gguf(&raw, Shape::new([2, width, width]), format, &device)
+            .unwrap()
+            .with_typed_kernels(TensorCoreMode::Off)
+    };
+    let gate = weight(12, 144);
+    let down = weight(14, 210);
+    for batch in [2, 4, 8] {
+        let x = Tensor::<2>::from_data(
+            TensorData::new(
+                (0..batch * width)
+                    .map(|i| ((i * 43 % 173) as f32 - 86.) / 107.)
+                    .collect::<Vec<_>>(),
+                [batch, width],
+            ),
+            &device,
+        );
+        let ids = Tensor::<2, Int>::from_data(
+            TensorData::new([1i32, 0, 0, 1].repeat(batch / 2), [batch, 2]),
+            &device,
+        );
+        let expected = Tensor::cat(
+            (0..batch)
+                .map(|i| {
+                    gate.routed_mlp(
+                        &gate,
+                        &down,
+                        x.clone().slice([i..i + 1, 0..width]),
+                        ids.clone().slice([i..i + 1, 0..2]),
+                    )
+                })
+                .collect(),
+            0,
+        );
+        let actual = gate.routed_mlp(&gate, &down, x, ids);
+        assert_eq!(
+            actual.into_data().as_bytes(),
+            expected.into_data().as_bytes()
+        );
+    }
+}
+
+#[cfg(feature = "cuda")]
+#[test]
+#[ignore = "requires CUDA"]
+fn dspark_fused_gate_up_matches_generic_routes_cuda() {
+    let device = Device::cuda(0);
+    let (rows, columns) = (97usize, 512usize);
+    let weight = |seed: usize| {
+        let mut raw = new_quant_fixture(12, 144).repeat(4);
+        raw.truncate(8 * rows * (columns / 256) * 144);
+        for (i, block) in raw.chunks_exact_mut(144).enumerate() {
+            let scale = (1 + (i + seed) % 13) as f32 / 131071.;
+            block[..2].copy_from_slice(&half::f16::from_f32(scale).to_le_bytes());
+            block[2..4].copy_from_slice(&half::f16::from_f32(0.001).to_le_bytes());
+        }
+        PackedWeight::from_gguf(&raw, Shape::new([8, rows, columns]), 12, &device)
+            .unwrap()
+            .with_typed_kernels(TensorCoreMode::Off)
+    };
+    let (gate, up) = (weight(0), weight(7));
+    for batch in [1, 2, 4, 8] {
+        let input = Tensor::<2>::from_data(
+            TensorData::new(
+                (0..batch * columns)
+                    .map(|i| ((i * 43 % 173) as f32 - 86.) / 107.)
+                    .collect::<Vec<_>>(),
+                [batch, columns],
+            ),
+            &device,
+        );
+        let project = |routes| gate.routed_swiglu(&up, input.clone(), routes);
+        // Include disjoint lists, partial overlap at different ranks, full
+        // overlap in reverse order, and duplicates on either side of a pair.
+        for pair in [
+            [0i32, 1, 2, 3, 0, 1, 2, 3, 4, 5, 6, 7, 4, 5, 6, 7],
+            [0, 1, 2, 3, 4, 5, 6, 7, 7, 6, 5, 4, 3, 2, 1, 0],
+            [1, 1, 7, 2, 4, 3, 0, 6, 2, 2, 0, 3, 5, 4, 1, 7],
+            [7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7],
+        ] {
+            let routes = (0..batch * 8)
+                .map(|i| (pair[i % 16] + (i / 16) as i32) % 8)
+                .collect::<Vec<_>>();
+            let ids = Tensor::<2, Int>::from_data(TensorData::new(routes, [batch, 8]), &device);
+            // Two four-route launches use the original matvec on the same input.
+            let expected = Tensor::cat(
+                vec![
+                    project(ids.clone().slice([0..batch, 0..4])),
+                    project(ids.clone().slice([0..batch, 4..8])),
+                ],
+                1,
+            );
+            let actual = project(ids);
+            assert_eq!(
+                actual.into_data().as_bytes(),
+                expected.into_data().as_bytes()
+            );
+        }
+        let bad = Tensor::<2, Int>::from_data(
+            TensorData::new([0i32, -1, 2, 3, 4, 5, 8, 7].repeat(batch), [batch, 8]),
+            &device,
+        );
+        for (i, row) in floats(project(bad).into_data())
+            .chunks_exact(rows)
+            .enumerate()
+        {
+            assert!(row.iter().all(|v| v.is_nan() == matches!(i % 8, 1 | 6)));
+        }
+    }
+}
+
+#[cfg(feature = "cuda")]
+#[test]
+#[ignore = "requires CUDA"]
+fn dspark_routed_down_matches_serial_with_repeated_experts_cuda() {
+    let device = Device::cuda(0);
+    // Three stripes, a non-power-of-two route count, and a partial stripe
+    // fallback. Each route has distinct activations even for repeated IDs.
+    let ids =
+        Tensor::<2, Int>::from_data(TensorData::new(vec![0i32, 2, 1, 1, 0, 2], [2, 3]), &device);
+    let input = Tensor::<2>::from_data(
+        TensorData::new(
+            (0..6 * 768)
+                .map(|i| ((i * 43 % 173) as f32 - 86.) / 107.)
+                .collect::<Vec<_>>(),
+            [6, 768],
+        ),
+        &device,
+    );
+    for (format, size) in [(12, 144), (14, 210)] {
+        for rows in [192usize, 194] {
+            let len = 3 * rows * 3 * size;
+            let mut raw = new_quant_fixture(format, size).repeat(4);
+            raw.truncate(len);
+            for block in raw.chunks_exact_mut(size) {
+                let offset = if format == 14 { 208 } else { 0 };
+                block[offset..offset + 2]
+                    .copy_from_slice(&half::f16::from_f32(0.001).to_le_bytes());
+                if format == 12 {
+                    block[2..4].copy_from_slice(&half::f16::from_f32(0.002).to_le_bytes());
+                }
+            }
+            let down = PackedWeight::from_gguf(&raw, Shape::new([3, rows, 768]), format, &device)
+                .unwrap()
+                .with_typed_kernels(TensorCoreMode::Off);
+            let expected = Tensor::cat(
+                (0..2)
+                    .map(|i| {
+                        down.routed_matmul(
+                            input.clone().slice([i * 3..i * 3 + 3, 0..768]),
+                            ids.clone().slice([i..i + 1, 0..3]),
+                            true,
+                        )
+                    })
+                    .collect(),
+                0,
+            );
+            let actual = down.routed_matmul(input.clone(), ids.clone(), true);
+            assert_eq!(
+                actual.into_data().as_bytes(),
+                expected.into_data().as_bytes()
+            );
+        }
+    }
+}
+
+#[cfg(feature = "cuda")]
+#[test]
+#[ignore = "requires CUDA"]
+fn dspark_fused_down_matches_separate_ordered_reduction_cuda() {
+    let device = Device::cuda(0);
+    let weight = |format, size, rows, cols, align| {
+        let shape = Shape::new([8, rows, cols]);
+        let n = 8 * rows * cols / 256;
+        let mut raw = new_quant_fixture(format, size).repeat(n.div_ceil(512));
+        raw.truncate(n * size);
+        for (i, block) in raw.chunks_exact_mut(size).enumerate() {
+            let offset = if format == 14 { 208 } else { 0 };
+            let scale = (1 + i % 13) as f32 / 131071.;
+            block[offset..offset + 2].copy_from_slice(&half::f16::from_f32(scale).to_le_bytes());
+            if format == 12 {
+                block[2..4].copy_from_slice(&half::f16::from_f32(0.002).to_le_bytes());
+            }
+        }
+        let desc = WeightDesc::new(raw.len(), &shape, format).unwrap();
+        PackedWeight::from_mapping(&raw.into(), 0..n * size, desc, &device, align)
+            .unwrap()
+            .with_typed_kernels(TensorCoreMode::Off)
+    };
+    let gate = weight(12, 144, 768, 256, false);
+    for down in [
+        weight(12, 144, 256, 768, false),
+        weight(14, 210, 256, 768, false),
+        weight(14, 210, 256, 768, true),
+    ] {
+        for batch in [1usize, 2, 4, 8] {
+            assert!(down.supports_fused_down(batch, 8));
+            let values = |cols| {
+                Tensor::<2>::from_data(
+                    TensorData::new(
+                        (0..batch * cols)
+                            .map(|i| ((i * 43 % 173) as f32 - 86.) / 107.)
+                            .collect::<Vec<_>>(),
+                        [batch, cols],
+                    ),
+                    &device,
+                )
+            };
+            let input = values(256);
+            let weights = values(8);
+            let ids = Tensor::<2, Int>::from_data(
+                TensorData::new([7i32, 0, 3, 1, 4, 2, 7, 6].repeat(batch), [batch, 8]),
+                &device,
+            );
+            let separate = gate.routed_mlp(&gate, &down, input.clone(), ids.clone());
+            let expected = crate::kernel::combine_expert_outputs(separate, weights.clone(), true);
+            let actual = gate.weighted_routed_mlp(&gate, &down, input, ids, weights, true);
+            assert_eq!(
+                actual.into_data().as_bytes(),
+                expected.into_data().as_bytes()
+            );
+        }
+        let ids = Tensor::<2, Int>::from_data(
+            TensorData::new(vec![0i32, 1, 2, -1, 4, 5, 8, 7], [1, 8]),
+            &device,
+        );
+        let out = gate.weighted_routed_mlp(
+            &gate,
+            &down,
+            Tensor::ones([1, 256], &device),
+            ids,
+            Tensor::ones([1, 8], &device),
+            true,
+        );
+        assert!(floats(out.into_data()).iter().all(|v| v.is_nan()));
+    }
+}
+
+#[cfg(feature = "cuda")]
+#[test]
 #[ignore = "requires FP8 tensor cores"]
 fn fp8_prefill_shared_projections_match_separate_and_preserve_decode_cuda() {
     const COLUMNS: usize = 256;
@@ -80,7 +461,8 @@ fn fp8_prefill_shared_projections_match_separate_and_preserve_decode_cuda() {
     };
     let projections = [17, 64, 65].map(|rows| load(rows, TensorCoreMode::Fp8Prefill));
     let reference = [17, 64, 65].map(|rows| load(rows, TensorCoreMode::QuantizedPrefill));
-    for tokens in [1usize, 63, 64, 65] {
+    let mut full = Vec::new();
+    for tokens in [1usize, 63, 64, 65, 1024, 1025] {
         let values = (0..tokens * COLUMNS)
             .map(|i| ((i * 13 % 97) as f32 - 48.0) / 47.0)
             .collect::<Vec<_>>();
@@ -103,10 +485,17 @@ fn fp8_prefill_shared_projections_match_separate_and_preserve_decode_cuda() {
         } else {
             &reference
         };
-        for (a, projection) in actual.into_iter().zip(comparison) {
+        for (index, (a, projection)) in actual.into_iter().zip(comparison).enumerate() {
             let a = a.to_data();
             let b = projection.forward(input.clone()).to_data();
             assert_eq!(a.as_bytes(), b.as_bytes(), "token count {tokens}");
+            // A partial last block uses the guarded kernel. Its prefix must
+            // be identical to the wide, fully populated CUDA launch.
+            if tokens == 1024 {
+                full.push(a);
+            } else if tokens == 1025 {
+                assert!(a.as_bytes().starts_with(full[index].as_bytes()));
+            }
         }
     }
 }
@@ -115,8 +504,16 @@ fn fp8_prefill_shared_projections_match_separate_and_preserve_decode_cuda() {
 #[test]
 #[ignore = "requires INT8 tensor cores"]
 fn ordered_expert_intermediate_matches_individual_projections_cuda() {
-    const EXPERTS: usize = 2;
-    const WIDTH: usize = 512;
+    // Eight routes per expert at 128 tokens, crossing from sparse to full
+    // groups at 129. The 768-column case exercises Ada K16 down. The
+    // 1024-column case covers async Q4_K gate/up with partial groups.
+    check_ordered_intermediate::<32, 512>(&[32, 67, 128, 129, 137]);
+    check_ordered_intermediate::<4, 768>(&[128, 129, 137]);
+    check_ordered_intermediate::<4, 1024>(&[127, 128, 129, 137]);
+}
+
+#[cfg(feature = "cuda")]
+fn check_ordered_intermediate<const EXPERTS: usize, const WIDTH: usize>(lengths: &[usize]) {
     let device = Device::cuda(0);
     let DispatchDevice::Cube(cube) = device.as_dispatch() else {
         unreachable!();
@@ -137,7 +534,10 @@ fn ordered_expert_intermediate_matches_individual_projections_cuda() {
     };
     let gate = weight(q4.as_slice(), 12);
     let down = weight(q6.as_slice(), 14);
-    for tokens in [32usize, 67, 137] {
+    // Compare the prefix across the dispatch boundary with skewed
+    // route counts and invalid IDs in the same schedule.
+    let mut prefix = None;
+    for &tokens in lengths {
         let values = (0..tokens * WIDTH)
             .map(|i| ((i * 43 % 173) as f32 - 86.0) / 107.0)
             .collect::<Vec<_>>();
@@ -146,8 +546,10 @@ fn ordered_expert_intermediate_matches_individual_projections_cuda() {
             .map(|i| {
                 if i.is_multiple_of(31) {
                     -1i32
+                } else if i % 2 == 0 {
+                    0
                 } else {
-                    (i % 2) as i32
+                    1 + (i / 2 % (EXPERTS - 1)) as i32
                 }
             })
             .collect::<Vec<_>>();
@@ -155,10 +557,15 @@ fn ordered_expert_intermediate_matches_individual_projections_cuda() {
         let hidden = gate.routed_swiglu(&gate, input.clone(), ids.clone());
         let expected = down.routed_matmul(hidden.reshape([tokens * 2, WIDTH]), ids.clone(), true);
         let actual = gate.routed_mlp(&gate, &down, input, ids);
-        for (a, b) in floats(actual.into_data())
-            .into_iter()
-            .zip(floats(expected.into_data()))
-        {
+        let actual = floats(actual.into_data());
+        if tokens == 128 {
+            prefix = Some(actual.clone());
+        } else if tokens == 129 {
+            for (&a, &b) in actual.iter().zip(prefix.as_ref().unwrap()) {
+                assert!(a == b || (a.is_nan() && b.is_nan()), "{a} != {b}");
+            }
+        }
+        for (a, b) in actual.into_iter().zip(floats(expected.into_data())) {
             assert!(a == b || (a.is_nan() && b.is_nan()), "{a} != {b}");
         }
     }

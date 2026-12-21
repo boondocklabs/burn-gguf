@@ -315,7 +315,7 @@ impl NorthAttention {
             PackedLinear::forward_shared([&self.q_proj, &self.k_proj, &self.v_proj], x);
         if let Some(cache) = past.as_mut() {
             if let Some(positions) = cache.graph_position.clone() {
-                assert_eq!(seq, 1, "graph decode appends one token");
+                assert!(cache.capacity >= cache.graph_keys + seq - 1);
                 if self.use_rope {
                     (q, cache.k, cache.v) = kernels::graph_rotate_and_cache(
                         q,

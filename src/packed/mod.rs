@@ -327,6 +327,21 @@ impl PackedWeight {
         self
     }
 
+    /// Keep short verification batches on the exact single-token dot product.
+    pub(crate) fn use_decode_matvec(&mut self) -> Option<()> {
+        let format = self.desc.format.id();
+        if !self.typed_kernels
+            || self.q8_activations
+            || self.tensor_cores.precision(1) != PackedMatmulPrecision::F32
+            || !(typed::supports_block_matvec(format) || matches!(format, 0 | 8))
+        {
+            return None;
+        }
+        self.tensor_cores = TensorCoreMode::Off;
+        self.prefill_fp8 = None;
+        Some(())
+    }
+
     pub(crate) fn with_typed_kernels(mut self, tensor_cores: TensorCoreMode) -> Self {
         self.typed_kernels = typed::supports(self.desc.format.id());
         self.tensor_cores = tensor_cores;
@@ -576,6 +591,68 @@ impl PackedWeight {
             self.desc.rows,
             self.desc.columns,
         ))
+    }
+
+    fn supports_fused_down(&self, tokens: usize, selected: usize) -> bool {
+        let [experts, rows, columns] = self.shape();
+        if selected != 8
+            || selected > experts
+            || !(1..=8).contains(&tokens)
+            || rows < 128
+            || !rows.is_multiple_of(4)
+            || !columns.is_multiple_of(256)
+            || !self.typed_kernels
+            || self.q8_activations
+            || self.is_trainable()
+            || self.tensor_cores.precision(tokens) != PackedMatmulPrecision::F32
+            || !typed::supports_block_matvec(self.desc.format.id())
+        {
+            return false;
+        }
+        let device = self.storage.device();
+        crate::target::Target::of(&device) == crate::target::Target::Cuda
+            && capabilities::client(&device).is_some_and(|client| {
+                capabilities::fixed_plane(&client) == Some(32)
+                    && capabilities::workgroup(&client, 64, 32)
+            })
+    }
+
+    /// Fuse the down projection only where the existing reduction is ordered.
+    pub(crate) fn weighted_routed_mlp(
+        &self,
+        up: &Self,
+        down: &Self,
+        x: Tensor<2>,
+        ids: Tensor<2, Int>,
+        weights: Tensor<2>,
+        decode: bool,
+    ) -> Tensor<2> {
+        let [tokens, selected] = ids.dims();
+        let [experts, rows, columns] = down.shape();
+        assert_eq!(weights.dims(), [tokens, selected]);
+        if (decode || tokens == 1)
+            && down.supports_fused_down(tokens, selected)
+            && weights.dtype() == DType::F32
+            && !weights.is_autodiff()
+            && !x.is_autodiff()
+        {
+            assert_eq!(self.desc.rows, columns);
+            assert_eq!(x.device(), down.storage.device());
+            assert_eq!(x.device(), weights.device());
+            let hidden = self.routed_swiglu(up, x, ids.clone());
+            return Tensor::from_dispatch(Dispatch::gguf_routed_down(
+                hidden.into_dispatch(),
+                down.storage.clone().into_dispatch(),
+                ids.cast(IntDType::I32).into_dispatch(),
+                weights.into_dispatch(),
+                down.desc.format.id(),
+                rows,
+                columns,
+                experts,
+            ));
+        }
+        let outputs = self.routed_mlp(up, down, x, ids);
+        crate::kernel::combine_expert_outputs(outputs, weights, decode).reshape([tokens, rows])
     }
 
     pub(crate) fn routed_mlp(
@@ -849,6 +926,17 @@ pub trait PackedBackend: burn::backend::Backend {
         expanded: bool,
         #[fusion(scalar = precision as u8)] precision: PackedMatmulPrecision,
     ) -> FloatTensor<Self>;
+    #[fusion(dtype = lhs, shape = Shape::new([ids[0], *rows]))]
+    fn gguf_routed_down(
+        lhs: FloatTensor<Self>,
+        packed: IntTensor<Self>,
+        ids: IntTensor<Self>,
+        weights: FloatTensor<Self>,
+        format: u32,
+        rows: usize,
+        columns: usize,
+        experts: usize,
+    ) -> FloatTensor<Self>;
     #[fusion(dtype = lhs, shape = Shape::new([ids[0], ids[1], *rows]))]
     fn gguf_typed_routed_swiglu(
         lhs: FloatTensor<Self>,
@@ -1038,6 +1126,27 @@ impl PackedBackend for CubeBackend {
             }),
         )
     }
+    fn gguf_routed_down(
+        lhs: CubeTensor,
+        packed: CubeTensor,
+        ids: CubeTensor,
+        weights: CubeTensor,
+        format: u32,
+        rows: usize,
+        columns: usize,
+        experts: usize,
+    ) -> CubeTensor {
+        typed::launch_routed_down(
+            into_contiguous(lhs),
+            into_contiguous(packed),
+            into_contiguous(ids),
+            into_contiguous(weights),
+            format,
+            rows,
+            columns,
+            experts,
+        )
+    }
     fn gguf_typed_routed_swiglu(
         lhs: CubeTensor,
         gate: CubeTensor,
@@ -1084,7 +1193,7 @@ impl PackedBackend for CubeBackend {
         assert_eq!(ids.dtype, DType::I32);
         let ids = into_contiguous(ids);
         lhs.assert_is_on_same_device(&ids);
-        let schedule = typed::prepare_routes(&ids, experts);
+        let schedule = typed::prepare_routes(&ids, experts, precision);
         let ordered_intermediate = precision == PackedMatmulPrecision::Q8
             && schedule.is_some()
             && typed::can_order_routed_mlp(

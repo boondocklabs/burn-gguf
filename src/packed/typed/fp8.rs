@@ -107,6 +107,14 @@ fn output(lhs: &CubeTensor, tokens: usize, rows: usize) -> CubeTensor {
     )
 }
 
+// Full CUDA chunks have enough token tiles to double the output rows
+// per warp. Halve the K stage so shared memory per block stays constant.
+fn wide_tile(lhs: &CubeTensor, tokens: usize) -> bool {
+    tokens >= 1024
+        && tokens.is_multiple_of(BLOCK_TOKENS)
+        && crate::target::Target::cube(&lhs.device) == crate::target::Target::Cuda
+}
+
 pub(in crate::packed) fn matmul_group(
     lhs: CubeTensor,
     lhs_scales: CubeTensor,
@@ -115,6 +123,8 @@ pub(in crate::packed) fn matmul_group(
     include_third: bool,
 ) -> [CubeTensor; 3] {
     let tokens = lhs.meta.shape()[0];
+    let wide = wide_tile(&lhs, tokens);
+    let factor = if wide { 2 } else { 1 };
     let columns = lhs.meta.shape()[1] * 4;
     let [first_rows, second_rows, third_rows] = weights.each_ref().map(|rhs| rhs.meta.shape()[0]);
     let rows = [
@@ -140,7 +150,7 @@ pub(in crate::packed) fn matmul_group(
     };
     let row_tiles = rows
         .into_iter()
-        .map(|n| n.div_ceil(BLOCK_ROWS))
+        .map(|n| n.div_ceil(BLOCK_ROWS * factor))
         .sum::<usize>();
     unsafe {
         matmul_fp8_group::launch_unchecked::<e4m3>(
@@ -158,9 +168,10 @@ pub(in crate::packed) fn matmul_group(
             columns,
             ROW_WARPS,
             TOKEN_WARPS,
-            ROW_TILES,
+            ROW_TILES * factor,
             TOKEN_TILES,
-            STAGE_STEPS,
+            STAGE_STEPS / factor,
+            wide,
         );
     }
     [first, second, third]
@@ -173,13 +184,15 @@ pub(in crate::packed) fn matmul(
     rhs_scales: CubeTensor,
 ) -> CubeTensor {
     let tokens = lhs.meta.shape()[0];
+    let wide = wide_tile(&lhs, tokens);
+    let factor = if wide { 2 } else { 1 };
     let columns = lhs.meta.shape()[1] * 4;
     let rows = rhs.meta.shape()[0];
     let out = output(&lhs, tokens, rows);
     unsafe {
         matmul_fp8_prefill::launch_unchecked::<e4m3>(
             &out.client,
-            grid(rows.div_ceil(BLOCK_ROWS) * tokens.div_ceil(BLOCK_TOKENS)),
+            grid(rows.div_ceil(BLOCK_ROWS * factor) * tokens.div_ceil(BLOCK_TOKENS)),
             CubeDim::new_1d((ROW_WARPS * TOKEN_WARPS * 32) as u32),
             lhs.into_tensor_arg(),
             rhs.into_tensor_arg(),
@@ -190,9 +203,10 @@ pub(in crate::packed) fn matmul(
             columns,
             ROW_WARPS,
             TOKEN_WARPS,
-            ROW_TILES,
+            ROW_TILES * factor,
             TOKEN_TILES,
-            STAGE_STEPS,
+            STAGE_STEPS / factor,
+            wide,
         );
     }
     out

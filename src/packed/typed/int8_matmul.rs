@@ -19,13 +19,11 @@ const ASYNC_STAGED_K_BLOCKS: usize = 1;
 // Reuse the weight stage across every token tile in a routed group.
 const ROUTED_ROW_WARPS: usize = 2;
 const ROUTED_TOKEN_WARPS: usize = 1;
-const ROUTED_TOKEN_TILES_PER_WARP: usize =
-    ROUTES_PER_GROUP / (ROUTED_TOKEN_WARPS * kernels::TOKENS);
 const DENSE_ROW_WARPS: usize = 1;
 const DENSE_TOKEN_WARPS: usize = ROUTES_PER_GROUP / (kernels::TOKENS * TOKEN_TILES_PER_WARP);
 const STAGED_ACTIVATION_ROW_WARPS: usize = 4;
 const ORDERED_DOWN_ROW_WARPS: usize = 8;
-const LONG_PREFILL_TOKENS: usize = 4 * ROUTES_PER_GROUP;
+pub(super) const LONG_PREFILL_TOKENS: usize = 4 * ROUTES_PER_GROUP;
 
 pub(in crate::packed) fn supports_format(format: u32) -> bool {
     matches!(format, 12 | 14 | Q6_K_PAIR_ALIGNED_ID)
@@ -188,7 +186,7 @@ fn launch<Q: Int8MmaFormat>(
         _ => input.meta.shape()[0],
     };
     let padded = pad_activations(tokens);
-    let (up, schedule, groups, experts, divisor) = match operation {
+    let (up, schedule, groups, experts, divisor, routes_per_group) = match operation {
         Operation::Matmul {
             plane: 32,
             expert: 0,
@@ -199,6 +197,7 @@ fn launch<Q: Int8MmaFormat>(
             input.meta.shape()[0].div_ceil(ROUTES_PER_GROUP),
             0,
             1,
+            ROUTES_PER_GROUP,
         ),
         Operation::Routed {
             ids,
@@ -209,7 +208,10 @@ fn launch<Q: Int8MmaFormat>(
             schedule,
             ..
         } if ids.meta.shape()[0] > 1 && up.as_ref().is_none_or(word_aligned) => {
-            let Some(schedule) = schedule.clone().or_else(|| prepare_routes(ids, *experts)) else {
+            let Some(schedule) = schedule
+                .clone()
+                .or_else(|| prepare_routes(ids, *experts, super::PackedMatmulPrecision::Q8))
+            else {
                 return false;
             };
             let divisor = if *expanded { 1 } else { ids.meta.shape()[1] };
@@ -219,6 +221,7 @@ fn launch<Q: Int8MmaFormat>(
                 schedule.groups,
                 *experts,
                 divisor,
+                schedule.routes_per_group,
             )
         }
         _ => return false,
@@ -260,7 +263,7 @@ fn launch<Q: Int8MmaFormat>(
             .is_multiple_of(kernels::STAGE_ALIGNMENT as u64)
         && CopyEngine::AsyncCopy.runs_on(properties).is_ok();
     let tiles_per_warp = if schedule.is_some() {
-        ROUTED_TOKEN_TILES_PER_WARP
+        routes_per_group / (ROUTED_TOKEN_WARPS * kernels::TOKENS)
     } else {
         TOKEN_TILES_PER_WARP
     };
@@ -320,6 +323,7 @@ fn launch<Q: Int8MmaFormat>(
         // The two async buffers use the same tile storage as the synchronous
         // path. Use them for longer batches where there is enough work to overlap.
         if async_copy
+            && routes_per_group == ROUTES_PER_GROUP
             && columns.is_multiple_of(256 * ASYNC_STAGED_K_BLOCKS)
             && 2 * ASYNC_STAGED_K_BLOCKS * bytes_per_k_block + size_of::<u64>() <= shared_limit
         {
@@ -339,6 +343,28 @@ fn launch<Q: Int8MmaFormat>(
         Int8Staging::Direct
     };
     let packed_output = output.dtype == DType::U32;
+    // With at least two groups per expert on average, Ada benefits from
+    // issuing all four token tiles together. Sparse batches keep skipping
+    // empty tiles, since most of their work would otherwise be padding.
+    let compute_padded_tiles = packed_output
+        && matches!(
+            staging,
+            Int8Staging::Weights {
+                asynchronous: true,
+                ..
+            }
+        )
+        && Q::SCALE_GROUP == 32
+        && properties.identity.fingerprint == "ptx_sm89"
+        && tokens.saturating_mul(divisor) >= experts.saturating_mul(2 * ROUTES_PER_GROUP);
+    // Ada supports signed m16n8k16. Keep the standard K32 operand
+    // layout on other backends and for other projection shapes.
+    let narrow = ordered_down
+        && stage_input
+        && columns == 768
+        && routes_per_group == ROUTES_PER_GROUP
+        && Q::SCALE_GROUP == 16
+        && properties.identity.fingerprint == "ptx_sm89";
     unsafe {
         kernels::matmul::launch_unchecked::<Q>(
             &input.client,
@@ -366,6 +392,8 @@ fn launch<Q: Int8MmaFormat>(
                 }
             ),
             packed_output,
+            compute_padded_tiles,
+            narrow,
         );
     }
     true
@@ -500,8 +528,14 @@ mod tests {
             assert_eq!(code, [0x7f7f7f7f, 0]);
         }
         assert!(f32::from_bits(words[16]).is_nan());
-        assert_eq!(&words[17..20], &[0, 1.0f32.to_bits(), (-4064i32) as u32]);
-        assert_eq!(&words[36..40], &[1.0f32.to_bits(), 4064, 0, 0]);
+        assert_eq!(
+            &words[17..20],
+            &[0, 1.0f32.to_bits(), (-4064.0f32).to_bits()]
+        );
+        assert_eq!(
+            &words[36..40],
+            &[1.0f32.to_bits(), 4064.0f32.to_bits(), 0, 0]
+        );
         assert!(words[40..].iter().all(|&word| word == 0));
     }
 

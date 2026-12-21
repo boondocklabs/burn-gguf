@@ -3,7 +3,7 @@ use burn_cubecl::tensor::CubeTensor;
 use cubecl::{CubeDim, client::Client};
 use half::f16;
 
-use super::{THREADS, grid};
+use super::{PackedMatmulPrecision, THREADS, grid};
 use crate::{
     kernel::{
         self, DenseActivations, TENSOR_CORE_ROWS, TENSOR_CORE_TOKENS, TensorCoreConfig,
@@ -111,17 +111,31 @@ pub(super) fn matmul<Q: QuantFormat>(
 pub(in crate::packed) struct ExpertSchedule {
     pub(super) entries: CubeTensor,
     pub(super) groups: usize,
+    pub(super) routes_per_group: usize,
 }
 
 pub(in crate::packed) fn prepare_routes(
     ids: &CubeTensor,
     experts: usize,
+    precision: PackedMatmulPrecision,
 ) -> Option<ExpertSchedule> {
     let routes = ids.meta.num_elements();
     if ids.meta.shape()[0] <= 1 || routes == 0 || routes > (i32::MAX as usize - 1) / 4 {
         return None;
     }
-    let groups = kernel::expert_route_groups(routes, experts, ROUTES_PER_GROUP);
+    // Sparse Q8 prefill spends registers on mostly empty token tiles.
+    // Keep two eight-token tiles per group when the average fits in one.
+    // Hot experts still span multiple groups in the same permutation.
+    let routes_per_group = if precision == PackedMatmulPrecision::Q8
+        && ids.meta.shape()[0] >= super::int8_matmul::LONG_PREFILL_TOKENS
+        && routes <= experts.saturating_mul(TENSOR_CORE_TOKENS)
+        && crate::target::Target::cube(&ids.device) == crate::target::Target::Cuda
+    {
+        2 * TENSOR_CORE_TOKENS
+    } else {
+        ROUTES_PER_GROUP
+    };
+    let groups = kernel::expert_route_groups(routes, experts, routes_per_group);
     let scratch = |len| {
         CubeTensor::new_contiguous(
             ids.client.clone(),
@@ -143,7 +157,7 @@ pub(in crate::packed) fn prepare_routes(
                 ids.clone().into_tensor_arg(),
                 entries.clone().into_tensor_arg(),
                 experts,
-                ROUTES_PER_GROUP,
+                routes_per_group,
                 ids.client.properties().hardware.plane_size_min as usize,
             );
         } else {
@@ -155,11 +169,15 @@ pub(in crate::packed) fn prepare_routes(
                 scratch(experts + 1).into_tensor_arg(),
                 entries.clone().into_tensor_arg(),
                 experts,
-                ROUTES_PER_GROUP,
+                routes_per_group,
             );
         }
     }
-    Some(ExpertSchedule { entries, groups })
+    Some(ExpertSchedule {
+        entries,
+        groups,
+        routes_per_group,
+    })
 }
 
 pub(super) fn routed<Q: QuantFormat>(
@@ -182,7 +200,9 @@ pub(super) fn routed<Q: QuantFormat>(
     };
     let selected = ids.meta.shape()[1];
     let stages = columns.div_ceil(config.k_columns_per_stage());
-    let schedule = schedule.cloned().or_else(|| prepare_routes(ids, experts));
+    let schedule = schedule
+        .cloned()
+        .or_else(|| prepare_routes(ids, experts, PackedMatmulPrecision::F16));
     let grouped = schedule.is_some();
     // Even if all routes selected a single expert, each token group still
     // exposes a full grid of independent output row tiles.

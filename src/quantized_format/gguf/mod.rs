@@ -71,7 +71,7 @@ pub use nvfp4::NVFP4;
 pub use q1::Q1_0;
 pub use q2::{Q2_0, Q2_K};
 pub use q3::Q3_K;
-pub(crate) use q4::InterleavedQ4;
+pub(crate) use q4::{InterleavedQ4, read_pair_aligned as read_q4_k_pair_aligned};
 pub use q4::{Q4_0, Q4_1, Q4_K};
 pub use q5::{Q5_0, Q5_1, Q5_K};
 pub use q6::Q6_K;

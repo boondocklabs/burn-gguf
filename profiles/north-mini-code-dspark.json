@@ -1,0 +1,31 @@
+{
+  "detect": "markov_head.joint_proj.weight",
+  "layout": "identity",
+  "matrix": "Q8_0",
+  "i64_tensors": ["d2t"],
+  "required_shapes": {
+    "d2t": [32000],
+    "norm.weight": [2048],
+    "markov_head.joint_proj.weight": [768, 2560]
+  },
+  "files": {
+    "cohere_dspark.config": "config.json"
+  },
+  "metadata": {
+    "general.architecture": "cohere_dspark",
+    "general.name": "North Mini Code 1.0 DSpark",
+    "general.repo_url": "https://huggingface.co/CohereLabs/North-Mini-Code-1.0-dspark",
+    "cohere_dspark.block_count": 5,
+    "cohere_dspark.context_length": 65536,
+    "cohere_dspark.embedding_length": 2048,
+    "cohere_dspark.feed_forward_length": 6144,
+    "cohere_dspark.attention.head_count": 16,
+    "cohere_dspark.attention.head_count_kv": 8,
+    "cohere_dspark.attention.sliding_window": 4096,
+    "cohere_dspark.rope.freq_base": 50000.0,
+    "cohere_dspark.attention.layer_norm_rms_epsilon": 0.00001,
+    "cohere_dspark.block_size": 7,
+    "cohere_dspark.draft_vocab_size": 32000,
+    "cohere_dspark.markov_rank": 256
+  }
+}

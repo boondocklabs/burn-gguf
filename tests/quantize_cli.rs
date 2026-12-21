@@ -240,3 +240,61 @@ fn nano_profiles_and_single_file_conversion() -> anyhow::Result<()> {
     assert!(!bad.exists());
     Ok(())
 }
+
+#[test]
+fn dspark_preserves_token_offsets_and_config() -> anyhow::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let root = dir.path();
+    let config = r#"{"model_type":"cohere_dspark","target_layer_ids":[2,13,24,35,46]}"#;
+    fs::write(root.join("config.json"), config)?;
+    let offsets = [1i64, -1]
+        .into_iter()
+        .flat_map(i64::to_le_bytes)
+        .collect::<Vec<_>>()
+        .repeat(16000);
+    let norm = half::bf16::ONE.to_le_bytes().repeat(2048);
+    let matrix = vec![0; 768 * 2560 * 2];
+    let inputs = [
+        ("d2t", TensorView::new(Dtype::I64, vec![32000], &offsets)?),
+        (
+            "norm.weight",
+            TensorView::new(Dtype::BF16, vec![2048], &norm)?,
+        ),
+        (
+            "markov_head.joint_proj.weight",
+            TensorView::new(Dtype::BF16, vec![768, 2560], &matrix)?,
+        ),
+    ];
+    fs::write(root.join("model.safetensors"), serialize(inputs, None)?)?;
+    let output = root.join("draft.gguf");
+    let run = Command::new(env!("CARGO_BIN_EXE_quantize"))
+        .arg(root)
+        .arg("-o")
+        .arg(&output)
+        .output()?;
+    assert!(
+        run.status.success(),
+        "{}",
+        String::from_utf8_lossy(&run.stderr)
+    );
+    let loader = GgufLoader::open(output.to_str().unwrap())?;
+    assert_eq!(loader.model().model_family(), "cohere_dspark");
+    assert_eq!(
+        loader
+            .model()
+            .metadata()
+            .get("cohere_dspark.config")
+            .and_then(|v| v.as_str()),
+        Some(config)
+    );
+    assert_eq!(loader.tensor_info("d2t")?.kind, GGMLType::I64 as u32);
+    assert_eq!(loader.packed_tensor_bytes("d2t")?, offsets);
+    assert_eq!(
+        loader.tensor_info("norm.weight")?.kind,
+        GGMLType::F32 as u32
+    );
+    let joint = loader.tensor_info("markov_head.joint_proj.weight")?;
+    assert_eq!(joint.kind, GGMLType::Q8_0 as u32);
+    assert_eq!(joint.shape, [2560, 768]);
+    Ok(())
+}

@@ -12,7 +12,9 @@ use burn::{
 pub mod attention;
 pub mod attention_shard;
 pub mod decode;
+pub mod dspark;
 mod lora;
+mod prefill;
 mod routed;
 
 use attention::{AttentionCache, NorthAttention};
@@ -346,12 +348,22 @@ impl NorthMoe {
         let [batch, seq, _] = x.dims();
         let tokens = batch * seq;
         let autodiff = x.is_autodiff();
-        let probabilities = activation::sigmoid(self.router.forward(x))
-            .reshape([tokens, self.router.weight.as_ref().unwrap().desc.rows]);
-        let (mut weights, ids) = if autodiff {
-            probabilities.topk_with_indices(self.top_k, 1)
+        let logits = self.router.forward(x);
+        let experts = self.router.weight.as_ref().unwrap().desc.rows;
+        let (mut weights, ids) = if tokens >= 32
+            && !autodiff
+            && experts <= 128
+            && self.top_k <= 16
+            && crate::target::Target::of(&logits.device()) == crate::target::Target::Cuda
+        {
+            kernels::sigmoid_topk(logits.reshape([tokens, experts]), self.top_k)
         } else {
-            kernels::topk(probabilities, self.top_k)
+            let probabilities = activation::sigmoid(logits).reshape([tokens, experts]);
+            if autodiff {
+                probabilities.topk_with_indices(self.top_k, 1)
+            } else {
+                kernels::topk(probabilities, self.top_k)
+            }
         };
         if self.normalize_weights {
             weights = weights.clone() / weights.sum_dim(1).clamp_min(6.103515625e-5);
@@ -363,6 +375,10 @@ impl NorthMoe {
     }
 
     pub fn forward(&self, x: Tensor<3>) -> Tensor<3> {
+        self.forward_impl(x, false)
+    }
+
+    fn forward_impl(&self, x: Tensor<3>, decode: bool) -> Tensor<3> {
         let [batch, seq, _] = x.dims();
         let tokens = batch * seq;
         let (weights, ids) = self.routes(x.clone());
@@ -370,13 +386,18 @@ impl NorthMoe {
         if x.is_autodiff() {
             return self.forward_tracked(x, weights, ids, batch, seq);
         }
-        let y = self.gate_exps.as_ref().unwrap().routed_mlp(
-            self.up_exps.as_ref().unwrap(),
-            self.down_exps.as_ref().unwrap(),
-            x,
-            ids,
-        );
-        crate::kernel::combine_expert_outputs(y, weights).reshape([batch, seq, self.hidden_size])
+        self.gate_exps
+            .as_ref()
+            .unwrap()
+            .weighted_routed_mlp(
+                self.up_exps.as_ref().unwrap(),
+                self.down_exps.as_ref().unwrap(),
+                x,
+                ids,
+                weights,
+                decode,
+            )
+            .reshape([batch, seq, self.hidden_size])
     }
 
     // The fused routed kernels do not expose input adjoints. During training,
@@ -485,7 +506,11 @@ impl NorthBlock {
         let (x_norm, attn_out) = self.attention_branch(x.clone(), device, position, past, rotary);
         let mlp_out = match (&self.dense, &self.moe) {
             (Some(dense), None) => dense.forward(x_norm),
-            (None, Some(moe)) => moe.forward(x_norm),
+            (None, Some(moe)) => moe.forward_impl(
+                x_norm,
+                past.as_ref()
+                    .is_some_and(|cache| cache.graph_position.is_some()),
+            ),
             _ => unreachable!(),
         };
         x + mlp_out + attn_out
@@ -499,7 +524,7 @@ impl NorthBlock {
         past: &mut Option<AttentionCache>,
         rotary: &mut RotaryCache,
     ) -> (Tensor<3>, Tensor<3>) {
-        let norm = self.input_norm.forward(x);
+        let norm = prefill::input_norm(x, &self.input_norm);
         let attention =
             self.attn
                 .forward_cached_with_rotary(norm.clone(), device, position, past, rotary);
@@ -709,12 +734,23 @@ impl NorthMiniCode {
         device: &Device,
         cache: &mut NorthCache,
     ) -> Tensor<3> {
+        self.prefill_with_taps(input_ids, device, cache, |_, _| {})
+    }
+
+    fn prefill_with_taps(
+        &self,
+        input_ids: Tensor<2, Int>,
+        device: &Device,
+        cache: &mut NorthCache,
+        mut observe: impl FnMut(usize, &Tensor<3>),
+    ) -> Tensor<3> {
         assert_eq!(cache.layers.len(), self.layers.len());
         let seq = input_ids.dims()[1];
         let mut x = self.tok_embeddings.forward(input_ids.without_autodiff());
         let mut rotary = RotaryCache::default();
-        for (layer, past) in self.layers.iter().zip(&mut cache.layers) {
+        for (index, (layer, past)) in self.layers.iter().zip(&mut cache.layers).enumerate() {
             x = layer.forward_cached(x, device, cache.position, past, &mut rotary);
+            observe(index, &x);
         }
         cache.position += seq;
         x

@@ -10,7 +10,7 @@ use burn::{
     tensor::{Device, Int, IntDType, Tensor},
 };
 
-fn graph_bound(position: usize, context_hint: usize) -> usize {
+pub(super) fn graph_bound(position: usize, context_hint: usize) -> usize {
     let end = context_hint.min(position.saturating_add(1024));
     if end > position {
         end
@@ -587,4 +587,89 @@ mod tests {
         assert_eq!(graph.replays + graph.warmup_tokens, steps);
         assert_eq!(graph.steady_replays, graph.replays - graph.captures);
     }
+
+    #[test]
+    #[ignore = "requires native GPU graph replay"]
+    fn north_attention_replay_matches_independent_heads() {
+        use burn::tensor::{FloatDType, TensorData};
+        #[cfg(feature = "cuda")]
+        let device = Device::cuda(0);
+        #[cfg(not(feature = "cuda"))]
+        let device = Device::metal();
+        let data = |len: usize, step: usize| {
+            (0..len)
+                .map(|i| ((i * step % 251) as f32 - 125.) / 64.)
+                .collect::<Vec<_>>()
+        };
+        let q = Tensor::<3>::from_data(TensorData::new(data(4096, 13), [1, 1, 4096]), &device);
+        for (capacity, bound, window, positions) in [
+            (16384usize, 8296usize, 0usize, [8247usize, 8191, 8192, 8295]),
+            (4103, 4096, 4096, [4094, 4095, 4096, 8319]),
+        ] {
+            let cache = |step| {
+                Tensor::<4>::from_data(
+                    TensorData::new(data(4 * capacity * 128, step), [1, 4, capacity, 128]),
+                    &device,
+                )
+                .cast(FloatDType::F16)
+            };
+            let (k, v) = (cache(29), cache(41));
+            let mut token = Tensor::<2, Int>::from_data([[0i32]], &device).cast(IntDType::I32);
+            let mut position =
+                Tensor::<1, Int>::from_data([positions[0] as i32], &device).cast(IntDType::I32);
+            let run = || {
+                attention::graph_attention(
+                    q.clone(),
+                    k.clone(),
+                    v.clone(),
+                    position.clone(),
+                    32,
+                    4,
+                    128,
+                    bound,
+                    window,
+                )
+            };
+            run().to_data();
+            let (graph, output) = crate::model::decoder::capture_step(&device, run).unwrap();
+            for pos in positions {
+                (token, position) = attention::refresh_inputs(token, position, 0, pos);
+                // The input and output buffers live through synchronous readback.
+                unsafe {
+                    Dispatch::graph_replay(device.as_dispatch(), &graph).unwrap();
+                }
+                let actual = output.to_data().try_to_vec::<f32>().unwrap();
+                let count = (pos + 1).min(bound);
+                let expected = attention::gqa(
+                    q.clone(),
+                    k.clone(),
+                    v.clone(),
+                    32,
+                    4,
+                    128,
+                    pos,
+                    pos + 1 - count,
+                    window,
+                    count,
+                )
+                .to_data()
+                .try_to_vec::<f32>()
+                .unwrap();
+                assert_eq!(actual.len(), expected.len());
+                for (a, b) in actual.iter().zip(expected) {
+                    assert!(
+                        (a - b).abs() < 2e-5,
+                        "position {pos}, window {window}: {a} vs {b}"
+                    );
+                }
+            }
+        }
+    }
 }
+
+#[cfg(all(
+    test,
+    feature = "kernel-bench",
+    any(feature = "cuda", all(feature = "metal", target_os = "macos"))
+))]
+mod merge_bench;

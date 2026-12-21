@@ -54,6 +54,8 @@ pub struct Profile {
     #[serde(default)]
     float_suffixes: Vec<String>,
     #[serde(default)]
+    i64_tensors: Vec<String>,
+    #[serde(default)]
     files: BTreeMap<String, String>,
     metadata: BTreeMap<String, Value>,
 }
@@ -62,6 +64,10 @@ impl Profile {
         (
             "north-mini-code",
             include_str!("../../../profiles/north-mini-code.json"),
+        ),
+        (
+            "north-mini-code-dspark",
+            include_str!("../../../profiles/north-mini-code-dspark.json"),
         ),
         (
             "transcribe-2-nano",
@@ -141,6 +147,9 @@ impl Profile {
         self.layout == Layout::North && name.ends_with("_exps.weight")
     }
     pub fn kind(&self, name: &str, shape: &[u64]) -> GGMLType {
+        if self.i64_tensors.iter().any(|key| key == name) {
+            return GGMLType::I64;
+        }
         if self.expert(name) {
             return self.experts.unwrap().kind();
         }
