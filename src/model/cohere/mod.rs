@@ -282,6 +282,13 @@ pub struct NorthMoe {
     gate_exps: Option<PackedWeight>,
     up_exps: Option<PackedWeight>,
     down_exps: Option<PackedWeight>,
+    // Separate gradient leaves during training, contiguous routed banks in a decoder.
+    expert_lora: Vec<crate::model::training::Lora>,
+    bank: Option<crate::model::training::Lora>,
+    #[module(skip)]
+    routes_seen: std::sync::Arc<std::sync::Mutex<Vec<usize>>>,
+    #[module(skip)]
+    updated: Vec<bool>,
 
     hidden_size: usize,
     intermediate_size: usize,
@@ -300,6 +307,10 @@ impl NorthMoe {
             gate_exps: None,
             up_exps: None,
             down_exps: None,
+            expert_lora: Vec::new(),
+            bank: None,
+            routes_seen: Default::default(),
+            updated: Vec::new(),
 
             hidden_size: cfg.hidden_size,
             intermediate_size: cfg.intermediate_size,
@@ -383,8 +394,32 @@ impl NorthMoe {
         let tokens = batch * seq;
         let (weights, ids) = self.routes(x.clone());
         let x = x.reshape([tokens, self.hidden_size]);
-        if x.is_autodiff() {
+        if x.is_autodiff() || !self.expert_lora.is_empty() {
             return self.forward_tracked(x, weights, ids, batch, seq);
+        }
+        if let Some(bank) = &self.bank {
+            let rows = tokens * self.top_k;
+            let hidden = self
+                .gate_exps
+                .as_ref()
+                .unwrap()
+                .routed_swiglu(self.up_exps.as_ref().unwrap(), x, ids.clone())
+                .reshape([rows, self.intermediate_size]);
+            let reduced = bank
+                .a
+                .routed_matmul(hidden.clone(), ids.clone(), true)
+                .reshape([rows, bank.a.desc.rows]);
+            let delta = bank.b.routed_matmul(reduced, ids.clone(), true);
+            let base = self
+                .down_exps
+                .as_ref()
+                .unwrap()
+                .routed_matmul(hidden, ids, true);
+            return crate::kernel::combine_expert_outputs(base + delta, weights, decode).reshape([
+                batch,
+                seq,
+                self.hidden_size,
+            ]);
         }
         self.gate_exps
             .as_ref()
@@ -426,6 +461,9 @@ impl NorthMoe {
             by_expert[expert].push(route);
         }
         let device = x.device();
+        if !self.expert_lora.is_empty() {
+            *self.routes_seen.lock().unwrap() = by_expert.iter().map(Vec::len).collect();
+        }
         let flat_weights = weights.reshape([routes, 1]);
         let mut grouped = Vec::new();
         let mut inverse = vec![0i32; routes];
@@ -453,7 +491,11 @@ impl NorthMoe {
             let input = x.clone().select(0, token_ids);
             let hidden =
                 activation::silu(gate.matmul(input.clone(), expert)) * up.matmul(input, expert);
-            let output = down.matmul(hidden, expert) * flat_weights.clone().select(0, route_index);
+            let mut output = down.matmul(hidden.clone(), expert);
+            if let Some(lora) = self.expert_lora.get(expert) {
+                output = output + lora.b.matmul(lora.a.matmul(hidden, 0), 0);
+            }
+            let output = output * flat_weights.clone().select(0, route_index);
             for &route in route_ids {
                 inverse[route] = position as i32;
                 position += 1;

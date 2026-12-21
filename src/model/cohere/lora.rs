@@ -15,12 +15,101 @@ use burn::{
 use std::{collections::BTreeMap, path::Path};
 
 impl NorthMiniCode {
+    /// Add rank-four residuals to the routed down projections of the final MoE blocks.
+    pub fn configure_hybrid(&mut self, config: LoraConfig, blocks: usize) -> Result<()> {
+        ensure!(
+            blocks > 0 && blocks <= self.layers.len(),
+            "invalid expert tail length"
+        );
+        let first = self.layers.len() - blocks;
+        ensure!(
+            self.layers[first..]
+                .iter()
+                .all(|b| b.moe.as_ref().is_some_and(|m| m.down_exps.is_some())),
+            "expected loaded MoE tail"
+        );
+        let mut seed = config.seed ^ 0x813dba17;
+        self.configure_lora(config)?;
+        let device = self.training_device();
+        for block in &mut self.layers[first..] {
+            block.attn.reference = true;
+            block.attn.kv_cache_f16 = false;
+            let m = block.moe.as_mut().unwrap();
+            let count = m.down_exps.as_ref().unwrap().desc.experts;
+            m.expert_lora = (0..count)
+                .map(|_| Lora::new(m.intermediate_size, m.hidden_size, 4, &mut seed, &device))
+                .collect::<Result<_>>()?;
+            m.routes_seen = std::sync::Arc::new(std::sync::Mutex::new(vec![0; count]));
+            m.updated = vec![false; count];
+        }
+        Ok(())
+    }
+
+    /// Layer, route counts from the last training forward, and changed experts from SGD.
+    pub fn expert_activity(&self) -> Vec<(usize, Vec<usize>, Vec<bool>)> {
+        self.layers
+            .iter()
+            .enumerate()
+            .filter_map(|(i, b)| {
+                let m = b.moe.as_ref()?;
+                (!m.expert_lora.is_empty())
+                    .then(|| (i, m.routes_seen.lock().unwrap().clone(), m.updated.clone()))
+            })
+            .collect()
+    }
+
+    pub fn hybrid_checkpoint(path: &Path) -> Result<bool> {
+        let loader = crate::GgufLoader::open(path.to_str().context("invalid path")?)?;
+        Ok(loader
+            .model()
+            .metadata()
+            .get("general.architecture")
+            .and_then(|v| v.as_str())
+            == Some("cohere2moe_hybrid_lora"))
+    }
+    fn adapter_arch(&self) -> &'static str {
+        if self
+            .layers
+            .iter()
+            .any(|b| b.moe.as_ref().is_some_and(|m| !m.expert_lora.is_empty()))
+        {
+            "cohere2moe_hybrid_lora"
+        } else {
+            "cohere2moe_lora"
+        }
+    }
+
     /// Share the resident North weights and any loaded LoRA factors with a
     /// cached decoder, without retaining the trainable gradient leaves.
     /// Recreate this view after replacing or updating adapter weights.
     pub fn inference_copy(&self) -> Self {
+        self.try_inference_copy().expect("pack North decoder")
+    }
+    fn try_inference_copy(&self) -> Result<Self> {
         let mut copy = self.valid();
         for block in &mut copy.layers {
+            if let Some(m) = &mut block.moe
+                && !m.expert_lora.is_empty()
+            {
+                let pack = |factor: fn(&Lora) -> &PackedWeight| -> Result<PackedWeight> {
+                    let [_, rows, cols] = factor(&m.expert_lora[0]).shape();
+                    let mut bytes = Vec::with_capacity(m.expert_lora.len() * rows * cols * 4);
+                    for l in &m.expert_lora {
+                        bytes.extend(factor(l).gguf_bytes()?);
+                    }
+                    Ok(PackedWeight::from_gguf(
+                        &bytes,
+                        burn::tensor::Shape::new([m.expert_lora.len(), rows, cols]),
+                        0,
+                        &self.training_device().without_autodiff(),
+                    )?)
+                };
+                m.bank = Some(Lora {
+                    a: pack(|l| &l.a)?,
+                    b: pack(|l| &l.b)?,
+                });
+                m.expert_lora.clear();
+            }
             for adapter in [&mut block.attn.q_lora, &mut block.attn.v_lora]
                 .into_iter()
                 .flatten()
@@ -29,7 +118,7 @@ impl NorthMiniCode {
                 adapter.b = adapter.b.inference_view();
             }
         }
-        copy
+        Ok(copy)
     }
 
     /// Build a detached decoder using the original base model's attention and KV
@@ -40,9 +129,12 @@ impl NorthMiniCode {
                 && self.training_device() == base.training_device(),
             "incompatible North decoder base"
         );
-        let mut copy = self.inference_copy();
+        let mut copy = self.try_inference_copy()?;
         for (layer, original) in copy.layers.iter_mut().zip(&base.layers) {
-            if layer.attn.q_lora.is_some() || layer.attn.v_lora.is_some() {
+            if layer.moe.as_ref().is_some_and(|m| m.bank.is_some())
+                || layer.attn.q_lora.is_some()
+                || layer.attn.v_lora.is_some()
+            {
                 layer.attn.reference = original.attn.reference;
                 layer.attn.kv_cache_f16 = original.attn.kv_cache_f16;
             }
@@ -53,6 +145,12 @@ impl NorthMiniCode {
     fn adapter_weights(&self) -> Vec<(String, PackedWeight)> {
         let mut weights = Vec::new();
         for (i, block) in self.layers.iter().enumerate() {
+            if let Some(m) = &block.moe {
+                for (e, l) in m.expert_lora.iter().enumerate() {
+                    weights.push((format!("blk.{i}.ffn_down_exps.{e}.lora_a"), l.a.clone()));
+                    weights.push((format!("blk.{i}.ffn_down_exps.{e}.lora_b"), l.b.clone()));
+                }
+            }
             for (name, adapter) in [
                 ("attn_q", &block.attn.q_lora),
                 ("attn_v", &block.attn.v_lora),
@@ -68,6 +166,16 @@ impl NorthMiniCode {
 
     fn replace_adapters(&mut self, mut weights: BTreeMap<String, PackedWeight>) -> Result<()> {
         for (i, block) in self.layers.iter_mut().enumerate() {
+            if let Some(m) = &mut block.moe {
+                for (e, l) in m.expert_lora.iter_mut().enumerate() {
+                    l.a = weights
+                        .remove(&format!("blk.{i}.ffn_down_exps.{e}.lora_a"))
+                        .context("missing expert A")?;
+                    l.b = weights
+                        .remove(&format!("blk.{i}.ffn_down_exps.{e}.lora_b"))
+                        .context("missing expert B")?;
+                }
+            }
             for (name, adapter) in [
                 ("attn_q", &mut block.attn.q_lora),
                 ("attn_v", &mut block.attn.v_lora),
@@ -84,6 +192,20 @@ impl NorthMiniCode {
         }
         ensure!(weights.is_empty(), "extra LoRA factors");
         Ok(())
+    }
+
+    fn inactive_factors(&self) -> std::collections::BTreeSet<String> {
+        let mut inactive = std::collections::BTreeSet::new();
+        for (i, counts, _) in self.expert_activity() {
+            for (e, n) in counts.into_iter().enumerate() {
+                if n == 0 {
+                    for suffix in ["a", "b"] {
+                        inactive.insert(format!("blk.{i}.ffn_down_exps.{e}.lora_{suffix}"));
+                    }
+                }
+            }
+        }
+        inactive
     }
 
     fn check_training_device(&self, device: &Device) -> Result<()> {
@@ -187,8 +309,10 @@ impl LoraTrainable for NorthMiniCode {
             self.adapter_parameter_count() > 0,
             "no configured LoRA adapters"
         );
+        let inactive = self.inactive_factors();
         self.adapter_weights()
             .into_iter()
+            .filter(|(name, _)| !inactive.contains(name))
             .map(|(name, weight)| {
                 let grad = weight
                     .grad_remove(gradients)
@@ -213,7 +337,13 @@ impl LoraTrainable for NorthMiniCode {
         );
         let mut proposed = Vec::new();
         let mut squared_norm = 0f64;
+        let inactive = self.inactive_factors();
+        let mut updated = BTreeMap::new();
         for (name, weight) in self.adapter_weights() {
+            if inactive.contains(&name) {
+                updated.insert(name, weight);
+                continue;
+            }
             let gradient = gradients
                 .remove(&name)
                 .with_context(|| format!("missing LoRA gradient: {name}"))?;
@@ -235,14 +365,27 @@ impl LoraTrainable for NorthMiniCode {
         );
         let gradient_norm = squared_norm.sqrt();
         let clip_factor = (max_gradient_norm / gradient_norm.max(1e-30)).min(1.);
-        let mut updated = BTreeMap::new();
+        let mut changed_factors = std::collections::BTreeSet::new();
         let mut changed_values = 0;
         for (name, weight, gradient) in proposed {
             let (weight, changed) = weight.updated_sgd(gradient, learning_rate * clip_factor, 0)?;
+            if changed > 0 {
+                changed_factors.insert(name.clone());
+            }
             changed_values += changed;
             updated.insert(name, weight);
         }
         self.replace_adapters(updated)?;
+        for (i, b) in self.layers.iter_mut().enumerate() {
+            if let Some(m) = &mut b.moe {
+                for (e, u) in m.updated.iter_mut().enumerate() {
+                    *u = ["a", "b"].iter().any(|suffix| {
+                        changed_factors
+                            .contains(&format!("blk.{i}.ffn_down_exps.{e}.lora_{suffix}"))
+                    });
+                }
+            }
+        }
         Ok(LoraStep {
             gradient_norm,
             clip_factor,
@@ -251,14 +394,14 @@ impl LoraTrainable for NorthMiniCode {
     }
 
     fn save_adapter(&self, path: &Path) -> Result<()> {
-        adapter_checkpoint::save(path, "cohere2moe_lora", &self.adapter_weights())
+        adapter_checkpoint::save(path, self.adapter_arch(), &self.adapter_weights())
     }
 
     fn load_adapter(&mut self, path: &Path) -> Result<()> {
         self.check_training_device(&self.training_device())?;
         let proposed = adapter_checkpoint::load(
             path,
-            "cohere2moe_lora",
+            self.adapter_arch(),
             self.adapter_weights(),
             &self.training_device(),
         )?;
@@ -452,6 +595,63 @@ mod tests {
         ensure!(
             largest_error.is_finite() && largest_error < 1e-3,
             "long-context routed logits differ from base inference: {largest_error}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires CubeCL"]
+    fn hybrid_sparse_step_and_decoder_roundtrip() -> Result<()> {
+        let device = Device::default();
+        let base = tiny_model(&device)?;
+        let configure = || -> Result<NorthMiniCode> {
+            let mut m = base.clone();
+            m.configure_hybrid(
+                LoraConfig {
+                    rank: 4,
+                    last_blocks: 1,
+                    seed: 42,
+                },
+                2,
+            )?;
+            Ok(m)
+        };
+        let mut m = configure()?;
+        let ids = || Tensor::<2, Int>::from_data(TensorData::new(vec![1i32, 2], [1, 2]), &device);
+        let objective = m.next_token_loss(ids().to_device(&m.training_device()), None)?;
+        let initial = m.adapter_weights();
+        m.train_step(objective, 0.01, 1.)?;
+        for (i, counts, changed) in m.expert_activity() {
+            assert_eq!(counts.iter().sum::<usize>(), 2);
+            assert!(changed.contains(&true));
+            for (e, n) in counts.iter().enumerate() {
+                if *n == 0 {
+                    assert!(!changed[e]);
+                    for ((name, before), (_, after)) in initial.iter().zip(m.adapter_weights()) {
+                        if name.starts_with(&format!("blk.{i}.ffn_down_exps.{e}.")) {
+                            assert_eq!(before.gguf_bytes()?, after.gguf_bytes()?);
+                        }
+                    }
+                }
+            }
+        }
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("hybrid.gguf");
+        m.save_adapter(&path)?;
+        assert!(NorthMiniCode::hybrid_checkpoint(&path)?);
+        let mut restored = configure()?;
+        restored.load_adapter(&path)?;
+        let reference = m.forward(ids(), &device).to_data().try_to_vec::<f32>()?;
+        let actual = restored
+            .decoder_copy(&base)?
+            .forward(ids(), &device)
+            .to_data()
+            .try_to_vec::<f32>()?;
+        assert!(
+            reference
+                .iter()
+                .zip(actual)
+                .all(|(a, b)| (a - b).abs() < 1e-4)
         );
         Ok(())
     }
