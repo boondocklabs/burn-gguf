@@ -127,7 +127,7 @@ pub(crate) fn routed_gate_up(
     #[comptime] columns: usize,
     #[comptime] experts: usize,
     #[comptime] single: bool,
-    #[comptime] reuse: bool,
+    #[comptime] grouped_routes: usize,
 ) {
     let lane = UNIT_POS_PLANE as usize;
     let warp = PLANE_POS as usize;
@@ -186,27 +186,58 @@ pub(crate) fn routed_gate_up(
         if UNIT_POS_X == 0 {
             output[dest] = value / (1.0f32 + (-value).exp()) * shared[0];
         }
-    } else if comptime!(reuse) {
-        // Match by expert ID, independent of its top-k rank. Pair only
-        // the first occurrence on each side so duplicate IDs still have
-        // exactly one writer per route. Both reductions are warp uniform.
-        let pair = route / 16 * 16;
-        let slot = lane % 16;
-        let hit = ids[pair + slot] == id;
-        let first = plane_min(select(hit && slot < 8, u32::cast_from(slot), 16u32));
-        let next = plane_min(select(hit && slot >= 8, u32::cast_from(slot), 16u32));
-        if first < 8 && route % 16 == usize::cast_from(next) {
+    } else if comptime!(grouped_routes > 0) {
+        // Stable ordering by original route slot within an expert. Ballot
+        // once per 32 slots, including matches at different top-k ranks.
+        // Each warp owns one row. Its lanes all see the same membership.
+        let votes = plane_ballot(ids[lane % comptime!(grouped_routes.min(32))] == id);
+        let lo = if comptime!(grouped_routes == 16) {
+            votes.extract(0usize) & 0xffffu32
+        } else {
+            votes.extract(0usize)
+        };
+        let mut hi = 0u32;
+        if comptime!(grouped_routes == 64) {
+            hi = plane_ballot(ids[32 + lane] == id).extract(0usize);
+        }
+        let bit = 1u32 << u32::cast_from(route % 32);
+        let before = bit - 1u32;
+        let rank = if route < 32 {
+            (lo & before).count_ones()
+        } else {
+            lo.count_ones() + (hi & before).count_ones()
+        };
+        // Pair consecutive members. An odd member is written by its
+        // predecessor. An unmatched last member uses the single-input loop.
+        if rank % 2 == 1 {
             terminate!();
         }
+        let after = !(before | bit);
+        let rest = if route < 32 { lo & after } else { 0u32 };
+        let tail = if route >= 32 { hi & after } else { hi };
         let base = route / 8 * columns;
-        if route % 16 == usize::cast_from(first) && next < 16 {
-            let other = (pair + usize::cast_from(next)) * rows + row;
+        if rest != 0 || tail != 0 {
+            let partner = usize::cast_from(select(
+                rest != 0,
+                rest.trailing_zeros(),
+                32u32 + tail.trailing_zeros(),
+            ));
             project_gate_up(
-                input, gate, up, output, base, weight_row, dest, other, columns, true,
+                input,
+                gate,
+                up,
+                output,
+                base,
+                weight_row,
+                dest,
+                partner * rows + row,
+                partner / 8 * columns,
+                columns,
+                true,
             );
         } else {
             project_gate_up(
-                input, gate, up, output, base, weight_row, dest, dest, columns, false,
+                input, gate, up, output, base, weight_row, dest, dest, base, columns, false,
             );
         }
     } else {
@@ -219,6 +250,7 @@ pub(crate) fn routed_gate_up(
             weight_row,
             dest,
             dest,
+            0usize,
             columns,
             false,
         );
@@ -237,6 +269,7 @@ fn project_gate_up(
     weight_row: usize,
     dest: usize,
     other: usize,
+    second: usize,
     #[comptime] columns: usize,
     #[comptime] paired: bool,
 ) {
@@ -257,8 +290,9 @@ fn project_gate_up(
         gate_sum += dot(x, &gate_lo) + dot(y, &gate_hi);
         up_sum += dot(x, &up_lo) + dot(y, &up_hi);
         if comptime!(paired) {
-            let z = load_quartet(input, offset + columns, true);
-            let w = load_quartet(input, offset + columns + 32, true);
+            let next = second + (offset - base);
+            let z = load_quartet(input, next, true);
+            let w = load_quartet(input, next + 32, true);
             other_gate += dot(z, &gate_lo) + dot(w, &gate_hi);
             other_up += dot(z, &up_lo) + dot(w, &up_hi);
         }

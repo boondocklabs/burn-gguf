@@ -62,5 +62,20 @@ fn greedy_matches_graph_across_wrap_and_recapture() -> Result<()> {
             assert_eq!(actual, expected, "width {width} divergence at token {i}");
         }
     }
+    companion.set_draft_length(7)?;
+    companion.set_adaptive_verification(true);
+    for (budget, width) in [(129, 2), (257, 4), (limit, 8)] {
+        let got = companion.generate(&prompt, budget, &[])?;
+        assert_eq!(got.tokens, expected[..budget]);
+        assert_eq!(got.verification_width, width);
+        assert_eq!(
+            got.verification_counts.iter().sum::<usize>(),
+            got.verifier_replays
+        );
+        assert_eq!(got.draft_replays, got.blocks);
+        if width == 2 {
+            assert_eq!(got.verification_counts[1], got.verifier_replays);
+        }
+    }
     Ok(())
 }

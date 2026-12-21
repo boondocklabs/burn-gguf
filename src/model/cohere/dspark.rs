@@ -1,6 +1,7 @@
-//! Fixed-width greedy speculative decoding for North Mini Code 1.0.
+//! Greedy speculative decoding for North Mini Code 1.0.
 //! The draft checkpoint shares the target's embedding and tokenizer.
 mod decode;
+mod policy;
 use super::{NorthCache, NorthMiniCode, kernels};
 use crate::{GgufLoader, PackedWeight, model::decoder::tokens};
 use anyhow::{Context, Result, ensure};
@@ -85,6 +86,7 @@ struct Layer {
 /// Reusable companion weights for a single North target.
 pub struct DSpark<'a> {
     verification_width: usize,
+    adaptive: bool,
     draft_length: usize,
     target: &'a NorthMiniCode,
     device: Device,
@@ -156,8 +158,16 @@ impl<'a> DSpark<'a> {
             matches!(width, 2 | 4 | 8),
             "DSpark verification width must be 2, 4 or 8"
         );
+        self.adaptive = false;
         self.verification_width = width;
         Ok(())
+    }
+
+    /// Opt into confidence-based CUDA verification for long requests.
+    /// Uses the full seven-proposal drafter. Shorter drafts, unsupported
+    /// devices and short requests retain their fixed width.
+    pub fn set_adaptive_verification(&mut self, enabled: bool) {
+        self.adaptive = enabled;
     }
 
     /// Load an original HF directory or a north-mini-code-dspark GGUF.
@@ -231,6 +241,7 @@ impl<'a> DSpark<'a> {
         }
         Ok(Self {
             verification_width: 2,
+            adaptive: false,
             draft_length: BLOCK,
             target,
             layers,
@@ -347,7 +358,9 @@ pub struct Generation {
     pub blocks: usize,
     pub draft_replays: usize,
     pub verifier_replays: usize,
-    /// Actual positions per verifier call, or zero if no verification was needed.
+    /// Verifier calls at widths 1, 2, 4 and 8, respectively.
+    pub verification_counts: [usize; 4],
+    /// Maximum configured session width, or zero if no verification was needed.
     pub verification_width: usize,
     pub accepted: usize,
 }
@@ -375,6 +388,7 @@ impl DSpark<'_> {
         pos: &Tensor<1, Int>,
         cache: &[KvPair],
         mask: Option<Tensor<3>>,
+        adaptive: bool,
     ) -> Tensor<2, Int> {
         let mut prev = input.clone().slice([0..1, 0..1]);
         let mut x = self
@@ -391,6 +405,8 @@ impl DSpark<'_> {
         // Include the anchor so verification can consume contiguous slices
         // of this graph output without uploading proposals again.
         let mut draft = vec![prev.clone()];
+        let mut rows = Vec::new();
+        let mut picks = Vec::new();
         for i in 0..self.draft_length {
             let emb = self.embedding.embedding(prev).reshape([1, RANK]);
             let row = hidden.clone().slice([i..i + 1, 0..H]);
@@ -402,9 +418,16 @@ impl DSpark<'_> {
             let features = joint.slice([0..1, 2 * RANK..3 * RANK]).tanh();
             let scores =
                 logits.clone().slice([i..i + 1, 0..DRAFT]) + linear(&features, &self.transition);
-            let index = scores.argmax(1).reshape([1]);
+            let index = scores.clone().argmax(1).reshape([1]);
+            if adaptive {
+                rows.push(scores);
+                picks.push(index.clone());
+            }
             prev = self.ids.clone().select(0, index).reshape([1, 1]);
             draft.push(prev.clone());
+        }
+        if adaptive {
+            draft.extend(policy::confidence(rows, picks));
         }
         Tensor::cat(draft, 1)
     }
@@ -428,7 +451,11 @@ impl DSpark<'_> {
         let mut context = decode::ContextCache::new(
             &self.device,
             prompt.len() + limit,
-            self.verification_width,
+            if self.adaptive {
+                8
+            } else {
+                self.verification_width
+            },
             self.draft_length,
         );
         let mut anchor = 0;

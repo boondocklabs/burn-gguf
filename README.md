@@ -77,11 +77,28 @@ proposals and predict a bonus token in one replay. Each row uses the
 same FP32 projection arithmetic and attention reduction order as single-token
 decode. Prompt prefill keeps its configured precision. The draft and target
 graphs share the target's input embedding weights in GPU memory. Tokenization
-runs once on the host. Each verifier replay reads the draft IDs on the GPU,
+runs once on the host. At fixed width each verifier replay reads the draft IDs on the GPU,
 then returns the draft and predicted IDs together for the host to compare.
 The verifier commits only the matching prefix and the target's next token.
 Other backends and unsupported target formats verify one position at a time.
 Both paths use the configured draft length without confidence-based pruning.
+
+For longer CUDA requests, opt in with `draft.set_adaptive_verification(true)`.
+With seven proposals and a budget of at least 256 decode tokens after the
+first token, the session pre-captures widths 2 and 4. At 768 or more it
+also captures 1 and 8. The scheduler reads the draft IDs, probabilities
+and top-two margins together once per block, then chooses a graph using
+the remaining budget and recent matches by position. Verifier replays
+return only predictions in this mode. `verification_counts` reports calls
+at widths 1, 2, 4 and 8 in that order. Calling `set_verification_width`
+restores fixed scheduling. The cost estimates were tuned on an RTX 4090.
+Early stopping can leave too little work to recover the capture cost.
+
+For aligned CUDA Q4_K gate/up projections with eight routes per token,
+four- and eight-position batches pair routes with the same expert ID
+across the whole batch. Set `BURN_GGUF_CUDA_EXPERT_REUSE=0` before
+startup to disable pairing, or `=1` to include width two. See the
+[verification benchmarks](docs/north-dspark-verification.md).
 
 CUDA decode and verification can project queries, keys and values in a
 single launch for up to eight positions. This path supports Q4_K queries

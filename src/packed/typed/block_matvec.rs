@@ -343,12 +343,20 @@ fn launch<Q: BlockDotFormat>(
         && can_vectorize(packed)
         && can_vectorize(up)
     {
-        // Explicit sharing saves weight loads but costs registers. Keep it
-        // opt-in while full-model timings are flat on Ada.
-        static REUSE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        let reuse = batch > 1
-            && *REUSE
-                .get_or_init(|| std::env::var("BURN_GGUF_CUDA_EXPERT_REUSE").as_deref() == Ok("1"));
+        // Pairing trades registers for fewer Q4_K loads. On Ada this pays
+        // off for 32 and 64 routes. Leave 16 routes opt-in and keep other
+        // shapes on the original path. Resolve once, outside graph replay.
+        static REUSE: std::sync::OnceLock<Option<bool>> = std::sync::OnceLock::new();
+        let reuse = matches!(batch, 2 | 4 | 8)
+            && REUSE
+                .get_or_init(
+                    || match std::env::var("BURN_GGUF_CUDA_EXPERT_REUSE").as_deref() {
+                        Ok("1") => Some(true),
+                        Ok("0") => Some(false),
+                        _ => None,
+                    },
+                )
+                .unwrap_or(batch >= 4);
         // Eight routes guarantee complete two- or four-warp groups, including
         // when the number of rows per expert is odd.
         let warps = if reuse { 4 } else { 2 };
@@ -367,7 +375,7 @@ fn launch<Q: BlockDotFormat>(
                 columns,
                 experts,
                 batch == 1,
-                reuse,
+                if reuse { batch * 8 } else { 0 },
             );
         }
         return;

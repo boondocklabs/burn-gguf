@@ -118,7 +118,8 @@ struct Replay {
 }
 pub(super) struct Session<'a, 'm> {
     draft: Option<Replay>,
-    verifier: Option<Replay>,
+    verifiers: [Option<Replay>; 4],
+    policy: Option<policy::Policy>,
     model: &'a DSpark<'m>,
     target: NorthCache,
     context: ContextCache,
@@ -152,19 +153,22 @@ impl<'a, 'm> Session<'a, 'm> {
             Tensor::<1, Int>::from_data([target.position as i32], device).cast(IntDType::I32);
         let token = Tensor::<2, Int>::from_data([[0i32]], device).cast(IntDType::I32);
         let graphs = Target::of(device) == Target::Cuda && model.target.uses_graphs(device);
+        let batched = graphs.then(|| verification_target(model.target)).flatten();
+        let policy = (batched.is_some() && model.adaptive && model.draft_length == BLOCK)
+            .then(|| policy::Policy::new(end - target.position - 1))
+            .flatten();
+        let width = policy
+            .as_ref()
+            .map_or(model.verification_width, |p| p.max_width());
         Ok(Self {
             draft: None,
-            verifier: None,
+            verifiers: [const { None }; 4],
+            policy,
             model,
             target,
             context,
-            batched: if graphs {
-                verification_target(model.target)
-            } else {
-                None
-            },
-            offsets: Tensor::<1, Int>::arange(0..model.verification_width as i64, device)
-                .cast(IntDType::I32),
+            batched,
+            offsets: Tensor::<1, Int>::arange(0..width as i64, device).cast(IntDType::I32),
             token,
             position,
             noise: if model.draft_length > 1 {
@@ -180,7 +184,9 @@ impl<'a, 'm> Session<'a, 'm> {
 
     pub(super) fn width(&self) -> usize {
         if self.batched.is_some() {
-            self.model.verification_width
+            self.policy
+                .as_ref()
+                .map_or(self.model.verification_width, |p| p.max_width())
         } else {
             1
         }
@@ -192,7 +198,7 @@ impl<'a, 'm> Session<'a, 'm> {
             // Keep the same partition sizes and cache growth as ordinary
             // graph decode. Never resize buffers still bound to a live graph.
             self.model.device.sync()?;
-            self.verifier = None;
+            self.verifiers = [const { None }; 4];
             self.bound = graph_bound(pos, self.end);
             self.model.target.prepare_graph_cache(
                 &mut self.target,
@@ -222,12 +228,13 @@ impl<'a, 'm> Session<'a, 'm> {
             kernels::refresh_inputs(self.token.clone(), self.position.clone(), id, pos);
     }
 
-    // Both graphs bind only session-owned mutable buffers. There is no
+    // All graphs bind only session-owned mutable buffers. There is no
     // parallel use, and all consumers are submitted on this stream before
     // the next replay overwrites an output. Drop drains outstanding work.
     fn run(
         device: &Device,
         slot: &mut Option<Replay>,
+        capture_only: bool,
         step: impl Fn() -> Tensor<2, Int>,
     ) -> Result<Tensor<2, Int>> {
         if slot.is_none() {
@@ -238,8 +245,10 @@ impl<'a, 'm> Session<'a, 'm> {
             *slot = Some(Replay { graph, output });
         }
         let replay = slot.as_ref().unwrap();
-        unsafe {
-            Dispatch::graph_replay(device.as_dispatch(), &replay.graph)?;
+        if !capture_only {
+            unsafe {
+                Dispatch::graph_replay(device.as_dispatch(), &replay.graph)?;
+            }
         }
         Ok(replay.output.clone())
     }
@@ -259,11 +268,12 @@ impl<'a, 'm> Session<'a, 'm> {
                 &self.position,
                 &self.context.layers,
                 (!self.graphs).then(|| self.context.mask(self.position.clone())),
+                self.policy.is_some(),
             )
         };
         if self.graphs {
             stats.draft_replays += 1;
-            Self::run(&self.model.device, &mut self.draft, step)
+            Self::run(&self.model.device, &mut self.draft, false, step)
         } else {
             Ok(step())
         }
@@ -274,13 +284,13 @@ impl<'a, 'm> Session<'a, 'm> {
         block: &Tensor<2, Int>,
         id: u32,
         offset: usize,
-        pos: usize,
-        stats: &mut Generation,
+        width: usize,
+        capture_only: bool,
     ) -> Result<Tensor<2, Int>> {
         // A continuation is possible only after a fully accepted prefix,
         // so block[offset] is always the current anchor. Reuse the scalar
         // input as an offset for the verifier and as an ID for the drafter.
-        let width = self.width();
+        let pos = self.target.position;
         self.refresh(if width > 1 { offset as u32 } else { id }, pos);
         let target = self.batched.as_ref().unwrap_or(self.model.target);
         let step = |cache: &mut NorthCache| {
@@ -289,22 +299,29 @@ impl<'a, 'm> Session<'a, 'm> {
             } else {
                 // Recapture can split a batch at any row. Clamp padding
                 // indices to the final proposal and discard them below.
-                let indices = (self.offsets.clone() + self.token.clone().reshape([1]))
-                    .clamp_max(self.model.draft_length as i32);
+                let indices = (self.offsets.clone().slice([0..width])
+                    + self.token.clone().reshape([1]))
+                .clamp_max(self.model.draft_length as i32);
                 block.clone().select(1, indices)
             };
             let (x, taps) = self.model.target_forward(target, ids, cache);
             let _ = self.context.write(self.model, taps, self.position.clone());
             let predictions = target.logits(x).argmax(2).reshape([1, width]);
-            // The draft graph owns a stable output until the next block.
-            // Read its IDs with the target predictions in a single transfer.
-            Tensor::cat(vec![predictions, block.clone()], 1)
+            // Adaptive sessions already have the draft IDs. Fixed sessions
+            // read them alongside the predictions in the same transfer.
+            if self.policy.is_some() {
+                predictions
+            } else {
+                Tensor::cat(vec![predictions, block.clone()], 1)
+            }
         };
         if self.graphs {
-            stats.verifier_replays += 1;
-            Self::run(&self.model.device, &mut self.verifier, || {
-                step(&mut self.target.clone())
-            })
+            Self::run(
+                &self.model.device,
+                &mut self.verifiers[width.ilog2() as usize],
+                capture_only,
+                || step(&mut self.target.clone()),
+            )
         } else {
             Ok(step(&mut self.target))
         }
@@ -320,12 +337,39 @@ impl<'a, 'm> Session<'a, 'm> {
     ) -> Result<bool> {
         let n = self.model.draft_length.min(limit - stats.tokens.len());
         stats.proposed += n;
+        // An informed first replay needs the current scores. Transfer just
+        // one small packet per draft, never one per row or routed layer.
+        let packet = self
+            .policy
+            .as_ref()
+            .map(|_| token_ids(block.clone()))
+            .transpose()?;
         let mut i = 0;
         while i <= n {
             self.prepare_verifier()?;
             let pos = self.target.position;
-            let ids = token_ids(self.predict(block, *anchor, i, pos, stats)?)?;
-            let (predictions, block_ids) = ids.split_at(self.width());
+            let width = if let (Some(policy), Some(packet)) = (&self.policy, &packet) {
+                let widths = policy.widths();
+                let rows = (n + 1 - i)
+                    .min(limit - stats.tokens.len())
+                    .min(self.bound - pos);
+                let width = policy.choose(&packet[1 + BLOCK..], i, i + rows);
+                // Graph planning writes only speculative rows. All graphs
+                // bind the same live cache and draft until the next bound.
+                if self.verifiers.iter().all(Option::is_none) {
+                    for &w in widths {
+                        let _ = self.predict(block, *anchor, i, w, true)?;
+                    }
+                }
+                width
+            } else {
+                self.width()
+            };
+            let ids = token_ids(self.predict(block, *anchor, i, width, false)?)?;
+            stats.verifier_replays += usize::from(self.graphs);
+            stats.verification_counts[width.ilog2() as usize] += 1;
+            let (predictions, extra) = ids.split_at(width);
+            let block_ids = packet.as_deref().unwrap_or(extra);
             debug_assert_eq!(block_ids[i], *anchor);
             let draft = &block_ids[1..=n];
             // At most one bonus prediction follows the remaining proposals.
@@ -338,6 +382,9 @@ impl<'a, 'm> Session<'a, 'm> {
             let before = stats.tokens.len();
             let action = commit(stats, draft, i, &predictions[..count], limit, stop);
             let committed = stats.tokens.len() - before;
+            if let Some(policy) = self.policy.as_mut() {
+                policy.observe(i, draft, &predictions[..committed]);
+            }
             if self.graphs {
                 self.target.position += committed;
             }
