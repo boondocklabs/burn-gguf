@@ -32,6 +32,24 @@ impl NorthMiniCode {
         copy
     }
 
+    /// Build a detached decoder using the original base model's attention and KV
+    /// policy. Training and loss evaluation retain their reference implementation.
+    pub fn decoder_copy(&self, base: &Self) -> Result<Self> {
+        ensure!(
+            self.layers.len() == base.layers.len()
+                && self.training_device() == base.training_device(),
+            "incompatible North decoder base"
+        );
+        let mut copy = self.inference_copy();
+        for (layer, original) in copy.layers.iter_mut().zip(&base.layers) {
+            if layer.attn.q_lora.is_some() || layer.attn.v_lora.is_some() {
+                layer.attn.reference = original.attn.reference;
+                layer.attn.kv_cache_f16 = original.attn.kv_cache_f16;
+            }
+        }
+        Ok(copy)
+    }
+
     fn adapter_weights(&self) -> Vec<(String, PackedWeight)> {
         let mut weights = Vec::new();
         for (i, block) in self.layers.iter().enumerate() {

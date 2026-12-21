@@ -654,7 +654,11 @@ impl NorthMiniCode {
             && !device.is_autodiff()
             && self.layers.iter().all(|layer| {
                 let attn = &layer.attn;
-                !attn.reference && attn.q_lora.is_none() && attn.v_lora.is_none()
+                !attn.reference
+                    && [&attn.q_lora, &attn.v_lora]
+                        .into_iter()
+                        .flatten()
+                        .all(|l| !l.a.is_trainable() && !l.b.is_trainable())
             })
     }
 

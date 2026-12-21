@@ -71,6 +71,7 @@ fn map_offsets(bytes: &[u8]) -> Result<Vec<u32>> {
         .collect()
 }
 
+#[derive(Clone)]
 struct Layer {
     input: Tensor<2>,
     q: PackedWeight,
@@ -84,6 +85,7 @@ struct Layer {
 }
 
 /// Reusable companion weights for a single North target.
+#[derive(Clone)]
 pub struct DSpark<'a> {
     verification_width: usize,
     adaptive: bool,
@@ -140,6 +142,25 @@ impl Source<'_> {
 }
 
 impl<'a> DSpark<'a> {
+    /// Share the resident draft weights, verifying against a fresh LoRA decoder
+    /// of the same North model. Start a new generation session after each update.
+    pub fn for_adapter<'b>(&'b self, target: &'b NorthMiniCode) -> Result<DSpark<'b>> {
+        ensure!(
+            target.layers.len() == self.target.layers.len()
+                && target
+                    .tok_embeddings
+                    .weight
+                    .as_ref()
+                    .is_some_and(|w| w.shape() == [1, V, H])
+                && target.final_norm.gamma.val().device() == self.device,
+            "incompatible North DSpark adapter target"
+        );
+        Ok(DSpark {
+            target,
+            ..self.clone()
+        })
+    }
+
     /// Choose the number of proposals per draft (1 through 7, default 7).
     /// This controls the bidirectional query block independently of verification.
     pub fn set_draft_length(&mut self, length: usize) -> Result<()> {
