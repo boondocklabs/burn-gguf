@@ -655,4 +655,33 @@ mod tests {
         );
         Ok(())
     }
+
+    #[test]
+    #[ignore = "requires CubeCL"]
+    fn selected_logits_match_full_rows_and_backpropagate() -> Result<()> {
+        let d = Device::default();
+        let mut m = tiny_model(&d)?;
+        m.configure_hybrid(
+            LoraConfig {
+                rank: 4,
+                last_blocks: 1,
+                seed: 42,
+            },
+            2,
+        )?;
+        let ids = Tensor::<2, Int>::from_data([[1i32, 2, 0], [2, 3, 4]], &m.training_device());
+        assert!(m.forward_at_lengths(ids.clone(), &[0, 3]).is_err());
+        let reference = m
+            .training_logits(ids.clone())?
+            .to_data()
+            .try_to_vec::<f32>()?;
+        let selected = m.forward_at_lengths(ids, &[2, 3])?;
+        let got = selected.clone().to_data().try_to_vec::<f32>()?;
+        let expected = [&reference[32..64], &reference[160..192]].concat();
+        assert!(got.iter().zip(expected).all(|(x, y)| (x - y).abs() < 1e-4));
+        let picks = Tensor::<1, Int>::from_data([1i32, 2, 3, 4], &m.training_device());
+        let step = m.train_step(selected.select(1, picks).sum(), 0.001, 1.)?;
+        assert!(step.changed_values > 0);
+        Ok(())
+    }
 }

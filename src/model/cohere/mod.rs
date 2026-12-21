@@ -804,6 +804,43 @@ impl NorthMiniCode {
     pub fn forward(&self, input_ids: Tensor<2, Int>, device: &Device) -> Tensor<3> {
         self.logits(self.prefill_hidden(input_ids, device, &mut self.new_cache()))
     }
+    /// Logits at the last real token of each right-padded input. Selecting
+    /// hidden rows before the vocabulary projection also works with LoRA autodiff.
+    pub fn forward_at_lengths(
+        &self,
+        ids: Tensor<2, Int>,
+        lengths: &[usize],
+    ) -> anyhow::Result<Tensor<2>> {
+        let [batch, seq] = ids.dims();
+        anyhow::ensure!(
+            batch > 0
+                && seq <= self.context
+                && lengths.len() == batch
+                && lengths.iter().all(|&n| n > 0 && n <= seq),
+            "invalid batch lengths"
+        );
+        anyhow::ensure!(
+            batch.saturating_mul(seq) <= i32::MAX as usize,
+            "batch index overflow"
+        );
+        let device = ids.device().without_autodiff();
+        let x = self.prefill_hidden(ids, &device, &mut self.new_cache());
+        let hidden = x.dims()[2];
+        let rows = lengths
+            .iter()
+            .enumerate()
+            .map(|(i, &n)| (i * seq + n - 1) as i32)
+            .collect::<Vec<_>>();
+        let index = Tensor::<1, Int>::from_data(TensorData::new(rows, [batch]), &x.device());
+        let selected = x
+            .reshape([batch * seq, hidden])
+            .select(0, index)
+            .reshape([batch, 1, hidden]);
+        let logits = self.logits(selected);
+        let vocab = logits.dims()[2];
+        Ok(logits.reshape([batch, vocab]))
+    }
+
     pub fn new_cache(&self) -> NorthCache {
         NorthCache::new(self.layers.len())
     }
