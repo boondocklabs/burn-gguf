@@ -435,6 +435,19 @@ impl DSpark<'_> {
 
     /// Greedily generate up to `limit` tokens from a non-empty target-tokenized prompt.
     pub fn generate(&self, prompt: &[u32], limit: usize, stop: &[u32]) -> Result<Generation> {
+        self.generate_with_progress(prompt, limit, stop, |_| Ok(true))
+    }
+
+    /// Report the verified prefix before each prefill chunk and after the first
+    /// token and each verification block. The prefix can be empty or unchanged.
+    /// Return false to stop and receive the partial generation.
+    pub fn generate_with_progress(
+        &self,
+        prompt: &[u32],
+        limit: usize,
+        stop: &[u32],
+        mut progress: impl FnMut(&Generation) -> Result<bool>,
+    ) -> Result<Generation> {
         ensure!(
             !prompt.is_empty() && prompt.iter().all(|&id| (id as usize) < V),
             "invalid North prompt"
@@ -459,6 +472,9 @@ impl DSpark<'_> {
         let mut anchor = 0;
         let chunk_size = self.target.prefill_chunk_size(prompt.len()).min(WINDOW);
         for chunk in prompt.chunks(chunk_size) {
+            if !progress(&result)? {
+                return Ok(result);
+            }
             let pos = target.position;
             let (x, taps) =
                 self.target_forward(self.target, tokens(chunk, &self.device)?, &mut target);
@@ -475,7 +491,7 @@ impl DSpark<'_> {
             return Ok(result);
         }
         result.tokens.push(anchor);
-        if limit == 1 {
+        if !progress(&result)? || limit == 1 {
             return Ok(result);
         }
         let mut session =
@@ -484,7 +500,8 @@ impl DSpark<'_> {
         while result.tokens.len() < limit {
             let draft = session.propose(anchor, &mut result)?;
             result.blocks += 1;
-            if !session.verify(&draft, &mut anchor, &mut result, limit, stop)? {
+            let more = session.verify(&draft, &mut anchor, &mut result, limit, stop)?;
+            if !progress(&result)? || !more {
                 break;
             }
         }

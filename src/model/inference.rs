@@ -72,6 +72,11 @@ pub struct ThinkingProtocol {
 }
 
 pub trait TextModel {
+    /// Borrow resident North weights for a DSpark companion.
+    fn north_target(&self) -> Option<&NorthMiniCode> {
+        None
+    }
+
     fn info(&self) -> ModelInfo;
     fn prefill_chunk_size(&self, _prompt_tokens: usize) -> usize {
         32
@@ -255,7 +260,11 @@ struct ChatDecoder<M> {
     device: Device,
 }
 
-impl<M: DecoderModel> TextModel for ChatDecoder<M> {
+impl<M: DecoderModel + 'static> TextModel for ChatDecoder<M> {
+    fn north_target(&self) -> Option<&NorthMiniCode> {
+        (&self.model as &dyn std::any::Any).downcast_ref()
+    }
+
     fn info(&self) -> ModelInfo {
         self.model.model_info()
     }

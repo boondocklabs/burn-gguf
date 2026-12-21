@@ -43,6 +43,15 @@ fn greedy_matches_graph_across_wrap_and_recapture() -> Result<()> {
         expected.push(id);
     }
     drop(reference);
+    let mut published = Vec::new();
+    let partial = companion.generate_with_progress(&prompt, 32, &[], |result| {
+        assert!(result.tokens.starts_with(&published));
+        published.clone_from(&result.tokens);
+        Ok(published.len() < 2)
+    })?;
+    assert!((2..32).contains(&published.len()));
+    assert_eq!(partial.tokens, published);
+    assert_eq!(partial.tokens, expected[..published.len()]);
     for (budget, width) in [(256, 2), (257, 4), (limit, 8)] {
         let got = companion.generate(&prompt, budget, &[])?;
         assert_eq!(got.tokens, expected[..budget]);
