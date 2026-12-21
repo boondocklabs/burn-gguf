@@ -322,6 +322,22 @@ impl Attention {
     pub fn apply(&self, x: Tensor<2>, (k, v): &Kv, tables: Option<&Tables>) -> Tensor<2> {
         let shape = x.dims();
         let q = self.normalized_heads(self.q.apply(x), &self.q_norm, tables);
+        #[cfg(all(target_arch = "wasm32", feature = "webgpu"))]
+        // WebKit on A16 returned zero QK scores for [8, 32, 96] x [8, 96, 32]
+        // with the generic matmul. Keep the optimized path on subgroup devices.
+        if let burn::backend::DispatchDevice::Cube(device) = q.device().as_dispatch()
+            && !device
+                .client()
+                .properties()
+                .features
+                .plane
+                .contains(cubecl::ir::features::Plane::Ops)
+        {
+            let scores = super::words::attention_product(q, k.clone(), true);
+            let weights = activation::softmax(scores / (self.dim as f32).sqrt(), 2);
+            let context = super::words::attention_product(weights, v.clone(), false);
+            return self.o.apply(context.swap_dims(0, 1).reshape(shape));
+        }
         // Decoder self-attention shares one KV head between adjacent queries.
         let expand = |y: &Tensor<3>| {
             let [h, s, d] = y.dims();

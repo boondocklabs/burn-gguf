@@ -93,6 +93,11 @@ impl Packed {
 
 #[backend_extension(Cube)]
 trait WordBackend: burn::backend::Backend {
+    fn nano_attention_product(
+        a: FloatTensor<Self>,
+        b: FloatTensor<Self>,
+        transpose: bool,
+    ) -> FloatTensor<Self>;
     fn nano_packed(
         x: FloatTensor<Self>,
         words: IntTensor<Self>,
@@ -120,6 +125,45 @@ fn output(words: &CubeTensor, rows: usize, cols: usize) -> CubeTensor {
 }
 
 impl WordBackend for CubeBackend {
+    fn nano_attention_product(a: CubeTensor, b: CubeTensor, transpose: bool) -> CubeTensor {
+        let a = into_contiguous(a);
+        let b = into_contiguous(b);
+        let heads = a.meta.shape()[0];
+        let rows = a.meta.shape()[1];
+        let inner = a.meta.shape()[2];
+        let kv_heads = b.meta.shape()[0];
+        assert!(kv_heads > 0 && heads.is_multiple_of(kv_heads));
+        assert_eq!(inner, b.meta.shape()[if transpose { 2 } else { 1 }]);
+        let groups = heads / kv_heads;
+        let cols = b.meta.shape()[if transpose { 1 } else { 2 }];
+        let size = heads * rows * cols;
+        let out = CubeTensor::new_contiguous(
+            a.client.clone(),
+            a.device.clone(),
+            Shape::new([heads, rows, cols]),
+            a.client.empty(size * 4),
+            DType::F32,
+        );
+        // SAFETY: both inputs are contiguous with matching contraction dimensions.
+        // Each invocation writes one bounds-checked output element.
+        unsafe {
+            product::launch_unchecked(
+                &out.client,
+                CubeCount::new_1d(size.div_ceil(128) as u32),
+                CubeDim::new_1d(128),
+                a.into_tensor_arg(),
+                b.into_tensor_arg(),
+                out.clone().into_tensor_arg(),
+                rows,
+                inner,
+                cols,
+                groups,
+                transpose,
+            );
+        }
+        out
+    }
+
     fn nano_packed(
         x: CubeTensor,
         words: CubeTensor,
@@ -288,5 +332,47 @@ fn current(words: &Tensor<u32>, state: &Tensor<i32>, out: &mut Tensor<f32>, #[co
     let token = usize::cast_from(state[usize::cast_from(state[0]) + 1]);
     if i < out.len() {
         out[i] = weight(words, token * out.len() + i, q4);
+    }
+}
+
+pub(super) fn attention_product(
+    a: BurnTensor<3>,
+    b: BurnTensor<3>,
+    transpose: bool,
+) -> BurnTensor<3> {
+    BurnTensor::from_dispatch(Dispatch::nano_attention_product(
+        a.into_dispatch(),
+        b.into_dispatch(),
+        transpose,
+    ))
+}
+
+#[cube(launch_unchecked)]
+fn product(
+    a: &Tensor<f32>,
+    b: &Tensor<f32>,
+    out: &mut Tensor<f32>,
+    rows: usize,
+    inner: usize,
+    cols: usize,
+    groups: usize,
+    #[comptime] transpose: bool,
+) {
+    let i = ABSOLUTE_POS as usize;
+    if i < out.len() {
+        let row = i / cols;
+        let col = i % cols;
+        // Adjacent query heads share a KV head in grouped-query attention.
+        let base = row / rows / groups * inner * cols;
+        let mut sum = 0.0f32.runtime();
+        for j in 0..inner {
+            let k = if comptime!(transpose) {
+                col * inner + j
+            } else {
+                j * cols + col
+            };
+            sum += a[row * inner + j] * b[base + k];
+        }
+        out[i] = sum;
     }
 }
