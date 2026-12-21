@@ -151,7 +151,7 @@ impl<'a> DSpark<'a> {
         Ok(())
     }
 
-    /// Set the number of positions checked per CUDA graph replay (default 2).
+    /// Fix the CUDA verification width and disable adaptive scheduling.
     /// Unsupported targets and eager sessions still verify one token at a time.
     pub fn set_verification_width(&mut self, width: usize) -> Result<()> {
         ensure!(
@@ -163,9 +163,10 @@ impl<'a> DSpark<'a> {
         Ok(())
     }
 
-    /// Opt into confidence-based CUDA verification for long requests.
-    /// Uses the full seven-proposal drafter. Shorter drafts, unsupported
-    /// devices and short requests retain their fixed width.
+    /// Enable or disable adaptive CUDA verification (enabled by default).
+    /// Requires a compatible CUDA graph target, seven proposals and at least
+    /// 256 decode steps after prefill. Otherwise verification uses the fixed
+    /// width (initially two) or a single position on unbatched targets.
     pub fn set_adaptive_verification(&mut self, enabled: bool) {
         self.adaptive = enabled;
     }
@@ -241,7 +242,7 @@ impl<'a> DSpark<'a> {
         }
         Ok(Self {
             verification_width: 2,
-            adaptive: false,
+            adaptive: true,
             draft_length: BLOCK,
             target,
             layers,
@@ -448,14 +449,11 @@ impl DSpark<'_> {
             return Ok(result);
         }
         let mut target = self.target.new_cache();
+        let verification = decode::Verification::new(self, limit - 1);
         let mut context = decode::ContextCache::new(
             &self.device,
             prompt.len() + limit,
-            if self.adaptive {
-                8
-            } else {
-                self.verification_width
-            },
+            verification.width,
             self.draft_length,
         );
         let mut anchor = 0;
@@ -480,7 +478,8 @@ impl DSpark<'_> {
         if limit == 1 {
             return Ok(result);
         }
-        let mut session = decode::Session::new(self, target, context, prompt.len() + limit)?;
+        let mut session =
+            decode::Session::new(self, target, context, prompt.len() + limit, verification)?;
         result.verification_width = session.width();
         while result.tokens.len() < limit {
             let draft = session.propose(anchor, &mut result)?;

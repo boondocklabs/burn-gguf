@@ -1,14 +1,29 @@
 # North Mini Code DSpark verification on RTX 4090
 
-On `ryzen.local`, a seven-proposal Q8_0 companion with a North Q4_K_M target
-reached **324.3 decode tokens/s** with adaptive verification and grouped
-gate/up projections. The fixed two-position baseline reached 304.4.
-Adaptive scheduling is opt-in because extra graphs cost time and memory at
-the start of each request. Enable it with
-`draft.set_adaptive_verification(true)`. Grouping defaults to widths four
-and eight. It does not change the two-position default.
+Adaptive scheduling is the default for compatible CUDA graph targets
+with seven proposals and at least 256 decode steps after prefill. Widths
+four and eight use expert grouping by default. Extra graphs cost time and
+memory at the start of each request. Use `draft.set_verification_width(2)?`
+to keep the previous behavior, for example when expecting early stopping.
 
-## Decode throughput
+## Default verification benchmark
+
+On the RTX 4090 at `ryzen.local`, we compared an unconfigured Q8_0
+companion with the same companion pinned to width two and the North
+Q4_K_M target running alone. Rates are decode tokens/s after prefill,
+including request-local graph setup. Each budget used the three prompts
+below, one warmup and two measured runs per prompt and mode.
+
+| Decode steps | Serial greedy | Fixed 2 | Default | Gain over fixed 2 | Gain over serial |
+|---:|---:|---:|---:|---:|---:|
+| 256 | 241.7 | 292.3 | 296.8 | +1.5% | +22.8% |
+| 1,024 | 239.3 | 304.0 | 326.7 | +7.5% | +36.5% |
+
+All 23,076 token IDs from the 36 speculative runs matched serial greedy
+decoding, including warmups and the first prediction. At 256 steps the
+default used only widths two and four. At 1,024 it used all four widths.
+
+## Earlier verification and grouping experiments
 
 Each case used one prompt from the previous North suite (Python LRU cache,
 Rust bounded queue, TypeScript REST client), greedy sampling, and 1,024
@@ -136,13 +151,15 @@ end-to-end comparison favored the existing kernel.
 
 ## Validation
 
-All 36 long benchmark outputs including warmups matched the serial target
-on every ID, including the first prediction. All 63 short outputs also matched their serial prefixes. The integration test also
-compares the six fixed configurations and three adaptive budgets against
-serial decode on a 4,093-token prompt through sliding-window wrap and
-graph recapture. The masked kernel is tested against generic projections
-with disjoint, reversed, repeated and invalid expert IDs. Metal was
-compile-checked only.
+In the earlier experiments, all 36 long outputs matched the serial target
+on every ID, including the first prediction. All 63 short outputs also
+matched their serial prefixes. The integration test
+compares the default at three budgets, shorter drafts, an explicit opt-out
+and six fixed configurations against serial decode on a 4,093-token
+prompt through sliding-window wrap and graph recapture. The masked kernel
+is tested against generic projections with disjoint, reversed, repeated
+and invalid expert IDs. The Metal build passed the six host tests. GPU
+parity was tested on CUDA only.
 
 ```sh
 export NORTH_GGUF=/path/to/North-Q4_K_M.gguf

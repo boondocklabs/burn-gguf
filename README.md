@@ -67,9 +67,18 @@ The combined prompt and generation limit must fit both the target context
 and the drafter's 65,536 positions.
 
 With CUDA graphs and a compatible target such as North Q4_K_M, DSpark
-verifies two consecutive positions per target replay by default. Call
-`draft.set_verification_width(4)?` or `draft.set_verification_width(8)?` to
-check more positions per replay. Set the number of proposals independently with
+automatically chooses the verification width for seven-proposal drafts.
+The budget excludes the first token, which comes from prefill.
+
+| Decode budget | Available positions per target replay |
+|---|---|
+| Below 256 | 2 |
+| 256–767 | 2, 4 |
+| 768 or more | 1, 2, 4, 8 |
+
+Call `draft.set_verification_width(2)?` to pin the previous default.
+Widths 4 and 8 also disable adaptive scheduling. Shorter drafts use the
+fixed width, initially two. Set the number of proposals independently with
 `draft.set_draft_length(3)?` (1–7, default 7). The example accepts verification
 width and draft length after the prompt, so `2 3` checks a three-token draft
 two positions at a time. At width eight the target can check all seven
@@ -83,15 +92,13 @@ The verifier commits only the matching prefix and the target's next token.
 Other backends and unsupported target formats verify one position at a time.
 Both paths use the configured draft length without confidence-based pruning.
 
-For longer CUDA requests, opt in with `draft.set_adaptive_verification(true)`.
-With seven proposals and a budget of at least 256 decode tokens after the
-first token, the session pre-captures widths 2 and 4. At 768 or more it
-also captures 1 and 8. The scheduler reads the draft IDs, probabilities
-and top-two margins together once per block, then chooses a graph using
+Adaptive verification pre-captures the eligible graphs, reads draft IDs,
+probabilities and top-two margins together once per block, then chooses a graph using
 the remaining budget and recent matches by position. Verifier replays
 return only predictions in this mode. `verification_counts` reports calls
-at widths 1, 2, 4 and 8 in that order. Calling `set_verification_width`
-restores fixed scheduling. The cost estimates were tuned on an RTX 4090.
+at widths 1, 2, 4 and 8 in that order. Use `draft.set_adaptive_verification(false)`
+to keep the configured fixed width and `true` to resume automatic selection.
+The cost estimates were tuned on an RTX 4090.
 Early stopping can leave too little work to recover the capture cost.
 
 For aligned CUDA Q4_K gate/up projections with eight routes per token,

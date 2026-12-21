@@ -112,6 +112,38 @@ impl ContextCache {
     }
 }
 
+// Size the draft ring and graph buffers from the same request policy.
+pub(super) struct Verification {
+    graphs: bool,
+    batched: Option<NorthMiniCode>,
+    policy: Option<policy::Policy>,
+    pub(super) width: usize,
+}
+
+impl Verification {
+    pub(super) fn new(model: &DSpark, tokens: usize) -> Self {
+        let device = &model.device;
+        let graphs = Target::of(device) == Target::Cuda && model.target.uses_graphs(device);
+        let batched = graphs.then(|| verification_target(model.target)).flatten();
+        let policy = (batched.is_some() && model.adaptive && model.draft_length == BLOCK)
+            .then(|| policy::Policy::new(tokens))
+            .flatten();
+        let width = if batched.is_none() {
+            1
+        } else {
+            policy
+                .as_ref()
+                .map_or(model.verification_width, |p| p.max_width())
+        };
+        Self {
+            graphs,
+            batched,
+            policy,
+            width,
+        }
+    }
+}
+
 struct Replay {
     graph: BackendGraph<Dispatch>,
     output: Tensor<2, Int>,
@@ -120,6 +152,7 @@ pub(super) struct Session<'a, 'm> {
     draft: Option<Replay>,
     verifiers: [Option<Replay>; 4],
     policy: Option<policy::Policy>,
+    width: usize,
     model: &'a DSpark<'m>,
     target: NorthCache,
     context: ContextCache,
@@ -147,23 +180,23 @@ impl<'a, 'm> Session<'a, 'm> {
         target: NorthCache,
         context: ContextCache,
         end: usize,
+        verification: Verification,
     ) -> Result<Self> {
         let device = &model.device;
         let position =
             Tensor::<1, Int>::from_data([target.position as i32], device).cast(IntDType::I32);
         let token = Tensor::<2, Int>::from_data([[0i32]], device).cast(IntDType::I32);
-        let graphs = Target::of(device) == Target::Cuda && model.target.uses_graphs(device);
-        let batched = graphs.then(|| verification_target(model.target)).flatten();
-        let policy = (batched.is_some() && model.adaptive && model.draft_length == BLOCK)
-            .then(|| policy::Policy::new(end - target.position - 1))
-            .flatten();
-        let width = policy
-            .as_ref()
-            .map_or(model.verification_width, |p| p.max_width());
+        let Verification {
+            graphs,
+            batched,
+            policy,
+            width,
+        } = verification;
         Ok(Self {
             draft: None,
             verifiers: [const { None }; 4],
             policy,
+            width,
             model,
             target,
             context,
@@ -183,13 +216,7 @@ impl<'a, 'm> Session<'a, 'm> {
     }
 
     pub(super) fn width(&self) -> usize {
-        if self.batched.is_some() {
-            self.policy
-                .as_ref()
-                .map_or(self.model.verification_width, |p| p.max_width())
-        } else {
-            1
-        }
+        self.width
     }
 
     fn prepare_verifier(&mut self) -> Result<()> {

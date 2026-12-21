@@ -132,7 +132,14 @@ mod tests {
         let p = Policy::new(256).unwrap();
         assert_eq!(p.choose(&scores, 0, 8), 4);
         assert_eq!(p.choose(&scores, 7, 8), 2);
-        assert!(Policy::new(128).is_none());
+    }
+
+    #[test]
+    fn graph_widths_follow_post_prefill_budget() {
+        assert!(Policy::new(255).is_none());
+        assert_eq!(Policy::new(256).unwrap().widths(), &[2, 4]);
+        assert_eq!(Policy::new(767).unwrap().widths(), &[2, 4]);
+        assert_eq!(Policy::new(768).unwrap().widths(), &[1, 2, 4, 8]);
     }
     #[test]
     fn history_skips_rejected_suffix_and_bonus() {

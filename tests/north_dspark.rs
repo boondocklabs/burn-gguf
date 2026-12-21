@@ -43,28 +43,7 @@ fn greedy_matches_graph_across_wrap_and_recapture() -> Result<()> {
         expected.push(id);
     }
     drop(reference);
-    assert!(companion.set_verification_width(3).is_err());
-    assert!(companion.set_draft_length(0).is_err());
-    assert!(companion.set_draft_length(8).is_err());
-    for (width, length) in [(2, 7), (4, 7), (8, 7), (4, 5), (8, 3), (2, 1)] {
-        companion.set_draft_length(length)?;
-        companion.set_verification_width(width)?;
-        let got = companion.generate(&prompt, limit, &[])?;
-        assert_eq!(got.tokens.len(), limit);
-        assert_eq!(got.draft_replays, got.blocks);
-        assert_eq!(got.verification_width, width);
-        assert!(got.verifier_replays * width >= limit - 1);
-        assert!(got.verifier_replays < limit - 1);
-        assert_eq!(got.accepted, got.accepted_by_position.iter().sum::<usize>());
-        assert!(got.accepted_by_position[length..].iter().all(|&n| n == 0));
-        assert!(got.accepted <= got.compared && got.compared <= got.proposed);
-        for (i, (&actual, &expected)) in got.tokens.iter().zip(&expected).enumerate() {
-            assert_eq!(actual, expected, "width {width} divergence at token {i}");
-        }
-    }
-    companion.set_draft_length(7)?;
-    companion.set_adaptive_verification(true);
-    for (budget, width) in [(129, 2), (257, 4), (limit, 8)] {
+    for (budget, width) in [(256, 2), (257, 4), (limit, 8)] {
         let got = companion.generate(&prompt, budget, &[])?;
         assert_eq!(got.tokens, expected[..budget]);
         assert_eq!(got.verification_width, width);
@@ -75,6 +54,40 @@ fn greedy_matches_graph_across_wrap_and_recapture() -> Result<()> {
         assert_eq!(got.draft_replays, got.blocks);
         if width == 2 {
             assert_eq!(got.verification_counts[1], got.verifier_replays);
+        }
+    }
+    // The automatic policy requires the full draft. Explicitly disabling
+    // it must also retain width two on a request eligible for adaptation.
+    for (length, adaptive) in [(3, true), (7, false)] {
+        companion.set_adaptive_verification(adaptive);
+        companion.set_draft_length(length)?;
+        let got = companion.generate(&prompt, 257, &[])?;
+        assert_eq!(got.tokens, expected[..257]);
+        assert_eq!(got.verification_width, 2);
+        assert_eq!(got.verification_counts, [0, got.verifier_replays, 0, 0]);
+    }
+    companion.set_adaptive_verification(true);
+    assert!(companion.set_verification_width(3).is_err());
+    assert!(companion.set_draft_length(0).is_err());
+    assert!(companion.set_draft_length(8).is_err());
+    for (width, length) in [(2, 7), (4, 7), (8, 7), (4, 5), (8, 3), (2, 1)] {
+        companion.set_draft_length(length)?;
+        companion.set_verification_width(width)?;
+        let got = companion.generate(&prompt, limit, &[])?;
+        assert_eq!(got.tokens.len(), limit);
+        assert_eq!(got.draft_replays, got.blocks);
+        assert_eq!(got.verification_width, width);
+        assert_eq!(
+            got.verification_counts[width.ilog2() as usize],
+            got.verifier_replays
+        );
+        assert!(got.verifier_replays * width >= limit - 1);
+        assert!(got.verifier_replays < limit - 1);
+        assert_eq!(got.accepted, got.accepted_by_position.iter().sum::<usize>());
+        assert!(got.accepted_by_position[length..].iter().all(|&n| n == 0));
+        assert!(got.accepted <= got.compared && got.compared <= got.proposed);
+        for (i, (&actual, &expected)) in got.tokens.iter().zip(&expected).enumerate() {
+            assert_eq!(actual, expected, "width {width} divergence at token {i}");
         }
     }
     Ok(())
