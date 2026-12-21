@@ -15,7 +15,10 @@ use burn::{
 use std::{collections::BTreeMap, path::Path};
 
 impl NorthMiniCode {
-    fn inference_copy(&self) -> Self {
+    /// Share the resident North weights and any loaded LoRA factors with a
+    /// cached decoder, without retaining the trainable gradient leaves.
+    /// Recreate this view after replacing or updating adapter weights.
+    pub fn inference_copy(&self) -> Self {
         let mut copy = self.valid();
         for block in &mut copy.layers {
             for adapter in [&mut block.attn.q_lora, &mut block.attn.v_lora]
