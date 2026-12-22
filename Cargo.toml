@@ -16,6 +16,7 @@ metal = ["burn/metal", "burn/wgpu-msl", "burn-cubecl/metal", "cubecl/metal", "cu
 vulkan = ["burn/vulkan", "burn-cubecl/vulkan", "cubecl/vulkan"]
 chat-tui = ["dep:ratatui", "dep:crossterm", "dep:tokenizers", "dep:tracing-subscriber", "dep:hf-hub", "dep:tui-markdown", "sampling"]
 sampling = ["dep:rand"]
+north-facet = ["dep:regex-automata", "dep:regex", "dep:facet", "dep:tokenizers", "sampling"]
 turnsense-text = ["dep:tokenizers"]
 speech = ["dep:tokenizers", "dep:rustfft", "dep:hound", "dep:caseless", "dep:unicode-normalization"]
 gguf-train = ["burn/train", "burn/tui", "dep:tokenizers"]
@@ -38,6 +39,9 @@ required-features = ["gguf-train", "cuda"]
 ane = { git = "https://github.com/computer-graphics-tools/ane", rev = "ffcb30fe6db81e0644eb52052935845f327e28eb", optional = true }
 
 [dependencies]
+facet = { version = "0.46.5", optional = true }
+regex-automata = { version = "0.4", optional = true }
+regex = { version = "1", optional = true }
 caseless = { version = "0.2.2", optional = true }
 unicode-normalization = { version = "0.1", optional = true }
 rustfft = { version = "6.4", optional = true }

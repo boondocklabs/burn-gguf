@@ -304,3 +304,26 @@ pairs. The RTX 4080 processed the same clips 2.33× faster than the M3 Pro for
 Q8_0 and 2.76× faster for Q4_K. All 112 timed transcripts matched the
 corresponding Metal outputs exactly. The GGUF and audio checksums matched
 across hosts.
+
+## North schema projection
+
+Use a matching North GGUF and tokenizer. By default this loads only the
+tied embedding/head and final norm. Set `NORTH_FULL_MODEL=1` to load all
+layers and time greedy generation with the same forced runs in both paths.
+
+```sh
+NORTH_GGUF=/path/to/North-Q4_K_M.gguf \
+NORTH_TOKENIZER=/path/to/tokenizer.json NORTH_FULL_MODEL=1 \
+cargo test --release --locked --features north-facet --lib \
+  model::cohere::schema::tests::projection_benchmark -- --ignored --nocapture
+```
+
+For native Metal use `--no-default-features --features metal,north-facet`.
+The test takes a fixed 2,048-element input and compares every selected logit
+against its original vocabulary ID. It alternates dense and indexed calls,
+discards four warmups and reports median wall time over 31 synchronized
+calls per case. Readback includes materializing an FP32 vector on the CPU.
+The input, packed weights and candidate ID tensors are already on device.
+Full-model timing uses a one-token BOS prompt and seven paired runs of a
+boolean, u32 and unit-enum object. The dense control gathers the same
+candidate IDs on device after full projection. Both bypass graph capture.

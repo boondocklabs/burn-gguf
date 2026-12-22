@@ -13,6 +13,8 @@ pub mod attention;
 pub mod attention_shard;
 pub mod decode;
 pub mod dspark;
+#[cfg(feature = "north-facet")]
+pub mod schema;
 mod lora;
 mod prefill;
 mod routed;

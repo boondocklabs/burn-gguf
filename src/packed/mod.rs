@@ -509,6 +509,18 @@ impl PackedWeight {
         None
     }
 
+    /// Each vocabulary row is a one-row expert. Reuse routed matvec without
+    /// gathering, re-packing or dequantizing an intermediate weight matrix.
+    #[cfg(feature = "north-facet")]
+    pub(crate) fn vocabulary_rows(&self, x: Tensor<2>, ids: Tensor<2, Int>) -> Tensor<2> {
+        assert_eq!(self.desc.experts, 1);
+        let mut head = self.clone();
+        head.desc.experts = self.desc.rows;
+        head.desc.rows = 1;
+        let dims = ids.dims();
+        head.routed_matmul(x, ids, false).reshape(dims)
+    }
+
     /// Batched selected-expert matmul. IDs are [tokens, selected experts].
     pub fn routed_matmul(&self, x: Tensor<2>, ids: Tensor<2, Int>, expanded: bool) -> Tensor<3> {
         assert!(

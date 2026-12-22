@@ -48,3 +48,42 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 Point the example at your local GGUF file and run `cargo run --release` from
 your project. See [`examples/north.rs`](examples/north.rs) for tokenization,
 prefill, and generation.
+
+## North structured generation
+
+Enable `north-facet` alongside your GPU backend. Add `facet = "0.46.5"`,
+`rand = "0.9"` and `tokenizers = "0.22.2"` to the calling crate. With a
+loaded `NorthMiniCode`, its ByteLevel tokenizer and a rendered prompt, reuse
+one plan across replies on the same device.
+
+```rust,ignore
+use burn_gguf::model::cohere::schema::NorthSchema;
+use burn_gguf::sampling::Sampler;
+use facet::Facet;
+
+#[derive(Facet)]
+struct Decision {
+    accepted: bool,
+    score: u8,
+}
+
+let schema = NorthSchema::compile::<Decision>(&tokenizer, &device)?;
+let mut sampler = Sampler::new(Default::default(), &[])?;
+let ids = model.generate_schema(&prompt_ids, &schema, &mut sampler, &mut rand::rng(), 64)?;
+let json = tokenizer.decode(&ids, false).map_err(anyhow::Error::msg)?;
+```
+
+The root must be a named struct. Keys follow declaration order with no
+extra whitespace. Supported fields are nested named structs, unit enums
+as quoted names, booleans, `u8`, `u32` and printable ASCII strings with
+quote, backslash, newline, carriage return and tab escapes. Use plain
+fields and variants, with optional renaming. Custom serialization and
+validation rules are outside this subset. Reset the sampler between replies.
+Generation ends at the closing brace and returns an error on truncation.
+
+The CPU compiles whole-token transitions and tracks the current state.
+The GPU projects only the candidate rows from the packed output matrix.
+Sampling uses the original token IDs on the CPU. Single-candidate runs
+skip projection and join the next prefill. This library path uses its
+own KV cache and bypasses graph replay, DSpark and chat thinking controls.
+See the [projection benchmark](BENCHMARKS.md#north-schema-projection).
