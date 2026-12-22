@@ -311,8 +311,19 @@ impl NorthAttention {
             return Ok(self.forward_cached_reference(x, device, position, past, rotary));
         }
         let [batch, seq, _] = x.dims();
-        let [mut q, k, v] =
+        let residual = (self.q_lora.is_some() || self.v_lora.is_some()).then(|| x.clone());
+        let [mut q, k, mut v] =
             PackedLinear::forward_shared([&self.q_proj, &self.k_proj, &self.v_proj], x);
+        // Apply frozen deltas before RoPE and KV writes for both prefill and
+        // all verifier rows. The reference path above handles training.
+        if let Some(input) = residual {
+            if let Some(adapter) = &self.q_lora {
+                q = q + adapter.forward(input.clone());
+            }
+            if let Some(adapter) = &self.v_lora {
+                v = v + adapter.forward(input);
+            }
+        }
         if let Some(cache) = past.as_mut() {
             if let Some(positions) = cache.graph_position.clone() {
                 assert!(cache.capacity >= cache.graph_keys + seq - 1);

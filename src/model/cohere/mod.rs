@@ -652,10 +652,9 @@ impl NorthMiniCode {
     pub(super) fn uses_graphs(&self, device: &Device) -> bool {
         self.execution.graphs
             && !device.is_autodiff()
-            && self.layers.iter().all(|layer| {
-                let attn = &layer.attn;
-                !attn.reference && attn.q_lora.is_none() && attn.v_lora.is_none()
-            })
+            // Trainable adapters force reference attention. Frozen adapters
+            // run inside the same native cache path as ordinary projections.
+            && self.layers.iter().all(|layer| !layer.attn.reference)
     }
 
     fn ensure_cubecl(device: &Device) -> anyhow::Result<()> {

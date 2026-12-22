@@ -15,6 +15,29 @@ use burn::{
 use std::{collections::BTreeMap, path::Path};
 
 impl NorthMiniCode {
+    /// Attach a saved LoRA to a freshly loaded decoder for cached inference.
+    /// Keep the decoder's original attention backend and KV precision. Only
+    /// detached factors may participate in CUDA graph capture and verification.
+    pub fn with_lora_adapter(mut self, config: LoraConfig, path: &Path) -> Result<Self> {
+        let modes: Vec<_> = self
+            .layers
+            .iter()
+            .map(|block| (block.attn.reference, block.attn.kv_cache_f16))
+            .collect();
+        self.configure_lora(config)?;
+        self.load_adapter(path)?;
+        for (block, (reference, kv_cache_f16)) in self.layers.iter_mut().zip(modes) {
+            let attn = &mut block.attn;
+            for adapter in [&mut attn.q_lora, &mut attn.v_lora].into_iter().flatten() {
+                adapter.a = adapter.a.inference_view();
+                adapter.b = adapter.b.inference_view();
+            }
+            attn.reference = reference;
+            attn.kv_cache_f16 = kv_cache_f16;
+        }
+        Ok(self)
+    }
+
     fn inference_copy(&self) -> Self {
         let mut copy = self.valid();
         for block in &mut copy.layers {
