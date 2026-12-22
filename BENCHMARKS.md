@@ -327,3 +327,32 @@ The input, packed weights and candidate ID tensors are already on device.
 Full-model timing uses a one-token BOS prompt and seven paired runs of a
 boolean, u32 and unit-enum object. The dense control gathers the same
 candidate IDs on device after full projection. Both bypass graph capture.
+
+### RTX 4090 results for North Q4_K_M
+
+North Mini Code 1.0 has 262,144 vocabulary rows in its tied Q6_K head in
+this checkpoint. The JSON plan took 102 ms to compile and upload (152
+states). Reuse it across requests. Every checked FP32 score matched exactly
+on the fixed benchmark input.
+
+| Field | Candidates | Full head | Indexed | Speedup | Full with readback | Indexed with readback |
+|---|---:|---:|---:|---:|---:|---:|
+| Boolean | 8 | 504.8 µs | 45.3 µs | 11.14× | 589.9 µs | 56.4 µs |
+| u32 | 1,000 | 497.7 µs | 39.0 µs | 12.78× | 580.5 µs | 52.8 µs |
+| ASCII string | 173,709 | 500.3 µs | 354.4 µs | 1.41× | 584.4 µs | 415.1 µs |
+
+The full-model comparison includes prompt prefill, generation and sampling.
+It excludes model loading, tokenization, grammar compilation and output
+validation. Rust tasks use rendered chat prompts and the same model instance
+as the JSON task. The two paths produced identical token IDs on all runs.
+
+| Output | Generated tokens | Full head | Indexed | Latency reduction |
+|---|---:|---:|---:|---:|
+| JSON decision | 19 | 109.17 ms | 100.31 ms | 8.1% |
+| Rust minimum | 30 | 785.94 ms | 769.45 ms | 2.1% |
+| Rust maximum | 30 | 782.50 ms | 771.62 ms | 1.4% |
+
+These are short, fixed workloads. The Rust grammar fixes the signature
+and branching structure. North chooses the operands, comparison and return
+expressions. Both functions parsed with `syn` and passed five compile-time
+assertions each. The timings do not establish a speedup for arbitrary Rust.

@@ -81,6 +81,7 @@ rand = { version = "0.9", optional = true }
 tempfile = "3.27"
 
 [dev-dependencies]
+syn = { version = "2", features = ["full"] }
 criterion = { version = "0.8.2", default-features = false, features = ["cargo_bench_support"] }
 tokenizers = { version = "0.22.2", default-features = false, features = ["fancy-regex"] }
 

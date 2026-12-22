@@ -1,4 +1,4 @@
-//! Canonical JSON constraints for North's ByteLevel tokenizer.
+//! Canonical JSON and finite syntax constraints for North's ByteLevel tokenizer.
 use super::{NorthMiniCode, prefill};
 use crate::{model::decoder::tokens, sampling::Sampler};
 use anyhow::{Context, Result, bail, ensure};
@@ -82,6 +82,46 @@ fn pattern(shape: &Shape) -> Result<String> {
     }
 }
 
+// Syntax is independent of Rust layout. A named unit field inserts a
+// literal, a struct concatenates its fields and an enum chooses a branch.
+fn syntax(shape: &Shape) -> Result<String> {
+    fn terminal(text: &str) -> Result<String> {
+        ensure!(
+            !text.is_empty() && text.bytes().all(|b| (32..127).contains(&b)),
+            "expected nonempty printable ASCII literal"
+        );
+        Ok(regex::escape(text))
+    }
+    fn sequence(fields: &[facet::Field]) -> Result<String> {
+        ensure!(!fields.is_empty(), "empty production");
+        let mut out = String::new();
+        for field in fields {
+            if field.shape().is_type::<()>() {
+                out += &terminal(field.effective_name())?;
+            } else {
+                out += &syntax(field.shape())?;
+            }
+        }
+        Ok(out)
+    }
+    match shape.ty {
+        Type::User(UserType::Struct(s)) => sequence(s.fields),
+        Type::User(UserType::Enum(e)) => {
+            let mut choices = vec![];
+            for v in e.variants {
+                choices.push(if v.data.kind == StructKind::Unit {
+                    terminal(v.effective_name())?
+                } else {
+                    sequence(v.data.fields)?
+                });
+            }
+            ensure!(!choices.is_empty(), "empty choice");
+            Ok(format!("(?:{})", choices.join("|")))
+        }
+        _ => bail!("unsupported production {}", shape.type_identifier),
+    }
+}
+
 struct State {
     ids: Vec<u32>,
     next: Vec<usize>,
@@ -89,7 +129,7 @@ struct State {
 }
 
 /// Reusable device-specific plan. Each edge consumes a whole token, even
-/// when it spans multiple JSON fields. Terminal states have no outgoing edges.
+/// when it spans multiple fields. Terminal states have no outgoing edges.
 pub struct NorthSchema {
     states: Vec<State>,
     device: Device,
@@ -104,11 +144,24 @@ impl NorthSchema {
             matches!(T::SHAPE.ty, Type::User(UserType::Struct(_))),
             "expected root struct"
         );
+        Self::from_pattern(pattern(T::SHAPE)?, tokenizer, device)
+    }
+
+    /// A finite prefix-free language. Struct fields concatenate, enum variants
+    /// alternate. Unit fields and unit variants emit their Facet names verbatim.
+    pub fn compile_syntax<T: Facet<'static>>(
+        tokenizer: &Tokenizer,
+        device: &Device,
+    ) -> Result<Self> {
+        Self::from_pattern(syntax(T::SHAPE)?, tokenizer, device)
+    }
+
+    fn from_pattern(source: String, tokenizer: &Tokenizer, device: &Device) -> Result<Self> {
         ensure!(
             matches!(tokenizer.get_decoder(), Some(DecoderWrapper::ByteLevel(_))),
             "expected North ByteLevel decoder"
         );
-        let dfa = dense::DFA::new(&format!(r"\A{}\z", pattern(T::SHAPE)?))?;
+        let dfa = dense::DFA::new(&format!(r"\A{source}\z"))?;
         let start = dfa.start_state_forward(&Input::new("").anchored(Anchored::Yes))?;
         let mut keys = vec![start];
         let mut index = HashMap::from([(start, 0)]);
@@ -131,7 +184,12 @@ impl NorthSchema {
         while states.len() < keys.len() {
             let key = keys[states.len()];
             let mut edges = vec![];
-            if !dfa.is_match_state(dfa.next_eoi_state(key)) {
+            if dfa.is_match_state(dfa.next_eoi_state(key)) {
+                ensure!(
+                    (32..127).all(|b| dfa.is_dead_state(dfa.next_state(key, b))),
+                    "grammar has ambiguous completion"
+                );
+            } else {
                 for (first, bucket) in buckets.iter().enumerate() {
                     let prefix = dfa.next_state(key, first as u8);
                     if dfa.is_dead_state(prefix) {
@@ -175,7 +233,7 @@ impl NorthSchema {
 }
 
 impl NorthMiniCode {
-    /// Generate a complete JSON object. Use the same tokenizer as the schema.
+    /// Generate one complete constrained output. Use the same tokenizer as the schema.
     /// Forced runs are appended with the next prefill, without projecting them.
     pub fn generate_schema(
         &self,

@@ -58,15 +58,20 @@ fn after<'a>(schema: &'a NorthSchema, tokenizer: &Tokenizer, prefix: &str) -> Re
     Ok(state)
 }
 
-#[test]
-#[ignore = "requires NORTH_GGUF, NORTH_TOKENIZER and a GPU"]
-fn projection_benchmark() -> Result<()> {
+fn benchmark_device() -> Device {
     #[cfg(feature = "metal")]
     let device = Device::metal();
     #[cfg(all(not(feature = "metal"), feature = "cuda"))]
     let device = Device::cuda(0);
     #[cfg(not(any(feature = "metal", feature = "cuda")))]
     let device = Device::default();
+    device
+}
+
+#[test]
+#[ignore = "requires NORTH_GGUF, NORTH_TOKENIZER and a GPU"]
+fn projection_benchmark() -> Result<()> {
+    let device = benchmark_device();
     let loader = GgufLoader::open(&std::env::var("NORTH_GGUF")?)?;
     let tokenizer =
         Tokenizer::from_file(std::env::var("NORTH_TOKENIZER")?).map_err(anyhow::Error::msg)?;
@@ -169,20 +174,38 @@ fn projection_benchmark() -> Result<()> {
         },
         &[],
     )?;
+    let ids = compare_generation(&model, &[2], &schema, &mut sampler, full_model)?;
+    let json = tokenizer.decode(&ids, false).map_err(anyhow::Error::msg)?;
+    println!("full_model={full_model} greedy parity: {json}");
+    assert!(regex::Regex::new(&format!(r"\A{}\z", pattern(Decision::SHAPE)?))?.is_match(&json));
+    if full_model {
+        rust_source::generate_rust(&model, &loader, &tokenizer, &device)?;
+    }
+    Ok(())
+}
+
+fn compare_generation(
+    model: &NorthMiniCode,
+    prompt: &[u32],
+    schema: &NorthSchema,
+    sampler: &mut Sampler,
+    full_model: bool,
+) -> Result<Vec<u32>> {
+    let head = model.lm_head.weight.as_ref().unwrap();
     // Both paths use identical constraint transitions, forced runs and greedy
     // sampling. The dense control gathers legal scores only after projection.
     let mut run = |indexed: bool| -> Result<_> {
         sampler.reset();
         let start = Instant::now();
         let ids = if indexed {
-            model.generate_schema(&[2], &schema, &mut sampler, &mut rand::rng(), 64)?
+            model.generate_schema(prompt, schema, sampler, &mut rand::rng(), 96)?
         } else {
             model.generate_with_projection(
-                &[2],
-                &schema,
-                &mut sampler,
+                prompt,
+                schema,
+                sampler,
                 &mut rand::rng(),
-                64,
+                96,
                 |x, rows| Ok(head.matmul(x, 0).select(1, rows.flatten(0, 1))),
             )?
         };
@@ -190,8 +213,6 @@ fn projection_benchmark() -> Result<()> {
     };
     let (ids, _) = run(true)?;
     assert_eq!(ids, run(false)?.0);
-    let json = tokenizer.decode(&ids, false).map_err(anyhow::Error::msg)?;
-    println!("full_model={full_model} greedy parity: {json}");
     if full_model {
         let mut times = [vec![], vec![]];
         for i in 0..7 {
@@ -212,6 +233,7 @@ fn projection_benchmark() -> Result<()> {
             times[1][3]
         );
     }
-    assert!(regex::Regex::new(&format!(r"\A{}\z", pattern(Decision::SHAPE)?))?.is_match(&json));
-    Ok(())
+    Ok(ids)
 }
+
+mod rust_source;

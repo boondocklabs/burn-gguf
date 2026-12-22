@@ -87,3 +87,26 @@ Sampling uses the original token IDs on the CPU. Single-candidate runs
 skip projection and join the next prefill. This library path uses its
 own KV cache and bypasses graph replay, DSpark and chat thinking controls.
 See the [projection benchmark](BENCHMARKS.md#north-schema-projection).
+
+### Constraining Rust source
+
+Use `NorthSchema::compile_syntax::<Function>(&tokenizer, &device)` with
+the same generation API. A struct concatenates fields in declaration order.
+An enum chooses one variant. Unit fields and unit variants contribute their
+Facet names as literal text, including spaces and punctuation. For example,
+`#[facet(rename = "<=")] Le` allows the two-character comparison.
+Payload variants contribute the sequence of their fields.
+
+Keep productions finite, nonempty and printable ASCII. End the root with
+a delimiter so no complete output is a prefix of another. The
+[small Rust grammar](src/model/cohere/schema/tests/rust_source.rs) fixes the
+function signature and `if/else` structure, leaving operands, comparison
+and return values to North. It validates the result with upstream `syn`
+and checks behavior with `rustc` constant assertions. The grammar alone
+does not guarantee correct behavior.
+
+```sh
+NORTH_FULL_MODEL=1 NORTH_GGUF=/path/to/North-Q4_K_M.gguf NORTH_TOKENIZER=/path/to/tokenizer.json \
+cargo test --release --locked --features north-facet --lib \
+  schema::tests::projection_benchmark -- --ignored --nocapture
+```

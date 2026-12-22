@@ -973,6 +973,7 @@ dependencies = [
  "safetensors",
  "serde",
  "serde_json",
+ "syn 2.0.119",
  "tempfile",
  "thiserror 2.0.21",
  "tokenizers",
