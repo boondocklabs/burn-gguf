@@ -538,7 +538,12 @@ impl PackedWeight {
         );
         assert_eq!(x.device(), self.storage.device());
         assert_eq!(ids.device(), self.storage.device());
-        if self.typed_kernels && !self.q8_activations {
+        // Q4_0 has a grouped tensor-core path for routed prefill only.
+        // Keep single-token dispatch on the dedicated SIMD32 kernel.
+        let q4_prefill = tokens > 1
+            && self.tensor_cores == TensorCoreMode::Prefill
+            && self.desc.format.id() == gguf_rs::GGMLType::Q4_0 as u32;
+        if (self.typed_kernels || q4_prefill) && !self.q8_activations {
             return Tensor::from_dispatch(Dispatch::gguf_typed_routed_matmul(
                 x.cast(FloatDType::F32).into_dispatch(),
                 self.storage.clone().into_dispatch(),
@@ -1436,8 +1441,17 @@ fn launch_routed(
     });
     let shape = Shape::new([tokens, selected, rows]);
     assert!(shape.num_elements() <= u32::MAX as usize);
+    let q4_prefill = format == gguf_rs::GGMLType::Q4_0 as u32
+        && tokens > 1
+        && up.is_none()
+        && experts <= 256
+        && typed
+            .as_ref()
+            .is_some_and(|opts| opts.precision == PackedMatmulPrecision::F16)
+        && crate::target::Target::cube(&lhs.device) == crate::target::Target::Cuda
+        && typed::supports_tensor_core(&lhs.client);
     if !q8_activations
-        && typed::supports(format)
+        && (typed::supports(format) || q4_prefill)
         && up
             .as_ref()
             .is_none_or(|(_, up_format)| *up_format == format)

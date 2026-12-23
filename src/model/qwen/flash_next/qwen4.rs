@@ -1,6 +1,7 @@
 //! Qwen4-35B-A3B text decoder. Dense projections and fused expert stacks
 //! stay packed on device. Only the n-gram lookup table stays on the host.
 use super::{FlashNext, FlashNextCache, Ple, Weights, decode};
+use crate::packed::TensorCoreMode;
 use crate::{DecoderModel, GgufLoader, LoadOptions, Model, ModelInfo, PackedWeight};
 use anyhow::{Result, ensure};
 use burn::tensor::{Device, Int, IntDType, Tensor, TensorData, activation};
@@ -165,8 +166,18 @@ impl DecoderModel for Qwen4 {
         let mut experts = Vec::with_capacity(LAYERS);
         for layer in 0..LAYERS {
             let prefix = format!("model.language_model.layers.{layer}.mlp.experts");
-            let gate_up = loader.tensor_gpu(&format!("{prefix}.gate_up_proj"), device)?;
-            let down = loader.tensor_gpu(&format!("{prefix}.down_proj"), device)?;
+            let gate_up = loader.tensor_gpu_typed(
+                &format!("{prefix}.gate_up_proj"),
+                device,
+                TensorCoreMode::Prefill,
+                false,
+            )?;
+            let down = loader.tensor_gpu_typed(
+                &format!("{prefix}.down_proj"),
+                device,
+                TensorCoreMode::Prefill,
+                false,
+            )?;
             ensure!(
                 gate_up.shape() == [256, 1024, WIDTH] && down.shape() == [256, WIDTH, 512],
                 "invalid experts in layer {layer}"
@@ -195,7 +206,11 @@ impl DecoderModel for Qwen4 {
         cache.ids.len()
     }
     fn prefill_chunk_size(&self, _: usize) -> usize {
-        128
+        if graph::supported(&self.core.device) {
+            512
+        } else {
+            128
+        }
     }
 
     fn append(&self, ids: Tensor<2, Int>, cache: &mut Self::Cache) -> Result<Tensor<3>> {

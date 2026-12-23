@@ -56,9 +56,10 @@ The burn-gguf profile keeps the 256 experts per layer in fused Q4_0 stacks
 and uses Q8_0 for dense projections. The GPU holds about 19.68 GiB of weights.
 Another 20.27 GiB of n-gram tables stay memory-mapped on the host. A local SSD
 helps with random lookups. The KV cache grows with the prompt, so the full
-checkpoint context length can exceed a 24 GiB card's capacity. The decoder
-prefills up to 128 tokens per chunk and uses FP16 tensor-core operands for
-batched dense projections on supported GPUs. Decode activations and KV state
+checkpoint context length can exceed a 24 GiB card's capacity. CUDA prefill
+uses chunks of up to 512 tokens and, on supported devices, groups tokens by
+expert for FP16 tensor-core projections with FP32 accumulation. Other
+backends retain 128-token chunks. Decode activations and KV state
 stay in F32. CUDA sessions warm up on two decode tokens and replay a graph
 through token 2,048. Longer contexts use eager decode with the same cache.
 Vision and multi-token prediction weights are omitted. See the

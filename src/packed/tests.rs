@@ -2369,7 +2369,7 @@ fn paired_q8_decode_matches_individual_cuda() {
 #[cfg(feature = "cuda")]
 #[test]
 #[ignore = "requires CUDA"]
-fn q4_0_routed_decode_matches_host_cuda() {
+fn q4_0_routed_decode_and_prefill_match_host_cuda() {
     let device = Device::cuda(0);
     let rows = 12;
     let experts = 4;
@@ -2384,27 +2384,36 @@ fn q4_0_routed_decode_matches_host_cuda() {
         }
         let shape = Shape::new([experts, rows, cols]);
         let dense = floats(decode_tensor(&raw, shape.clone(), gguf_rs::GGMLType::Q4_0).unwrap());
-        let weights =
-            PackedWeight::from_gguf(&raw, shape, gguf_rs::GGMLType::Q4_0 as u32, &device).unwrap();
-        let routes = [3i32, 0, 3, -1];
-        let n = if expanded { routes.len() } else { 1 };
-        let values: Vec<_> = (0..n * cols)
-            .map(|i| ((i * 19 % 31) as f32 - 15.) / 16.)
-            .collect();
-        let x = Tensor::from_data(TensorData::new(values.clone(), [n, cols]), &device);
-        let ids = Tensor::from_data([routes], &device);
-        let result = floats(weights.routed_matmul(x, ids, expanded).into_data());
-        for (r, &id) in routes.iter().enumerate() {
-            for row in 0..rows {
-                let y = result[r * rows + row];
-                if id < 0 {
-                    assert!(y.is_nan());
-                    continue;
+        let weights = PackedWeight::from_gguf(&raw, shape, gguf_rs::GGMLType::Q4_0 as u32, &device)
+            .unwrap()
+            .with_typed_kernels(TensorCoreMode::Prefill);
+        // Multiple groups for expert 3, a partial group, repeated IDs
+        // and invalid IDs exercise both input layouts and the scatter.
+        let routes = [
+            3i32, 0, 3, -1, 1, 3, 4, 3, 3, 0, 1, 3, 3, 3, 3, 3, 3, -2, 0, 0,
+        ];
+        let routes = routes.repeat(5);
+        for tokens in [1, 2, 5, 25] {
+            let routes = &routes[..tokens * 4];
+            let n = if expanded { routes.len() } else { tokens };
+            let values: Vec<_> = (0..n * cols)
+                .map(|i| ((i * 19 % 31) as f32 - 15.) / 16.)
+                .collect();
+            let x = Tensor::from_data(TensorData::new(values.clone(), [n, cols]), &device);
+            let ids = Tensor::from_data(TensorData::new(routes.to_vec(), [tokens, 4]), &device);
+            let result = floats(weights.routed_matmul(x, ids, expanded).into_data());
+            for (r, &id) in routes.iter().enumerate() {
+                for row in 0..rows {
+                    let y = result[r * rows + row];
+                    if id < 0 || id as usize >= experts {
+                        assert!(y.is_nan());
+                        continue;
+                    }
+                    let w = (id as usize * rows + row) * cols;
+                    let offset = if expanded { r * cols } else { r / 4 * cols };
+                    let expected: f32 = (0..cols).map(|i| dense[w + i] * values[offset + i]).sum();
+                    assert_eq!(y, expected);
                 }
-                let w = (id as usize * rows + row) * cols;
-                let offset = if expanded { r * cols } else { 0 };
-                let expected: f32 = (0..cols).map(|i| dense[w + i] * values[offset + i]).sum();
-                assert_eq!(y, expected);
             }
         }
     }

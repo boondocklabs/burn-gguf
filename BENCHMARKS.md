@@ -339,6 +339,48 @@ profiles now live with the Rust adapter in the Infer workspace.
 
 ## Qwen4-35B-A3B on RTX 4090
 
+### Grouped Q4_0 expert prefill at 1K
+
+On Ryzen's RTX 4090, grouping token routes by expert and using the existing
+FP16 tensor-core kernels with FP32 accumulation raised median prefill from
+849.52 to **1,858.05 tok/s** (2.19×). The GGUF file is unchanged. The
+[benchmark command](#optimized-1k-run) uses 1,024 fixed prompt tokens,
+a 128-token warm-up and three trials. Times exclude loading and tokenization.
+
+| CUDA prefill | Chunk | Prefill tok/s | Decode tok/s |
+| --- | ---: | ---: | ---: |
+| Previous build (`4bc5c5f`) | 128 | 849.52 | 149.76 |
+| Grouped tensor cores | 512 | 1,858.05 | 149.45 |
+| Grouped tensor cores, single chunk experiment | 1,024 | 1,850.29 | 149.26 |
+
+The 512-token trials took 1.038, 0.551 and 0.549 seconds. A single
+1,024-token chunk took 2.025, 0.553 and 0.512 seconds. We kept 512
+because it had lower first-use overhead and similar median throughput.
+The first trial for each size includes compilation and tuning of new shapes.
+
+Separate Nsight Systems traces of the second 1K prompt on each build
+show where the GPU time went. Times are sums of kernel durations in ms.
+
+| Kernel family | Previous build | Grouped, 512 tokens per chunk |
+| --- | ---: | ---: |
+| Routed expert projections | 780.9 | 190.7 |
+| Dense tensor-core projections | 264.8 | 238.4 |
+| DeltaNet recurrence | 57.3 | 54.8 |
+| Attention prefill | 22.5 | 19.6 |
+
+For comparison, the [North benchmark](#north-mini-code-on-rtx-4090)
+reported 15,456 tok/s, or about 66 ms for the whole prompt. North uses
+prepacked FP8 dense projections and block-scaled INT8 routed projections.
+Qwen4 unpacks Q8_0 dense and Q4_0 expert matrices into FP16 operands during
+execution. Its 30 recurrent layers also update state sequentially along
+the token dimension. These measurements use different models and fixtures.
+
+The 512-token build matched the previous build's top token on all 104 fixed
+decode inputs. Mean cosine similarity across logit vectors was 0.9946
+(minimum 0.9388). The precision and chunk changes can affect sampling.
+With the updated prefill, graph and eager logits matched exactly over the
+104 steps and the 16-step sparse handoff check.
+
 ### Routed Q4_0 and mixer optimization at 1K
 
 Median throughput over three trials on Ryzen's RTX 4090 using the same

@@ -11,7 +11,7 @@ use crate::{
     quantized_format::{
         PackedTensor, QuantFormat,
         gguf::{
-            AlignedF32, BF16, F16, F32, GGMLType, Q4_K, Q5_K, Q6_K, Q6_K_PAIR_ALIGNED_ID,
+            AlignedF32, BF16, F16, F32, GGMLType, Q4_0, Q4_K, Q5_K, Q6_K, Q6_K_PAIR_ALIGNED_ID,
             Q6_KPairAligned, Q8_0,
         },
     },
@@ -233,6 +233,7 @@ fn dispatch(
             Ok(GGMLType::F16) => launch_for::<F16>,
             Ok(GGMLType::BF16) => launch_for::<BF16>,
             Ok(GGMLType::Q8_0) => launch_for::<Q8_0>,
+            Ok(GGMLType::Q4_0) => launch_for::<Q4_0>,
             Ok(GGMLType::Q4_K) => launch_for::<Q4_K>,
             Ok(GGMLType::Q5_K) => launch_for::<Q5_K>,
             Ok(GGMLType::Q6_K) => launch_for::<Q6_K>,
