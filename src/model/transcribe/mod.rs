@@ -331,6 +331,26 @@ impl TranscribeNano {
         language: Option<&str>,
         mode: TranscriptMode,
     ) -> Result<TimedTranscript> {
+        Ok(self
+            .transcribe_timed_with_draft_async(pcm, language, mode, &[], 0)
+            .await?
+            .0)
+    }
+
+    /// Use the original encoder for both verification and alignment. An empty
+    /// proposal or zero width preserves the standard optimized greedy decoder.
+    pub async fn transcribe_timed_with_draft_async(
+        &self,
+        pcm: &[f32],
+        language: Option<&str>,
+        mode: TranscriptMode,
+        proposal: &[u32],
+        width: usize,
+    ) -> Result<(TimedTranscript, Option<Correction>)> {
+        ensure!(
+            width <= 64 && proposal.iter().all(|&id| id < 16384),
+            "invalid draft or verification width"
+        );
         let heads = self.alignment.as_ref().context(
             "timestamps require alignment_tokenizer/tokenizer.json and both auxiliary heads. \
              Reconvert text-only GGUF files with the Nano profile",
@@ -347,8 +367,15 @@ impl TranscribeNano {
             }
             Ok(())
         })?;
-        let text = self.decode(encoded, &prompt).await?;
-        heads
+        let (text, verification) = if proposal.is_empty() || width == 0 {
+            (self.decode(encoded, &prompt).await?, None)
+        } else {
+            let verified = self
+                .verify_prefix(encoded, proposal, width, language, mode)
+                .await?;
+            (verified.text.clone(), Some(verified))
+        };
+        let timed = heads
             .align(
                 &self.tokenizer,
                 text,
@@ -357,7 +384,8 @@ impl TranscribeNano {
                 ctc.context("missing CTC layer")?,
                 boundary.context("missing boundary layer")?,
             )
-            .await
+            .await?;
+        Ok((timed, verification))
     }
 
     fn mel(&self, pcm: &[f32]) -> Result<Tensor<2>> {

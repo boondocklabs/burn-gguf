@@ -290,6 +290,11 @@ impl<M: std::ops::Deref<Target = TranscribeNano>> Stream<M> {
         })
     }
 
+    /// Decoder candidates only. Do not commit them without verification.
+    pub fn proposal_ids(&self) -> &[u32] {
+        &self.proposal
+    }
+
     /// Last verified correction followed by any newly emitted CTC tokens.
     pub fn proposal_text(&self) -> Result<String> {
         self.model.text(&self.proposal)
