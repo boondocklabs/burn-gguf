@@ -784,3 +784,52 @@ NORTH_SCREEN=1 "$BIN" long_rust_program --ignored --nocapture
 NORTH_RUNS=0 nsys profile --trace=cuda --sample=none --cpuctxsw=none \
   --cuda-graph-trace=node --export=sqlite -o open-rust "$BIN" long_rust_program --ignored --nocapture
 ```
+
+### Semantic DAG specialization and replay
+
+On `ryzen.local`, the [semantic benchmark](src/model/cohere/schema/semantic/tests.rs)
+uses the RTX 4090, North Mini Code Q4_K_M and FP8 prefill. A 16-token prompt
+drives a finite 109-token Rust function. The graph chooses a local variable
+name, then a boolean condition and twelve integer references. Each reference
+starts with 26 single-letter possibilities. Lookup against a four-parameter
+external catalog and the current lexical scope leaves two boolean names or
+three integer names. The choice of local declaration changes which third
+integer name is visible.
+
+The CPU examined 191 distinct states and 841 edges from a 110-node template.
+The filtered graph had 186 nodes after suffix sharing. Binding took 117.6 µs
+median over 101 builds, excluding device upload. Reuse this graph across
+prompts with the same semantic environment.
+
+| Generation path | Median request | Observed range |
+|---|---:|---:|
+| Full vocabulary projection then gather legal rows | 351.79 ms | 345.99–352.59 ms |
+| Indexed projection, same host sampler | 345.20 ms | 339.39–345.82 ms |
+| Combined greedy CUDA DAG replay | 199.37 ms | 197.40–206.10 ms |
+
+The modes rotated order for 15 warm requests each after one warmup. Times
+include prompt processing and exclude session setup and capture. Every run
+matched the full-projection reference token for token. All three modes use
+the same semantic constraints. Indexed projection saved 1.9% in the host
+sampler. The 1.76× overall speedup includes combined replay and batching
+of deterministic runs. It does not isolate the effect of semantic pruning.
+No draft model was used. The output passed `syn` and a separate Rust 2024
+metadata compilation. The two generated branches were identical and the
+standalone function and parameter `d` were unused.
+
+The separate CPU benchmark enumerated a closed catalog with one matching
+type per eight symbols. Each synthetic spelling used one ID per ASCII byte.
+Build time is a single measurement for enumeration, prefix sharing and graph
+validation. Binding is the median of 21 runs, excluding result traversal.
+
+| Names | Surviving names | Build | Bind |
+|---:|---:|---:|---:|
+| 64 | 8 | 54.6 µs | 29.2 µs |
+| 1,024 | 128 | 417.6 µs | 387.3 µs |
+| 8,192 | 1,024 | 2.78 ms | 3.29 ms |
+
+```sh
+NORTH_GGUF=/path/to/North-Q4_K_M.gguf NORTH_TOKENIZER=/path/to/tokenizer.json \
+cargo test --release --locked --features north-rust --lib schema::semantic::tests \
+  -- --ignored --test-threads=1 --nocapture
+```

@@ -421,6 +421,7 @@ pub use graph::{DagSession, NorthSchemaSession, SyntaxDag};
 pub use graph::{RustGrammar, RustOutput};
 
 mod pest;
+pub mod semantic;
 #[cfg(test)]
 mod tests;
 

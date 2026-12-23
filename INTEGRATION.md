@@ -301,3 +301,54 @@ change subsequent choices on other prompts.
 
 Use `generate_rust` for open Rust files. It keeps the parser on the CPU
 and separately rejects invalid item starts such as top-level numbers.
+
+### Semantic token DAGs
+
+With `north-facet`, use the [stack machine](docs/north-semantic-constraints.md)
+to filter a finite token language by lexical scope, nominal types, members
+and function signatures. The following CUDA example allows either a local
+integer or an external integer as the return expression.
+
+```rust,ignore
+use burn_gguf::model::cohere::schema::{
+    DagSession,
+    semantic::{Budget, Builder, Catalog, Op::*, Symbol, Type},
+};
+
+let ids = |s: &str| -> anyhow::Result<Vec<u32>> {
+    Ok(tokenizer.encode(s, false).map_err(anyhow::Error::msg)?.get_ids().to_vec())
+};
+let value = |s: &str| Symbol::new("value", s);
+let int = Type::Named("i32".into());
+let mut api = Catalog::closed();
+api.insert(value("count"), int.clone());
+api.insert(value("enabled"), Type::Named("bool".into()));
+
+let mut program = Builder::default();
+program.fragment(&ids("fn f(count: i32, enabled: bool) -> i32 { ")?, [EnterScope])?;
+program.fragment(&ids("let n = 1; ")?, [
+    Push(int.clone()), Bind(value("n")), Expect(int),
+])?;
+program.reference(&api, "value", &["n"], |s| ids(&format!("{s} ")))?;
+program.fragment(&ids("}")?, [EndExpect, LeaveScope])?;
+
+let bound = program.build()?.bind(&api, Budget::default())?;
+let dag = bound.to_syntax_dag(&device)?;
+let mut session = DagSession::new(&model, &dag, prompt.len() + dag.max_tokens())?;
+let output = session.generate(&prompt, dag.max_tokens())?;
+```
+
+Use `bound.to_schema(&device)` for the sampler path. To plug in an index,
+implement `SymbolProvider::lookup`. `Providers(&[&workspace, &dependencies])`
+checks sources in order after lexical scopes. Only `Lookup::Missing` falls
+through. `Lookup::Unknown` preserves candidates and prevents lower-priority
+bindings from hiding uncertainty. `Catalog::default()` is open and
+`Catalog::closed()` treats missing keys as conclusive.
+
+For `reference`, implement exhaustive `names` and supply all possible local
+spellings. If enumeration is incomplete, use `choice` with an explicit
+finite domain and attach `Resolve` and `Check` to each alternative. Unknown
+lookup preserves existing edges only. The engine cannot introduce tokens
+absent from the original graph. Keep providers stable during construction
+and binding. Rebind after type or visibility changes and rebuild enumerated
+slots after names change. The caller supplies annotations explicitly.
