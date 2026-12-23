@@ -384,8 +384,11 @@ The incremental adapter processes completed statements and braces, using
 the Rust lexer on the unfinished suffix. Existing syntax checks still
 re-lex the candidate prefix. Supported cases include simple lexical
 bindings, explicit primitive annotations, boolean and suffixed integer
-literals, direct calls with atomic arguments, member reads, and simple
-function return expressions. The initializer sees the previous binding.
+literals, grouped expressions, nested calls, qualified paths, member and
+method chains, comparisons and logical operators. A method signature lists
+the explicit arguments only. Comparisons produce bool without checking
+operator trait implementations. Logical operators check both operands as
+bool. Unsupported expressions and nesting beyond 32 levels yield unknown. The initializer sees the previous binding.
 A token can carry multiple events. Failed trials discard all stack changes
 before the next candidate is scored. Draft screening remains syntactic.
 Only target selection advances the semantic state.
@@ -454,10 +457,63 @@ both open and typed positions and batches with multiple typed positions,
 respectively. These counts can overlap. Excluded logits are unavailable during indexed
 scoring, so only the dense benchmark can count rejected winners.
 
-This policy restricts recognized, explicitly typed simple let initializers
-to a single ASCII constant path ending in a semicolon. It excludes operators,
-nested paths and calls there. Matching starts at a token boundary after
-`crate` or within the path. Unrecognized prefixes, unsupported formatting,
-or types without eligible candidates keep ordinary decoding. A token that
-spans the whole reference can bypass the policy. Always check the result
-with the compiler.
+Recognized slots include explicitly typed simple let, const and static
+initializers, direct returns in simple functions with primitive results,
+and the final operand of simple boolean expressions such as
+`let ok: bool = ready && crate::ENABLED;`. The selected path must end in
+a semicolon. For external modules the full namespace and both colons must
+already be present. For `crate` matching can start after the keyword.
+Unrecognized prefixes or types without eligible candidates keep ordinary
+decoding. A token spanning the whole reference can bypass the policy.
+Always check the result with the compiler.
+
+### Standard library and Cargo dependencies
+
+`RustdocSymbols` reads selected modules from local rustdoc HTML. Use the
+target toolchain's installed rust-docs and freshly generated dependency docs.
+Prepare the inputs in the trusted project with the same target and feature
+selection used for compilation. Cargo doc can execute build scripts.
+
+```sh
+rustc --print sysroot
+cargo metadata --locked --format-version 1 > metadata.json
+cargo doc --locked --package example --lib
+```
+
+For a workspace package named `example` with a dependency declared as
+`search = { package = "memchr", version = "2" }`, the resolved Cargo name
+is `search`. Pass the sysroot above and the directory containing the
+dependency docs (usually `target/doc`).
+
+```rust,ignore
+use burn_gguf::model::cohere::schema::{RustGrammar, RustSemantics, RustdocSymbols};
+use std::sync::Arc;
+
+let metadata = serde_json::from_slice(&std::fs::read("metadata.json")?)?;
+let mut api = RustdocSymbols::new(sysroot)
+    .with_dependencies(&metadata, "example", doc_dir)?;
+api.index_module("std::process")?;
+api.index_module("std::f32::consts")?;
+api.index_module("search")?;
+let angles = api.constant_subset("std::f32::consts", &["PI", "TAU"])?;
+let grammar = RustGrammar::new(&tokenizer)?
+    .with_symbols(Arc::new(api))
+    .with_semantics(RustSemantics::Cuda)
+    .with_module_constants("std::f32::consts", &angles)?;
+```
+
+The incremental checker can reject `search::memchr(false, buf)` because
+the first parameter is u8. Lookup covers fully qualified paths in indexed
+modules of std, core, alloc and normal direct library dependencies. It
+extracts primitive constants and simple free function signatures. Missing
+pages, unsupported signatures and unrecognized types remain unknown.
+HTML format changes, stale docs, platform differences, imports and local
+module shadowing can affect results. There is no automatic resolution of
+traits, generic substitutions, re-exports without their own declaration
+pages or `use` aliases.
+
+The open index alone never restricts the vocabulary. The optional
+`constant_subset` call deliberately limits this task to PI and TAU after
+a compatible prefix such as `let angle: f32 = std::f32::consts::`.
+Register additional namespaces with separate `with_module_constants`
+calls. Build these snapshots before generation.

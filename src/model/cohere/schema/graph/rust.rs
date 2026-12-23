@@ -5,8 +5,10 @@ use super::*;
 use ra_ap_parser::{Edition, LexedStr, Step, SyntaxKind::*, TopEntryPoint};
 
 mod projection;
+mod rustdoc;
 mod semantics;
 pub use projection::ProjectionStats;
+pub use rustdoc::RustdocSymbols;
 pub(in crate::model::cohere) use semantics::Cursor as RustCursor;
 pub use semantics::RustSemantics;
 
@@ -79,7 +81,7 @@ fn closing_fence(source: &[u8], piece: &[u8]) -> bool {
 }
 
 pub struct RustGrammar {
-    references: Option<projection::References>,
+    references: Vec<projection::References>,
     mode: RustSemantics,
     provider: Option<
         std::sync::Arc<dyn crate::model::cohere::schema::semantic::SymbolProvider + Send + Sync>,
@@ -208,7 +210,7 @@ impl RustGrammar {
         Ok(Self {
             bytes,
             stops,
-            references: None,
+            references: vec![],
             mode: RustSemantics::Off,
             provider: None,
         })
@@ -340,7 +342,7 @@ mod tests {
     fn lazy_candidate_fallback() -> Result<()> {
         let mut semantics = RustCursor::default();
         let grammar = RustGrammar {
-            references: None,
+            references: vec![],
             mode: RustSemantics::Off,
             provider: None,
             bytes: HashMap::from([(0, b"]".to_vec()), (1, b"}".to_vec()), (2, b"42".to_vec())]),

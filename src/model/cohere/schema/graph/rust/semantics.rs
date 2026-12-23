@@ -103,26 +103,111 @@ fn atom(s: &str) -> Op {
     }
 }
 
+// Translate only complete expressions. An unsupported construct (e.g.
+// a turbofish or closure) must not leave a partial call on either stack.
 fn expression(words: &[&str], ops: &mut Vec<Op>) {
-    match words {
-        [one] => ops.push(atom(one)),
-        [owner, ".", field] if ident(owner) && ident(field) => {
-            ops.extend([Resolve(symbol(owner)), Member((*field).into())]);
+    let mark = ops.len();
+    let mut rest = words;
+    if !logical(&mut rest, ops, 32) || !rest.is_empty() {
+        ops.truncate(mark);
+        ops.push(Push(Type::Unknown));
+    }
+}
+
+fn logical(rest: &mut &[&str], ops: &mut Vec<Op>, depth: usize) -> bool {
+    if depth == 0 || !comparison(rest, ops, depth) {
+        return false;
+    }
+    // Both logical operators have the same operand and result constraints.
+    while let ["&", "&", tail @ ..] | ["|", "|", tail @ ..] = *rest {
+        *rest = tail;
+        ops.extend([Expect(primitive("bool")), Check]);
+        if !comparison(rest, ops, depth) {
+            return false;
         }
-        [callee, "(", args @ .., ")"]
-            if ident(callee)
-                && args
-                    .iter()
-                    .enumerate()
-                    .all(|(i, t)| if i % 2 == 0 { *t != "," } else { *t == "," }) =>
-        {
-            ops.extend([Resolve(symbol(callee)), BeginCall]);
-            for arg in args.iter().step_by(2) {
-                ops.extend([atom(arg), Argument]);
+        ops.extend([Check, EndExpect, Push(primitive("bool"))]);
+    }
+    true
+}
+
+fn comparison(rest: &mut &[&str], ops: &mut Vec<Op>, depth: usize) -> bool {
+    if !primary(rest, ops, depth) {
+        return false;
+    }
+    let (["=" | "!" | "<" | ">", "=", tail @ ..] | ["<" | ">", tail @ ..]) = *rest else {
+        return true;
+    };
+    *rest = tail;
+    // PartialEq and PartialOrd allow different operand types. Only the
+    // result is known without resolving trait implementations.
+    ops.extend([Expect(Type::Unknown), Check]);
+    if !primary(rest, ops, depth) {
+        return false;
+    }
+    ops.extend([Check, EndExpect, Push(primitive("bool"))]);
+    true
+}
+
+fn primary(rest: &mut &[&str], ops: &mut Vec<Op>, depth: usize) -> bool {
+    match *rest {
+        ["(", tail @ ..] => {
+            *rest = tail;
+            if !logical(rest, ops, depth - 1) {
+                return false;
             }
-            ops.push(EndCall);
+            let [")", tail @ ..] = *rest else {
+                return false;
+            };
+            *rest = tail;
         }
-        _ => ops.push(Push(Type::Unknown)),
+        [first, ":", ":", second, tail @ ..] if ident(first) && ident(second) => {
+            let mut namespace = first.to_string();
+            let mut name = *second;
+            *rest = tail;
+            while let [":", ":", next, tail @ ..] = *rest {
+                if !ident(next) {
+                    return false;
+                }
+                namespace.push_str("::");
+                namespace.push_str(name);
+                name = next;
+                *rest = tail;
+            }
+            ops.push(Resolve(Symbol::new(namespace, name)));
+        }
+        [one, tail @ ..]
+            if ident(one) || one.starts_with(char::is_numeric) || one.starts_with(['"', '\'']) =>
+        {
+            ops.push(atom(one));
+            *rest = tail;
+        }
+        _ => return false,
+    }
+    loop {
+        match *rest {
+            [".", field, tail @ ..] if ident(field) && *field != "await" => {
+                ops.push(Member((*field).into()));
+                *rest = tail;
+            }
+            ["(", tail @ ..] => {
+                *rest = tail;
+                ops.push(BeginCall);
+                while !rest.starts_with(&[")"]) {
+                    if !logical(rest, ops, depth - 1) {
+                        return false;
+                    }
+                    ops.push(Argument);
+                    let [",", tail @ ..] = *rest else { break };
+                    *rest = tail;
+                }
+                let [")", tail @ ..] = *rest else {
+                    return false;
+                };
+                *rest = tail;
+                ops.push(EndCall);
+            }
+            _ => return true,
+        }
     }
 }
 
@@ -133,7 +218,7 @@ fn statement(words: &[&str], ops: &mut Vec<Op>) {
                 expression(rhs, ops);
                 ops.push(Check);
             }
-            [_, "(", .., ")"] => {
+            [_, .., ")"] => {
                 expression(words, ops);
                 ops.extend([Expect(Type::Unknown), Check, EndExpect]);
             }
@@ -344,6 +429,12 @@ mod tests {
         assert!(!push(b"let bad: u32 = ok;")?);
         assert!(!push(b"let bad = test(false);")?);
         assert!(!push(b"let bad = test(x, x);")?);
+        assert!(push(b"let yes:bool = (test((x)) && ok) || (x > 0);")?);
+        assert!(!push(b"let bad:u32 = x == 1u32;")?);
+        assert!(!push(b"let bad = ok && x;")?);
+        assert!(!push(b"let bad = test(test(x));")?);
+        assert!(!push(b"let bad = test((x != 2u32));")?);
+        assert!(push(b"let unknown = test(custom::<A,B>(x));")?);
         // Reject a piece containing two statements without leaking the first binding.
         assert!(!push(b"let x = false; let bad: bool = 2u32;")?);
         assert!(push(
@@ -380,13 +471,39 @@ mod selection {
         let mut catalog = Catalog::default();
         catalog.insert(symbol("options"), Type::Named("Options".into()));
         catalog.insert(Symbol::member("Options", "enabled"), primitive("bool"));
-        let mut cursor = Cursor {
+        catalog.insert(
+            Symbol::member("Options", "read"),
+            Type::Function {
+                params: vec![primitive("bool")],
+                result: Box::new(Type::Named("Options".into())),
+            },
+        );
+        catalog.insert(
+            Symbol::new("dep::math", "test"),
+            Type::Function {
+                params: vec![primitive("u32")],
+                result: Box::new(primitive("bool")),
+            },
+        );
+        catalog.insert(Symbol::new("dep::math", "N"), primitive("u32"));
+        let mut chain = Cursor {
             stack: Some(stack),
             provider: Arc::new(catalog),
             ..Default::default()
         };
+        let wrong = b"fn f(){ let x = dep::math::test(false); }";
+        assert!(!chain.advance(wrong, wrong)?);
+        let wrong = b"fn f(){ let x: bool = options.read(7u32).enabled; }";
+        assert!(!chain.advance(wrong, wrong)?);
+        let right = b"fn f(){ let x: bool = options.read(dep::math::test(dep::math::N)).enabled; }";
+        assert!(chain.advance(right, right)?);
+        let mut cursor = Cursor {
+            stack: chain.stack.take(),
+            provider: chain.provider,
+            ..Default::default()
+        };
         let grammar = RustGrammar {
-            references: None,
+            references: vec![],
             mode: RustSemantics::Off,
             provider: None,
             bytes: HashMap::from([

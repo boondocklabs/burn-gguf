@@ -255,7 +255,7 @@ mod rust;
 #[cfg(all(feature = "north-rust", feature = "cuda"))]
 pub(in crate::model::cohere) use rust::RustCursor;
 #[cfg(feature = "north-rust")]
-pub use rust::{ProjectionStats, RustGrammar, RustOutput, RustSemantics};
+pub use rust::{ProjectionStats, RustGrammar, RustOutput, RustSemantics, RustdocSymbols};
 
 mod dag;
 pub use dag::{DagSession, SyntaxDag};

@@ -22,6 +22,7 @@ pub struct ProjectionStats {
 }
 
 pub(super) struct References {
+    namespace: String,
     // Suffix after the module name, including any consumed colons.
     table: HashMap<Vec<u8>, HashMap<String, Choices>>,
     max: usize,
@@ -36,14 +37,28 @@ pub(in crate::model::cohere) struct Choices {
 impl RustGrammar {
     /// Applies only at model token boundaries after the `crate` keyword
     /// or within the path. Unsupported types keep open Rust decoding.
-    /// Restrict explicit `let name: Primitive = crate::NAME;` initializers
-    /// to a single constant from a complete "crate" namespace. This is a
-    /// closed expression policy, excluding operators, calls and nested paths.
+    /// Restrict typed let/const/static initializers, direct function returns
+    /// and final boolean operands to a constant from a complete "crate"
+    /// namespace. The selected path must end in a semicolon.
     /// The surrounding source remains open. Rebuild if the snapshot changes.
-    pub fn with_crate_constants(mut self, provider: &dyn SymbolProvider) -> Result<Self> {
+    pub fn with_crate_constants(self, provider: &dyn SymbolProvider) -> Result<Self> {
+        self.with_module_constants("crate", provider)
+    }
+
+    /// Register an explicit constant vocabulary. External modules activate
+    /// after the full namespace and :: so a bare word is never forced.
+    pub fn with_module_constants(
+        mut self,
+        namespace: &str,
+        provider: &dyn SymbolProvider,
+    ) -> Result<Self> {
+        ensure!(
+            namespace.split("::").all(semantics::ident),
+            "expected simple module path"
+        );
         let names = provider
-            .names("crate")
-            .context("expected exhaustive crate constants")?;
+            .names(namespace)
+            .context("expected exhaustive module constants")?;
         ensure!(!names.is_empty(), "empty constant catalog");
         let vocab: HashMap<&[u8], u32> = self
             .bytes
@@ -58,7 +73,7 @@ impl RustGrammar {
                 semantics::ident(&name),
                 "expected simple ASCII constant name"
             );
-            let ty = match provider.lookup(&Symbol::new("crate", &name)) {
+            let ty = match provider.lookup(&Symbol::new(namespace, &name)) {
                 Lookup::Found(t) => t,
                 Lookup::Unknown => Ty::Unknown,
                 Lookup::Missing => bail!("inconsistent constant snapshot"),
@@ -120,36 +135,53 @@ impl RustGrammar {
             }
             table.insert(prefix, by_type);
         }
-        self.references = Some(References { table, max });
+        self.references.retain(|r| r.namespace != namespace);
+        self.references.push(References {
+            namespace: namespace.into(),
+            table,
+            max,
+        });
+        self.references
+            .sort_by_key(|r| std::cmp::Reverse(r.namespace.len()));
         Ok(self)
     }
 
     pub(in crate::model::cohere) fn has_references(&self) -> bool {
-        self.references.is_some()
+        !self.references.is_empty()
     }
 
     pub(in crate::model::cohere) fn choices(&self, bytes: &[u8]) -> Option<&Choices> {
-        let refs = self.references.as_ref()?;
-        let tail = &bytes[bytes.len().saturating_sub(refs.max + 5)..];
-        let pos = tail
-            .windows(5)
-            .enumerate()
-            .rev()
-            .find(|(i, p)| {
-                *p == b"crate"
-                    && (*i == 0 || !(tail[i - 1].is_ascii_alphanumeric() || tail[i - 1] == b'_'))
-            })?
-            .0;
-        let suffix = &tail[pos + 5..];
-        let candidates = refs.table.get(suffix)?;
-        // Use the real lexer so comments, quoted strings and macro token
-        // trees containing source text cannot activate a projection.
-        let text = std::str::from_utf8(&bytes[..bytes.len() - suffix.len()]).ok()?;
+        let (text, path_start, candidates) = self.references.iter().find_map(|refs| {
+            let name = refs.namespace.as_bytes();
+            let base = bytes.len().saturating_sub(refs.max + name.len());
+            let pos = base + bytes[base..].windows(name.len()).rposition(|p| p == name)?;
+            let suffix = &bytes[pos + name.len()..];
+            if name != b"crate" && !suffix.starts_with(b"::") {
+                return None;
+            }
+            let candidates = refs.table.get(suffix)?;
+            Some((
+                std::str::from_utf8(&bytes[..pos + name.len()]).ok()?,
+                pos,
+                candidates,
+            ))
+        })?;
+        // Only remove the path. The preceding tokens must still match a
+        // complete expression introducer outside a macro or literal.
         let lex = LexedStr::new(EDITION, text);
         let mut words = vec![];
         let mut groups = 0usize;
         let mut macros = vec![];
-        for i in 0..lex.len() {
+        let mut returns = vec![];
+        // A comment or string can contain the entire path. Require a
+        // token boundary at the module, including after the return keyword.
+        let path_token = (0..lex.len())
+            .rev()
+            .find(|&i| lex.text_start(i) == path_start)?;
+        if lex.kind(path_token).is_trivia() {
+            return None;
+        }
+        for i in 0..path_token {
             if lex.kind(i).is_trivia() {
                 continue;
             }
@@ -157,6 +189,13 @@ impl RustGrammar {
                 L_PAREN | L_BRACK => groups += 1,
                 R_PAREN | R_BRACK => groups = groups.saturating_sub(1),
                 L_CURLY => {
+                    // Use only the immediately enclosing function body.
+                    // Never inherit its result into closures or nested blocks.
+                    let header = words.strip_prefix(&["pub"]).unwrap_or(&words);
+                    returns.push(match header {
+                        ["fn", _, "(", .., ")", "-", ">", ty] => Some(*ty),
+                        _ => None,
+                    });
                     macros.push(
                         words.last() == Some(&"!") || words.starts_with(&["macro_rules", "!"]),
                     );
@@ -165,6 +204,7 @@ impl RustGrammar {
                 }
                 R_CURLY => {
                     macros.pop();
+                    returns.pop();
                     words.clear();
                     continue;
                 }
@@ -176,12 +216,21 @@ impl RustGrammar {
             }
             words.push(lex.text(i));
         }
-        if groups != 0 || macros.is_empty() || macros.contains(&true) {
+        if groups != 0 || macros.contains(&true) {
             return None;
         }
-        match words.as_slice() {
-            ["let", _, ":", ty, "=", "crate"] | ["let", "mut", _, ":", ty, "=", "crate"] => {
-                candidates.get(*ty)
+        let words = words.strip_prefix(&["pub"]).unwrap_or(&words);
+        let (ty, rhs) = match words {
+            ["let" | "const" | "static", _, ":", ty, "=", rhs @ ..]
+            | ["let" | "static", "mut", _, ":", ty, "=", rhs @ ..] => (*ty, rhs),
+            ["return", rhs @ ..] => ((*returns.last()?)?, rhs),
+            _ => return None,
+        };
+        match rhs {
+            [] => candidates.get(ty),
+            // Keep this narrow: a leading && can also be a double borrow.
+            [left, "&", "&"] | [left, "|", "|"] if ty == "bool" && semantics::ident(left) => {
+                candidates.get("bool")
             }
             _ => None,
         }
@@ -210,7 +259,7 @@ impl RustGrammar {
     // Stop an adaptive packet at the anchor that enters a closed slot.
     // The next logit row must be projected from its typed candidate set.
     pub(in crate::model::cohere) fn before_reference(&self, bytes: &[u8], draft: &[u32]) -> usize {
-        if self.references.is_none() {
+        if self.references.is_empty() {
             return draft.len();
         }
         let mut prefix = bytes.to_vec();
@@ -228,7 +277,11 @@ impl RustGrammar {
 
     #[cfg(test)]
     pub(super) fn full_reference(&mut self) {
-        for by_type in self.references.as_mut().unwrap().table.values_mut() {
+        for by_type in self
+            .references
+            .iter_mut()
+            .flat_map(|r| r.table.values_mut())
+        {
             for row in by_type.values_mut() {
                 row.full = true;
             }
@@ -400,7 +453,7 @@ mod tests {
         bytes.insert(129, b"FOOBAR".to_vec());
         bytes.insert(130, b"crate".to_vec());
         RustGrammar {
-            references: None,
+            references: vec![],
             mode: RustSemantics::Cpu,
             provider: None,
             bytes,
@@ -437,6 +490,23 @@ mod tests {
         assert_eq!(plan.proposals(), 2);
         assert!(!plan.active(1, 2));
         for text in [
+            "fn f() -> bool {return crate::",
+            "fn f(){const X:bool=crate::",
+            "fn f(){let x:bool=ok && crate::",
+            "fn f(){let x:bool=ok || crate::",
+        ] {
+            assert_eq!(
+                g.choices(text.as_bytes()).unwrap().legal,
+                [70, 128],
+                "{text}"
+            );
+        }
+        for text in [
+            "fn f() -> bool {let f = || { return crate::",
+            "fn f(){let x:bool=&&crate::",
+            "fn f(){let x:bool=//crate::",
+            "fn f(){let x:bool=/*crate::",
+            "fn f()->bool{returncrate::",
             "fn f(){let b:bool=crate::FOO;",
             "fn f(){let x=crate",
             "fn f(){let x:Other=crate",
@@ -445,6 +515,36 @@ mod tests {
             "fn f(){let s=\"let x:bool=crate",
         ] {
             assert!(g.choices(text.as_bytes()).is_none(), "{text}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn qualified_constants() -> Result<()> {
+        let mut api = Catalog::closed();
+        api.insert(
+            Symbol::new("std::f32::consts", "PI"),
+            Ty::Named("f32".into()),
+        );
+        api.insert(Symbol::new("dep", "FOO"), Ty::Named("bool".into()));
+        let g = grammar()
+            .with_module_constants("dep", &api)?
+            .with_module_constants("std::f32::consts", &api)?;
+        assert_eq!(
+            g.choices(b"const X:f32=std::f32::consts::").unwrap().legal,
+            [80]
+        );
+        assert_eq!(
+            g.choices(b"fn f(){let b:bool=dep::").unwrap().legal,
+            [70, 128]
+        );
+        for prefix in [
+            "fn f(){let x:bool=dep",
+            "fn f(){let x:bool=mydep::",
+            "fn f(){let x:bool=other::dep::",
+            "fn f(){let x:bool=dep::UNKNOWN",
+        ] {
+            assert!(g.choices(prefix.as_bytes()).is_none());
         }
         Ok(())
     }
