@@ -22,6 +22,23 @@ fn accepts(bytes: &[u8], end: bool) -> bool {
         if kind.is_trivia() {
             continue;
         }
+        // Check the start of each top-level item even when a single model
+        // token spans the previous item and the next one. A brace may close
+        // a use tree or const expression, so confirm that boundary first.
+        // An unfinished keyword can still grow into a macro identifier.
+        if !end && stack.is_empty() && matches!(last, None | Some(SEMICOLON | R_CURLY)) {
+            let invalid = matches!(
+                kind,
+                INT_NUMBER | FLOAT_NUMBER | L_PAREN | L_BRACK | L_CURLY
+            ) || (i + 1 < lex.len()
+                && matches!(
+                    kind,
+                    LET_KW | RETURN_KW | IF_KW | WHILE_KW | MATCH_KW | BREAK_KW | CONTINUE_KW
+                ));
+            if invalid && (last != Some(R_CURLY) || accepts(&bytes[..lex.text_start(i)], true)) {
+                return false;
+            }
+        }
         last = Some(kind);
         match kind {
             L_PAREN => stack.push(R_PAREN),
@@ -245,6 +262,11 @@ mod tests {
         assert!(!accepts(b"fn main() {]", false));
         assert!(!accepts(b"fn main() { let = ; }", true));
         assert!(!accepts(b"let foo = 1;", false));
+        assert!(!accepts(b"fn main() {} let ", false));
+        assert!(!accepts(b"use std::env; 42", false));
+        assert!(accepts(b"fn main() {} let", false));
+        assert!(accepts(b"letter! { let x = 1; }", false));
+        assert!(accepts(b"const V: u32 = S { a: 1 }", false));
     }
 }
 

@@ -188,3 +188,48 @@ Generation fails if the top 128 candidates are rejected or the budget
 expires before a valid stop. A successful parse does not check macro
 expansion, types, safety or behavior. Review generated code before
 compiling or running it.
+
+### Pest grammars and GPU syntax DAGs
+
+With `north-facet`, use `NorthSchema::compile_pest` to read a grammar at
+runtime or embed a file with `include_str!`. The [Rust example](src/model/cohere/schema/tests/choose.pest)
+factors shared prefixes so every choice can be resolved by its first byte.
+
+```pest
+file = { SOI ~ "fn answer() -> u32 { " ~ number ~ " }" ~ EOI }
+number = { '1'..'9' ~ ('0'..'9'){2} }
+```
+
+```rust,ignore
+use burn_gguf::model::cohere::schema::{DagSession, NorthSchema, SyntaxDag};
+
+let schema = NorthSchema::compile_pest(include_str!("answer.pest"), "file", &tokenizer, &device)?;
+let dag = SyntaxDag::from_schema(&schema)?;
+let mut session = DagSession::new(&model, &dag, prompt.len() + dag.max_tokens())?;
+let ids = session.generate(&prompt, dag.max_tokens())?;
+```
+
+The host parses the grammar with `pest_meta` and lowers it to a token
+automaton. The selected rule describes the entire output. It supports
+explicit printable ASCII literals, tabs and line endings, printable ASCII
+ranges, named rules, sequences, first-byte-disjoint choices and exact
+repetitions from 1 through 1024. Outer SOI and EOI are optional.
+Implicit whitespace, overlapping alternatives, lookahead, variable
+repetition, recursion and stack operations are unsupported. Factor
+common prefixes or use a parser for those grammars.
+
+The GPU session requires CUDA and uses greedy decoding. It can also take
+a finite Facet schema or a hand-built `SyntaxDag::new` adjacency list.
+Each edge consumes a model token, which may span several grammar rules.
+The constructor rejects cycles, unreachable nodes, duplicate labels at
+a node and missing destinations. Empty successor lists terminate a path.
+
+CubeCL reads a packed table of offsets and token/successor pairs. Every
+node uses the same projection width, padding with its last legal token.
+GPU argmax selects an edge. A second kernel appends the token, advances
+the syntax cursor and updates the next transformer replay inputs. The
+host checks completion after the shortest path and every four steps
+thereafter. The session still projects forced tokens, so a very wide
+node or many forced tokens can favor the existing per-state sampler.
+Use `generate_rust` for open Rust files. It keeps the parser on the CPU
+and separately rejects invalid item starts such as top-level numbers.

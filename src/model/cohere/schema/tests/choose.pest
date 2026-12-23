@@ -1,0 +1,3 @@
+file = { SOI ~ "pub const fn choose(a: i32, b: i32) -> i32 { if " ~ operand ~ " " ~ op ~ operand ~ " { " ~ operand ~ " } else { " ~ operand ~ " } }" ~ EOI }
+operand = { "a" | "b" }
+op = { ("<" | ">") ~ (" " | "= ") }

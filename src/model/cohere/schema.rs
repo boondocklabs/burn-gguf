@@ -166,7 +166,7 @@ impl NorthSchema {
         let mut keys = vec![start];
         let mut index = HashMap::from([(start, 0)]);
         let mut states = vec![];
-        // ByteLevel preserves printable ASCII except space (encoded as Ġ).
+        // Decode North ByteLevel whitespace before indexing ASCII tokens.
         // Group by first byte so fixed punctuation skips most of the vocabulary.
         let added = tokenizer.get_added_tokens_decoder();
         let mut buckets = vec![vec![]; 128];
@@ -175,8 +175,15 @@ impl NorthSchema {
             if added.contains_key(&id) || word.is_empty() {
                 continue;
             }
-            let word = word.replace('Ġ', " ");
-            if word.bytes().all(|b| (32..127).contains(&b)) {
+            let word = word
+                .replace('Ġ', " ")
+                .replace('Ċ', "\n")
+                .replace('ĉ', "\t")
+                .replace('č', "\r");
+            if word
+                .bytes()
+                .all(|b| b.is_ascii_graphic() || b.is_ascii_whitespace())
+            {
                 vocab = vocab.max(id as usize + 1);
                 buckets[word.as_bytes()[0] as usize].push((id, word));
             }
@@ -186,7 +193,7 @@ impl NorthSchema {
             let mut edges = vec![];
             if dfa.is_match_state(dfa.next_eoi_state(key)) {
                 ensure!(
-                    (32..127).all(|b| dfa.is_dead_state(dfa.next_state(key, b))),
+                    (0..128).all(|b| dfa.is_dead_state(dfa.next_state(key, b))),
                     "grammar has ambiguous completion"
                 );
             } else {
@@ -350,10 +357,11 @@ impl NorthSchema {
 #[cfg(feature = "cuda")]
 mod graph;
 #[cfg(feature = "cuda")]
-pub use graph::NorthSchemaSession;
+pub use graph::{DagSession, NorthSchemaSession, SyntaxDag};
 
 #[cfg(all(feature = "north-rust", feature = "cuda"))]
 pub use graph::{RustGrammar, RustOutput};
 
+mod pest;
 #[cfg(test)]
 mod tests;

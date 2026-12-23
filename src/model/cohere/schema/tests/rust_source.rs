@@ -105,6 +105,31 @@ pub(super) fn generate_rust(
             &[],
         )?;
         let ids = compare_generation(model, prompt.get_ids(), &schema, &mut sampler, true)?;
+        #[cfg(feature = "cuda")]
+        if crate::target::Target::of(device) == crate::target::Target::Cuda {
+            let peg =
+                NorthSchema::compile_pest(include_str!("choose.pest"), "file", tokenizer, device)?;
+            let dag = SyntaxDag::from_schema(&peg)?;
+            let mut gpu = DagSession::new(model, &dag, 512)?;
+            assert!(gpu.generate(prompt.get_ids(), 3).is_err());
+            let mut times = Vec::new();
+            for i in 0..8 {
+                let start = Instant::now();
+                let actual = gpu.generate(prompt.get_ids(), 96)?;
+                if i > 0 {
+                    times.push(start.elapsed());
+                }
+                assert_eq!(actual, ids);
+            }
+            times.sort();
+            println!(
+                "pest DAG paths={}..={} width={} median={:?}",
+                dag.min_tokens(),
+                dag.max_tokens(),
+                dag.max_choices(),
+                times[3]
+            );
+        }
         // A graph captured for minimum must also see the changed prompt
         // for maximum. Check recovery from a truncated reply on that cache.
         #[cfg(feature = "cuda")]

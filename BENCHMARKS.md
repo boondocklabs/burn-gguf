@@ -485,3 +485,26 @@ patch -o corrected.rs wordlab.rs < tests.patch
 rustc --edition 2024 --test corrected.rs -o wordlab-tests
 ./wordlab-tests
 ```
+
+### Pest and CubeCL syntax DAG
+
+Run the full `projection_benchmark` above with `NORTH_FULL_MODEL=1`
+and `NORTH_FP8_PREFILL=1`. North Mini Code Q4_K_M on the RTX 4090 at
+ryzen.local generated 30 tokens per 152-token Rust prompt. The Pest and
+Facet grammars describe the same functions. All paths returned identical
+greedy token IDs and both functions passed the Rust constant assertions.
+
+| Median request, ms | Full projection | Indexed with host traversal | Pest GPU DAG |
+|---|---:|---:|---:|
+| Rust minimum | 138.34 | 128.11 | 123.94 |
+| Rust maximum | 137.43 | 125.32 | 124.38 |
+
+Each median uses seven warm requests with batched prefill and CUDA
+graph decode. The DAG runs after the host controls, so small timing
+differences may include run order effects. Setup and compilation are
+excluded. The DAG uses a single projection graph with six rows per
+step. Paths range from 30 to 73 tokens because the same source can
+have different tokenizations. Both generations finished at the first
+completion check. Replaying all 73 positions in an earlier trial took
+about 265 ms. These results apply to the bounded grammar in
+[choose.pest](src/model/cohere/schema/tests/choose.pest).

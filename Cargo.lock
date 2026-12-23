@@ -964,6 +964,7 @@ dependencies = [
  "memmap2",
  "minijinja",
  "minijinja-contrib",
+ "pest_meta",
  "ra_ap_parser",
  "rand 0.9.5",
  "ratatui",

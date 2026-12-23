@@ -237,3 +237,6 @@ impl<S> Drop for NorthSchemaSession<'_, S> {
 mod rust;
 #[cfg(feature = "north-rust")]
 pub use rust::{RustGrammar, RustOutput};
+
+mod dag;
+pub use dag::{DagSession, SyntaxDag};
