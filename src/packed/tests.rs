@@ -2381,6 +2381,43 @@ fn q4_0_routed_int8_matches_block_reference_cuda() {
 }
 
 #[cfg(feature = "cuda")]
+#[test]
+#[ignore = "requires CUDA INT8 tensor cores"]
+fn q4_0_int8_qwen4_route_groups_cuda() {
+    let device = Device::cuda(0);
+    // Every expert has a distinct constant weight. Exercise a hot expert
+    // spanning many groups as well as partially filled groups.
+    let mut raw = Vec::new();
+    for expert in 0..256 {
+        let scale = half::f16::from_f32((expert + 1) as f32 / 256.);
+        for _ in 0..16 * 8 {
+            raw.extend_from_slice(&scale.to_le_bytes());
+            raw.extend_from_slice(&[0x99; 16]);
+        }
+    }
+    let weight = PackedWeight::from_gguf(
+        &raw,
+        Shape::new([256, 16, 256]),
+        gguf_rs::GGMLType::Q4_0 as u32,
+        &device,
+    )
+    .unwrap()
+    .with_typed_kernels(TensorCoreMode::QuantizedPrefill);
+    for tokens in [512, 513] {
+        let routes: Vec<i32> = (0..tokens * 8)
+            .map(|i| if i % 8 == 0 { 0 } else { (1 + i % 255) as i32 })
+            .collect();
+        let ids = Tensor::from_data(TensorData::new(routes.clone(), [tokens, 8]), &device);
+        let input = Tensor::ones([tokens, 256], &device);
+        let output = floats(weight.routed_matmul(input, ids, false).into_data());
+        assert_eq!(output.len(), routes.len() * 16);
+        for (row, expert) in output.chunks_exact(16).zip(routes) {
+            assert!(row.iter().all(|v| (*v - (expert + 1) as f32).abs() < 1e-4));
+        }
+    }
+}
+
+#[cfg(feature = "cuda")]
 fn check_q4_routes(mode: TensorCoreMode) {
     let device = Device::cuda(0);
     let rows = 12;
@@ -2485,10 +2522,20 @@ fn q8_0_fp8_dense_prefill_matches_exact_rows_cuda() {
     let dense =
         floats(decode_tensor(&raw, Shape::new([65, 256]), gguf_rs::GGMLType::Q8_0).unwrap());
     let identity = Tensor::<2>::eye(256, &device);
-    let recovered = floats(fast.matmul(identity, 0).transpose().into_data());
-    assert_eq!(recovered.len(), dense.len());
-    for (&a, &b) in recovered.iter().zip(&dense) {
-        assert!((a - b).abs() < 1e-6, "packed weight {a} vs {b}");
+    // Narrow Ada tiles include a partial output tile for HC injection.
+    for rows in [4usize, 32, 65, 256] {
+        let data = raw.repeat(rows.div_ceil(65));
+        let shape = Shape::new([rows, 256]);
+        let data = &data[..rows * 8 * 34];
+        let weight = PackedWeight::from_gguf(data, shape.clone(), 8, &device)
+            .unwrap()
+            .with_typed_kernels(TensorCoreMode::Fp8Prefill);
+        let recovered = floats(weight.matmul(identity.clone(), 0).transpose().into_data());
+        let expected = floats(decode_tensor(data, shape, gguf_rs::GGMLType::Q8_0).unwrap());
+        assert_eq!(recovered.len(), expected.len());
+        for (a, b) in recovered.iter().zip(expected) {
+            assert!((a - b).abs() < 1e-6, "rows={rows}: {a} vs {b}");
+        }
     }
     for n in [1, 63, 65] {
         let values = (0..n * 256)

@@ -339,6 +339,42 @@ profiles now live with the Rust adapter in the Infer workspace.
 
 ## Qwen4-35B-A3B on RTX 4090
 
+### FP8 and INT8 projection tuning at 1K
+
+On `ryzen.local`, warm prefill throughput increased **13.2%**. Both builds
+ran back to back with the [same 1K fixture](#optimized-1k-run), 512-token
+chunks and CUDA graph decode. Set `QWEN4_BENCH_TRIALS=6` and exclude the
+first 1K trial for setup. The table reports medians of the remaining five.
+
+| Build | Prefill ms | Prefill tok/s | Decode tok/s |
+| --- | ---: | ---: | ---: |
+| DeltaNet baseline (`a9c5930`) | 206.29 | 4,963.85 | 149.61 |
+| Tuned projections | 182.18 | 5,620.92 | 149.63 |
+
+The [FP8 launcher](src/packed/typed/fp8.rs) uses one warp per narrow
+output tile on Ada. For a 512-token chunk, a four-row projection now
+launches 64 blocks instead of eight. Each block processes eight tokens
+for up to 32 output rows and 16 tokens for 33–256 rows. Complete token
+tiles also skip bounds checks in the inner loop.
+
+The [INT8 expert schedule](src/packed/typed/tensor_core.rs) uses groups
+of 16 routes for this chunk size on Ada. The 4,096 routes average 16
+per expert. Busy experts span multiple groups in the same token order.
+
+Separate Nsight Systems traces of the second 1K trial showed these GPU
+times. The INT8 kernels used 149 registers per thread, down from 186
+for gate/up and 185 for down. Most of the INT8 gain came from down.
+
+| Projection kernels | Calls | Before (ms) | After (ms) |
+| --- | ---: | ---: | ---: |
+| FP8 dense | 1,284 | 56.91 | 37.84 |
+| INT8 expert gate/up | 80 | 32.04 | 31.95 |
+| INT8 expert down | 80 | 19.73 | 16.73 |
+
+The full logits for all 104 fixed decode inputs matched the baseline
+byte for byte. Graph and eager decode also matched exactly on these
+inputs and on 16 steps crossing the sparse attention transition.
+
 ### DeltaNet prefill at 1K
 
 On `ryzen.local`, warm prefill throughput improved **14.5%** with the
