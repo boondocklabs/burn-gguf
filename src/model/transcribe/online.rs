@@ -27,10 +27,12 @@ pub struct Adapter {
     pub(super) blocks: Vec<Block>,
     pub(super) head: Rank,
     pub(super) steps: usize,
+    pub(super) pending: Option<(usize, Rank)>,
 }
 #[derive(serde::Serialize)]
 pub struct Update {
     pub(super) step: usize,
+    pub(super) applied: usize,
     pub(super) loss: f32,
     pub(super) penalty: f32,
     pub(super) rows: usize,
@@ -66,19 +68,63 @@ impl Rank {
             b: self.b.clone().autodiff().require_grad(),
         }
     }
+    fn gradient(tracked: &Self, grads: &mut Gradients) -> Result<Self> {
+        Ok(Self {
+            a: tracked
+                .a
+                .grad_remove(grads)
+                .context("missing LoRA A gradient")?,
+            b: tracked
+                .b
+                .grad_remove(grads)
+                .context("missing LoRA B gradient")?,
+        })
+    }
     pub fn update(
         &mut self,
         tracked: &Self,
         grads: &mut Gradients,
         rate: f32,
     ) -> Result<Tensor<1>> {
+        self.apply_gradient(Self::gradient(tracked, grads)?, rate)
+    }
+    fn apply_gradient(&mut self, grad: Self, rate: f32) -> Result<Tensor<1>> {
         let mut energy = Tensor::zeros([1], &self.a.device());
-        for (weight, param) in [(&mut self.a, &tracked.a), (&mut self.b, &tracked.b)] {
-            let g = param.grad_remove(grads).context("missing LoRA gradient")?;
+        for (weight, g) in [(&mut self.a, grad.a), (&mut self.b, grad.b)] {
             energy = energy + g.clone().square().sum();
             // Bounded online SGD, no optimizer state or retained graph.
             *weight = (weight.clone() - g.clamp(-1., 1.) * rate).clamp(-0.25, 0.25);
         }
         Ok(energy)
+    }
+}
+
+impl Adapter {
+    // Accumulate detached per-utterance gradients, not clipped parameter deltas.
+    // The head is immutable until the current batch is complete.
+    pub(super) fn accumulate(
+        &mut self,
+        tracked: &Rank,
+        grads: &mut Gradients,
+        size: usize,
+        flush: bool,
+    ) -> Result<(usize, Tensor<1>)> {
+        let mut sum = Rank::gradient(tracked, grads)?;
+        let mut count = 1;
+        if let Some((n, prev)) = self.pending.take() {
+            count += n;
+            sum.a = sum.a + prev.a;
+            sum.b = sum.b + prev.b;
+        }
+        if count < size && !flush {
+            let energy = sum.a.clone().square().sum() + sum.b.clone().square().sum();
+            self.pending = Some((count, sum));
+            return Ok((0, energy));
+        }
+        if count > 1 {
+            sum.a = sum.a / count as f32;
+            sum.b = sum.b / count as f32;
+        }
+        Ok((count, self.head.apply_gradient(sum, self.config.head_rate)?))
     }
 }

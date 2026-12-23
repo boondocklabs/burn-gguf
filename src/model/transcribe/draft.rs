@@ -286,6 +286,9 @@ impl<M: std::ops::Deref<Target = TranscribeNano>> Stream<M> {
             &mut self.encoder,
             Tensor::from_data(TensorData::new(mel, [n, 128]), &self.model.device),
         );
+        self.project_chunk(hidden).await
+    }
+    async fn project_chunk(&mut self, hidden: Tensor<2>) -> Result<Draft> {
         let new = self
             .model
             .draft

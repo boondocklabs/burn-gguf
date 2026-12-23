@@ -29,6 +29,7 @@ impl Encoder {
             blocks,
             head: Rank::new(768, 16384, device, &mut seed),
             steps: 0,
+            pending: None,
         })
     }
 }

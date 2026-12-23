@@ -36,6 +36,32 @@ impl TranscribeNano {
     }
 }
 impl<M: std::ops::Deref<Target = TranscribeNano>> Stream<M> {
+    /// Share the frozen encoder output between head-only streams at the same chunk.
+    pub async fn push_frozen_chunk(&mut self, base: &Self) -> Result<Draft> {
+        ensure!(
+            self.encoder
+                .adapter
+                .as_ref()
+                .is_some_and(|a| a.config.encoder_rate == 0.)
+                && base.encoder.adapter.is_none()
+                && std::ptr::eq(&*self.model, &*base.model)
+                && self.chunk_samples == base.chunk_samples
+                && self.hidden.len() + 1 == base.hidden.len()
+                && self.frames < base.frames,
+            "mismatched frozen stream"
+        );
+        self.frames = base.frames;
+        // Only further frozen chunks may be appended. There is no private encoder cache.
+        self.finished = true;
+        self.project_chunk(base.hidden.last().unwrap().clone())
+            .await
+    }
+    /// Reuse a correction only for the same audio prefix and exact candidate IDs.
+    pub fn use_correction(&mut self, proposal: &[u32], verified: &[u32]) -> Result<()> {
+        ensure!(self.proposal.ids() == proposal, "different candidates");
+        self.proposal.replace(&self.ids, verified);
+        Ok(())
+    }
     pub fn raw_ids(&self) -> &[u32] {
         &self.ids
     }
@@ -64,10 +90,26 @@ impl<M: std::ops::Deref<Target = TranscribeNano>> Stream<M> {
         samples: usize,
         frozen: Option<&Self>,
     ) -> Result<Option<(Adapter, Update)>> {
+        self.adapt_batch(targets, samples, frozen, 1, false).await
+    }
+    /// Pass the returned snapshot into the next utterance even when the
+    /// optimizer deferred the step. Flush a partial batch at the end of a run.
+    pub async fn adapt_batch(
+        &self,
+        targets: &[u32],
+        samples: usize,
+        frozen: Option<&Self>,
+        size: usize,
+        flush: bool,
+    ) -> Result<Option<(Adapter, Update)>> {
         let start = web_time::Instant::now();
         let Some(mut adapter) = self.encoder.adapter.clone() else {
             return Ok(None);
         };
+        ensure!(
+            size > 0 && (size == 1 || adapter.config.encoder_rate == 0.),
+            "minibatches require a head-only adapter"
+        );
         let rows = self.frames.div_ceil(8);
         if samples.abs_diff(rows * 1280) > self.chunk_samples * 3 {
             return Ok(None);
@@ -145,12 +187,8 @@ impl<M: std::ops::Deref<Target = TranscribeNano>> Stream<M> {
             (loss, 0.)
         };
         let mut grads = objective.backward();
-        let energy = adapter
-            .head
-            .update(&rank, &mut grads, adapter.config.head_rate)?
-            .into_data_async()
-            .await?
-            .try_into_vec_as::<f32>()?[0];
+        let (applied, energy) = adapter.accumulate(&rank, &mut grads, size, flush)?;
+        let energy = energy.into_data_async().await?.try_into_vec_as::<f32>()?[0];
         ensure!(energy.is_finite() && energy > 0., "invalid CTC gradients");
         let chunk = self.chunk_samples / 1280;
         let active_blocks = if train_encoder {
@@ -170,9 +208,10 @@ impl<M: std::ops::Deref<Target = TranscribeNano>> Stream<M> {
         } else {
             0
         };
-        adapter.steps += 1;
+        adapter.steps += usize::from(applied > 0);
         let update = Update {
             step: adapter.steps,
+            applied,
             loss: value,
             penalty,
             rows,

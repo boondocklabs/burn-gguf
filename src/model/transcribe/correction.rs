@@ -1,7 +1,7 @@
 //! Greedy speculative decoding. Only verified tokens enter the permanent KV prefix.
 use super::*;
 
-#[derive(Debug, Default, serde::Serialize)]
+#[derive(Clone, Debug, Default, serde::Serialize)]
 pub struct Correction {
     pub ids: Vec<u32>,
     pub text: String,
