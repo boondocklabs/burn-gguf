@@ -51,21 +51,36 @@ mod ops {
         token: &mut Tensor<i32>,
         position: &mut Tensor<i32>,
     ) {
-        let node = if history[0] == 0 {
+        let mut node = if history[0] == 0 {
             0
         } else {
             history[usize::cast_from(history[0]) * 2]
         };
-        let n = usize::cast_from(history[0]);
-        if node >= 0 && n * 2 + 2 < history.len() {
-            let offset = edge(table, node, usize::cast_from(winner[0]));
+        let mut n = usize::cast_from(history[0]);
+        // A negative slot is reserved for the forced-run graph. It advances
+        // through singletons in one launch, stopping before any real choice.
+        let forced = winner[0] < 0;
+        while node >= 0 && n * 2 + 2 < history.len() {
+            let i = usize::cast_from(node);
+            if forced && table[i + 1] - table[i] != 2 {
+                break;
+            }
+            let offset = if forced {
+                usize::cast_from(table[i])
+            } else {
+                edge(table, node, usize::cast_from(winner[0]))
+            };
             let id = table[offset];
-            let next = table[offset + 1];
+            node = table[offset + 1];
             history[2 * n + 1] = id;
-            history[2 * n + 2] = next;
+            history[2 * n + 2] = node;
+            n += 1;
             history[0] += 1;
             token[0] = id;
             position[0] += 1;
+            if !forced {
+                break;
+            }
         }
     }
 }

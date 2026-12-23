@@ -508,3 +508,40 @@ have different tokenizations. Both generations finished at the first
 completion check. Replaying all 73 positions in an earlier trial took
 about 265 ms. These results apply to the bounded grammar in
 [choose.pest](src/model/cohere/schema/tests/choose.pest).
+
+### Combined DAG replay and forced spans
+
+The same FP8 benchmark now rotates four DAG variants. Split launches
+the transformer and projection graphs separately. Combined captures
+the transformer, row selection, projection, argmax and transition in
+one graph. Skip adds a single GPU traversal of each forced chain and
+uses transformer-only replay to fill its KV entries. Batch adds
+tensor-core prefill for those entries. Timings include the prompt,
+scheduler readbacks and output tokens. Setup, graph capture and one
+warmup per variant are excluded. Each column is a median of seven runs.
+
+The min/max prompts use the original Pest grammar. For a controlled
+sweep, a separate token DAG puts a fixed Rust fragment between two
+model choices. The 154-token input ends in `fn `. North chooses a
+function name, follows the fixed fragment, then chooses between two
+tokens. The full 51-token fragment ends at a comment. Shorter trials
+use prefixes of that fragment to measure the cost of resuming decode.
+These synthetic trials measure the effect of a known span, independent
+of unconstrained program generation.
+
+| Median request, ms | Split | Combined | Skip | Batch |
+|---|---:|---:|---:|---:|
+| Rust minimum | 123.97 | 123.88 | 124.62 | 124.53 |
+| Rust maximum | 123.92 | 123.95 | 124.93 | 124.64 |
+| 2 forced tokens | 38.95 | 38.96 | 39.03 | 43.42 |
+| 4 forced tokens | 45.45 | 45.44 | 45.51 | 43.40 |
+| 8 forced tokens | 58.49 | 58.48 | 58.50 | 44.86 |
+| 16 forced tokens | 84.55 | 84.60 | 85.26 | 48.05 |
+| 51 forced tokens | 200.33 | 199.18 | 204.52 | 50.90 |
+
+All four variants matched token IDs on each input. The two-token row
+explicitly overrides the production cutoff for the last column. Batching
+first helped at four tokens among the tested lengths. At 51 it reduced
+end-to-end latency by 74.6% (3.94× speedup over split replay). Combining
+graphs alone made little difference. The extra history checks on short
+runs cost about 0.6–0.7 ms on min/max compared with split replay.

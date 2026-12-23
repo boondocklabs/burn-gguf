@@ -224,12 +224,27 @@ Each edge consumes a model token, which may span several grammar rules.
 The constructor rejects cycles, unreachable nodes, duplicate labels at
 a node and missing destinations. Empty successor lists terminate a path.
 
-CubeCL reads a packed table of offsets and token/successor pairs. Every
-node uses the same projection width, padding with its last legal token.
-GPU argmax selects an edge. A second kernel appends the token, advances
-the syntax cursor and updates the next transformer replay inputs. The
-host checks completion after the shortest path and every four steps
-thereafter. The session still projects forced tokens, so a very wide
-node or many forced tokens can favor the existing per-state sampler.
+For each model choice a single CUDA graph replays the transformer,
+gathers legal rows from a packed edge table, projects and selects the
+winner, and advances the syntax cursor. Branches share a fixed width
+and pad with the last legal edge. The host checks the history at the
+earliest possible forced run or leaf, using distances computed when
+building the DAG. A grammar with many short runs can incur extra
+synchronization.
+
+A separate CubeCL kernel walks a whole chain of single-successor nodes
+in one launch without scoring tokens. An initial chain joins the prompt.
+After a choice, runs of four or more tokens use batched prefill when
+tensor cores are enabled. Shorter runs replay the transformer alone.
+The previous choice enters the KV cache with the forced span, leaving
+the last forced token as input to the next combined replay. A terminal
+chain requires no further transformer work.
+
+A fixed text fragment can have many legal tokenizations. Only a unique
+outgoing token triggers this optimization. To force a specific sequence,
+encode the fragment once and supply those token IDs as a chain to
+`SyntaxDag::new`. This restricts tokenization. FP8 prefill can also
+change subsequent choices on other prompts.
+
 Use `generate_rust` for open Rust files. It keeps the parser on the CPU
 and separately rejects invalid item starts such as top-level numbers.

@@ -110,25 +110,51 @@ pub(super) fn generate_rust(
             let peg =
                 NorthSchema::compile_pest(include_str!("choose.pest"), "file", tokenizer, device)?;
             let dag = SyntaxDag::from_schema(&peg)?;
-            let mut gpu = DagSession::new(model, &dag, 512)?;
-            assert!(gpu.generate(prompt.get_ids(), 3).is_err());
-            let mut times = Vec::new();
-            for i in 0..8 {
-                let start = Instant::now();
-                let actual = gpu.generate(prompt.get_ids(), 96)?;
-                if i > 0 {
-                    times.push(start.elapsed());
+            benchmark_dag(model, &dag, prompt.get_ids(), Some(&ids))?;
+            if task == "min" {
+                // Two model choices separated by a deterministic Rust body.
+                // Encode that body once to test a single legal tokenization.
+                let text = "(a: u32, b: u32) -> u32 {\n    let left = a.rotate_left(5).wrapping_add(b);\n    let right = b.rotate_right(3).wrapping_add(a);\n    left ^ right\n}\n// ";
+                let body = tokenizer.encode(text, false).map_err(anyhow::Error::msg)?;
+                let a = tokenizer.token_to_id("a").unwrap();
+                let b = tokenizer.token_to_id("b").unwrap();
+                let mut input = prompt.get_ids().to_vec();
+                input.extend(
+                    tokenizer
+                        .encode("fn ", false)
+                        .map_err(anyhow::Error::msg)?
+                        .get_ids(),
+                );
+                // Forced prefix, choice and terminal suffix, with reuse
+                // after truncating during a forced run.
+                let tiny = SyntaxDag::new(
+                    vec![
+                        vec![(a, 1)],
+                        vec![(b, 2)],
+                        vec![(a, 3), (b, 3)],
+                        vec![(a, 4)],
+                        vec![],
+                    ],
+                    device,
+                )?;
+                let mut check = DagSession::new(model, &tiny, 512)?;
+                assert!(check.generate(&input, 1).is_err());
+                let output = check.generate(&input, 4)?;
+                assert!(output == [a, b, a, a] || output == [a, b, b, a]);
+                assert_eq!(output, check.generate(&input, 4)?);
+                drop(check);
+                for length in [2, 4, 8, 16, body.len()] {
+                    let mut nodes = vec![vec![]];
+                    for &id in &body.get_ids()[..length] {
+                        nodes.push(vec![(id, nodes.len() + 1)]);
+                    }
+                    let end = nodes.len() + 1;
+                    nodes[0] = vec![(a, 1), (b, 1)];
+                    nodes.push(vec![(a, end), (b, end)]);
+                    nodes.push(vec![]);
+                    benchmark_dag(model, &SyntaxDag::new(nodes, device)?, &input, None)?;
                 }
-                assert_eq!(actual, ids);
             }
-            times.sort();
-            println!(
-                "pest DAG paths={}..={} width={} median={:?}",
-                dag.min_tokens(),
-                dag.max_tokens(),
-                dag.max_choices(),
-                times[3]
-            );
         }
         // A graph captured for minimum must also see the changed prompt
         // for maximum. Check recovery from a truncated reply on that cache.
@@ -181,5 +207,55 @@ pub(super) fn generate_rust(
             .success();
     }
     ensure!(passed, "generated function failed compile-time checks");
+    Ok(())
+}
+
+#[cfg(feature = "cuda")]
+fn benchmark_dag(
+    model: &NorthMiniCode,
+    dag: &SyntaxDag,
+    prompt: &[u32],
+    expected: Option<&[u32]>,
+) -> Result<()> {
+    let mut old = DagSession::build(model, dag, 512, true)?;
+    let mut gpu = DagSession::new(model, dag, 512)?;
+    assert!(gpu.generate(prompt, 3).is_err());
+    let reference = old.decode(prompt, 96, false, 0)?;
+    if let Some(ids) = expected {
+        assert_eq!(reference, ids);
+    }
+    let mut times = [vec![], vec![], vec![], vec![]];
+    for i in 0..8 {
+        for j in 0..4 {
+            let k = (i + j) % 4;
+            let start = Instant::now();
+            let ids = match k {
+                0 => old.decode(prompt, 96, false, 0)?,
+                1 => gpu.decode(prompt, 96, false, 0)?,
+                2 => gpu.decode(prompt, 96, true, usize::MAX)?,
+                // Sweep the forced-run crossover, including spans below
+                // the production cutoff.
+                _ if dag.max_tokens() == 4 => gpu.decode(prompt, 96, true, 2)?,
+                _ => gpu.generate(prompt, 96)?,
+            };
+            let elapsed = start.elapsed();
+            assert_eq!(reference, ids, "DAG variant {k}");
+            if i > 0 {
+                times[k].push(elapsed);
+            }
+        }
+    }
+    let medians = times.map(|mut v| {
+        v.sort();
+        v[3]
+    });
+    println!(
+        "DAG prompt={} paths={}..={} width={} tokens={} split/combined/skip/batch={medians:?}",
+        prompt.len(),
+        dag.min_tokens(),
+        dag.max_tokens(),
+        dag.max_choices(),
+        reference.len()
+    );
     Ok(())
 }

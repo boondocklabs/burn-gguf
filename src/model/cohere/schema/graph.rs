@@ -136,28 +136,33 @@ impl<'a, S> NorthSchemaSession<'a, S> {
         self
     }
 
-    fn advance(&mut self, pending: &[u32], prompt_len: usize, cursor: &mut usize) -> Result<()> {
+    fn prefill_at(&mut self, ids: &[u32], cursor: &mut usize) -> Result<()> {
         let device = &self.device;
+        self.cache.position = *cursor;
+        for chunk in ids.chunks(self.prefill_chunk) {
+            // Fusion may defer several batches. Keep each offset immutable
+            // instead of overwriting replay's shared position scalar.
+            let offset = Tensor::<1, Int>::from_data([*cursor as i32], device).cast(IntDType::I32);
+            for layer in self.cache.layers.iter_mut().flatten() {
+                layer.graph_position = Some(offset.clone());
+            }
+            drop(
+                self.model
+                    .prefill_hidden(tokens(chunk, device)?, device, &mut self.cache),
+            );
+            *cursor += chunk.len();
+        }
+
+        Ok(())
+    }
+
+    fn advance(&mut self, pending: &[u32], prompt_len: usize, cursor: &mut usize) -> Result<()> {
         // Defer prefill until the first choice, after prompt validation.
         // Leave the last token to populate the captured hidden output.
         let mut replay = pending;
         if *cursor == 0 && prompt_len > 2 && self.prefill_chunk > 1 {
             let prefix = prompt_len - 1;
-            self.cache.position = 0;
-            for chunk in pending[..prefix].chunks(self.prefill_chunk) {
-                // Fusion may defer several batches. Keep each offset immutable
-                // instead of overwriting replay's shared position scalar.
-                let offset =
-                    Tensor::<1, Int>::from_data([*cursor as i32], device).cast(IntDType::I32);
-                for layer in self.cache.layers.iter_mut().flatten() {
-                    layer.graph_position = Some(offset.clone());
-                }
-                drop(
-                    self.model
-                        .prefill_hidden(tokens(chunk, device)?, device, &mut self.cache),
-                );
-                *cursor += chunk.len();
-            }
+            self.prefill_at(&pending[..prefix], cursor)?;
             replay = &pending[prefix..];
         }
         for &id in replay {
@@ -167,7 +172,7 @@ impl<'a, S> NorthSchemaSession<'a, S> {
             // live in this session. Writes and consumers are ordered on
             // the same stream. No replay buffer escapes to the caller.
             unsafe {
-                Dispatch::graph_replay(device.as_dispatch(), &self.transformer.graph)?;
+                Dispatch::graph_replay(self.device.as_dispatch(), &self.transformer.graph)?;
             }
             *cursor += 1;
         }
