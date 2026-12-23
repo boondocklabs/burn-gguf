@@ -14,6 +14,7 @@ use super::{
     qwen::{
         chat::{QWEN3, QWEN35},
         qwen3::Qwen3,
+        qwen4::Qwen4,
         qwen35::Qwen35,
     },
 };
@@ -163,6 +164,7 @@ fn load_text_model_with_policy(
         Qwen3::ARCHITECTURE => load_chat::<Qwen3>(loader, options, device, template, &QWEN3),
         Llama::ARCHITECTURE => load_plain::<Llama>(loader, options, device, template),
         Qwen35::ARCHITECTURE => load_chat::<Qwen35>(loader, options, device, template, &QWEN35),
+        Qwen4::ARCHITECTURE => load_chat::<Qwen4>(loader, options, device, template, &QWEN35),
         NorthMiniCode::ARCHITECTURE => {
             let fp8 = match prefill {
                 Some(PrefillPrecision::Default) => false,

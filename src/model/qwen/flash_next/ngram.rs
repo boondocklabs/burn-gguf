@@ -1,4 +1,4 @@
-//! CPU lookup of Flash-Next's original BF16 n-gram embeddings.
+//! Host lookup of BF16 Flash-Next or Q8_0 Qwen4 n-gram embeddings.
 use super::weights::Weights;
 use anyhow::{Context, Result, ensure};
 use safetensors::Dtype;
@@ -9,6 +9,7 @@ use std::{
 };
 
 const HEADS: usize = 16;
+const Q8_ROW_BYTES: usize = 128 / 32 * 34;
 const TABLES: usize = 128;
 const ROW_BYTES: usize = 160 * 2;
 pub(super) const TOKEN_BYTES: usize = HEADS * ROW_BYTES;
@@ -25,27 +26,37 @@ pub struct Index {
 
 impl Index {
     pub fn load(weights: &Weights) -> Result<Self> {
-        let prefix = (0..48)
+        let layers = weights.config["text_config"]["num_hidden_layers"]
+            .as_u64()
+            .context("missing layer count")?;
+        let prefix = (0..layers)
             .map(|layer| format!("model.language_model.layers.{layer}.ple.ple_embedding"))
-            .find(|prefix| {
-                weights
-                    .shape(&format!("{prefix}.ngram_heads_vocab_sizes"))
-                    .is_ok()
-            })
-            .context("missing Flash-Next n-gram tables")?;
+            .find(|prefix| weights.contains(&format!("{prefix}.ngram_heads_vocab_sizes")))
+            .context("missing n-gram tables")?;
         let ints = |name: &str| weights.ints(&format!("{prefix}.{name}"));
         let mut tables = Vec::with_capacity(TABLES);
         let mut start = 0usize;
         for table in 0..TABLES {
             let name = format!("{prefix}.ngram_embedding.shard_{table}.weight");
-            let shape = weights.shape(&name)?;
-            ensure!(
-                shape.len() == 2 && shape[1] == ROW_BYTES / 2 && shape[0] > 0,
-                "invalid n-gram shard"
-            );
+            let rows = if let Some(loader) = &weights.gguf {
+                let t = loader.tensor_info(&name)?;
+                ensure!(
+                    t.shape == [128, 1250028] && t.kind == gguf_rs::GGMLType::Q8_0 as u32,
+                    "invalid Qwen4 n-gram shard {name}"
+                );
+                loader.packed_tensor_bytes(&name)?;
+                t.shape[1] as usize
+            } else {
+                let shape = weights.shape(&name)?;
+                ensure!(
+                    shape.len() == 2 && shape[1] == ROW_BYTES / 2 && shape[0] > 0,
+                    "invalid n-gram shard"
+                );
+                shape[0]
+            };
             tables.push((start, name));
             start = start
-                .checked_add(shape[0])
+                .checked_add(rows)
                 .context("n-gram row count overflow")?;
         }
         let sizes = ints("ngram_heads_vocab_sizes")?;
@@ -102,6 +113,13 @@ impl Index {
                 let id = (hash % self.sizes[head] + self.offsets[head]) as usize;
                 let (base, name) =
                     &self.tables[self.tables.partition_point(|(start, _)| *start <= id) - 1];
+                if let Some(loader) = &weights.gguf {
+                    // Only copy the selected row across the host/device boundary.
+                    let off = (id - base) * Q8_ROW_BYTES;
+                    let data = loader.packed_tensor_bytes(name)?;
+                    append_q8_row(&data[off..off + Q8_ROW_BYTES], &mut output);
+                    continue;
+                }
                 let off = (id - base) * ROW_BYTES;
                 let data = weights.raw(name, Dtype::BF16)?;
                 output.extend_from_slice(
@@ -215,5 +233,32 @@ impl Client {
             }
         }
         anyhow::bail!("n-gram lookup connection failed at {}", self.address)
+    }
+}
+
+fn append_q8_row(data: &[u8], output: &mut Vec<u8>) {
+    for block in data.chunks_exact(34) {
+        let scale = half::f16::from_le_bytes([block[0], block[1]]).to_f32();
+        for &code in &block[2..] {
+            output.extend(half::bf16::from_f32(scale * (code as i8 as f32)).to_le_bytes());
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn qwen4_ngram_row_preserves_signed_codes_and_per_block_scales() {
+        let mut row = Vec::new();
+        for scale in [0.25, 0.5, 1., 2.] {
+            row.extend(half::f16::from_f32(scale).to_le_bytes());
+            row.extend([0x81, 0xff, 0, 127].repeat(8));
+        }
+        let mut output = Vec::new();
+        super::append_q8_row(&row, &mut output);
+        let values = super::super::weights::decode(&output);
+        assert_eq!(values.len(), 128);
+        assert_eq!(&values[..4], &[-31.75, -0.25, 0., 31.75]);
+        assert_eq!(&values[124..], &[-254., -2., 0., 254.]);
     }
 }
