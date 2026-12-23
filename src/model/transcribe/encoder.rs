@@ -49,11 +49,7 @@ impl Encoder {
             norm: w.norm("encoder.final_norm", 768)?,
         })
     }
-    pub fn apply(
-        &self,
-        features: Tensor<2>,
-        mut observe: impl FnMut(usize, &Tensor<2>),
-    ) -> Tensor<2> {
+    fn project(&self, features: Tensor<2>) -> Tensor<2> {
         let frames = features.dims()[0];
         let mut x = features.reshape([1, 1, frames, 128]);
         for c in &self.convs {
@@ -68,18 +64,89 @@ impl Encoder {
             }
         }
         let seq = frames.div_ceil(8);
-        let tables = rope_tables(0, seq, 96, 10000., &x.device());
-        let mut hidden = self
-            .projection
-            .apply(x.swap_dims(1, 2).reshape([seq, 4096]));
-        let mut normalized = self.layers[0].first.0.apply(hidden.clone());
-        for (i, layer) in self.layers.iter().enumerate() {
-            let next = self.layers.get(i + 1).map_or(&self.norm, |l| &l.first.0);
-            (hidden, normalized) = layer.apply(hidden, normalized, &tables, self.fused_conv, next);
-            observe(i, &hidden);
-        }
-        normalized
+        self.projection
+            .apply(x.swap_dims(1, 2).reshape([seq, 4096]))
     }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(super) fn chunk(&self, state: &mut Stream, mel: Tensor<2>) -> Tensor<2> {
+        let rows = mel.dims()[0].div_ceil(8);
+        let input = match state.prior.take() {
+            Some(prev) => Tensor::cat(vec![prev, mel], 0),
+            None => mel,
+        };
+        let n = input.dims()[0];
+        state.prior = Some(input.clone().slice([n.saturating_sub(8)..n, 0..128]));
+        let projected = self.project(input);
+        let n = projected.dims()[0];
+        let mut hidden = projected.slice([n - rows..n, 0..768]);
+        let tables = rope_tables(state.position, rows, 96, 10000., &hidden.device());
+        let mut normalized = self.layers[0].first.0.apply(hidden.clone());
+        for (i, h) in state.layers.iter_mut().enumerate() {
+            let next = self.layers.get(i + 1).map_or(&self.norm, |l| &l.first.0);
+            (hidden, normalized) =
+                self.layers[i].apply(hidden, normalized, &tables, false, next, Some(h));
+        }
+        state.position += rows;
+        hidden
+    }
+
+    pub fn apply(
+        &self,
+        features: Tensor<2>,
+        observe: impl FnMut(usize, &Tensor<2>) -> Result<()>,
+    ) -> Result<Tensor<2>> {
+        self.suffix(self.project(features), 0, observe)
+    }
+    pub(super) fn suffix(
+        &self,
+        mut hidden: Tensor<2>,
+        start: usize,
+        mut observe: impl FnMut(usize, &Tensor<2>) -> Result<()>,
+    ) -> Result<Tensor<2>> {
+        let tables = rope_tables(0, hidden.dims()[0], 96, 10000., &hidden.device());
+        let mut normalized = self
+            .layers
+            .get(start)
+            .map_or(&self.norm, |l| &l.first.0)
+            .apply(hidden.clone());
+        for (i, layer) in self.layers.iter().enumerate().skip(start) {
+            let next = self.layers.get(i + 1).map_or(&self.norm, |l| &l.first.0);
+            (hidden, normalized) =
+                layer.apply(hidden, normalized, &tables, self.fused_conv, next, None);
+            observe(i, &hidden)?;
+        }
+        Ok(normalized)
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+pub(super) struct Stream {
+    prior: Option<Tensor<2>>,
+    position: usize,
+    layers: Vec<History>,
+}
+#[cfg(not(target_arch = "wasm32"))]
+impl Stream {
+    pub(super) fn new(depth: usize, rows: usize) -> Self {
+        Self {
+            prior: None,
+            position: 0,
+            layers: (0..depth)
+                .map(|_| History {
+                    rows,
+                    kv: None,
+                    conv: None,
+                })
+                .collect(),
+        }
+    }
+}
+
+struct History {
+    rows: usize,
+    kv: Option<Kv>,
+    conv: Option<Tensor<2>>,
 }
 
 struct Block {
@@ -128,16 +195,35 @@ impl Block {
         tables: &Tables,
         _fused_conv: bool,
         next: &Norm,
+        mut history: Option<&mut History>,
     ) -> (Tensor<2>, Tensor<2>) {
         let (x, y) = self
             .att_norm
             .add_normalize(x, self.first.1.apply(normalized) * 0.5);
-        let kv = self.attention.keys_values(y.clone(), Some(tables));
+        let mut kv = self.attention.keys_values(y.clone(), Some(tables));
+        if let Some(h) = history.as_mut()
+            && h.rows != 0
+        {
+            if let Some((k, v)) = h.kv.take() {
+                kv = (Tensor::cat(vec![k, kv.0], 1), Tensor::cat(vec![v, kv.1], 1));
+            }
+            let n = kv.0.dims()[1];
+            let keep = |x: &Tensor<3>| x.clone().slice([0..8, n.saturating_sub(h.rows)..n, 0..96]);
+            h.kv = Some((keep(&kv.0), keep(&kv.1)));
+        }
         let (x, y) = self
             .conv_norm
             .add_normalize(x, self.attention.apply(y, &kv, Some(tables)));
-        let seq = x.dims()[0];
-        let y = self.input.apply(y);
+        let rows = x.dims()[0];
+        let mut y = self.input.apply(y);
+        if let Some(h) = history {
+            if let Some(prev) = h.conv.take() {
+                y = Tensor::cat(vec![prev, y], 0);
+            }
+            let n = y.dims()[0];
+            h.conv = Some(y.clone().slice([n.saturating_sub(4)..n, 0..1536]));
+        }
+        let seq = y.dims()[0];
         #[cfg(not(target_arch = "wasm32"))]
         let y = if _fused_conv {
             super::encoder_kernels::convolution(
@@ -152,6 +238,11 @@ impl Block {
         };
         #[cfg(target_arch = "wasm32")]
         let y = self.convolve(y, seq);
+        let y = if seq > rows {
+            y.slice([seq - rows..seq, 0..768])
+        } else {
+            y
+        };
         let (x, y) = self.second.0.add_normalize(x, self.output.apply(y));
         next.add_normalize(x, self.second.1.apply(y) * 0.5)
     }

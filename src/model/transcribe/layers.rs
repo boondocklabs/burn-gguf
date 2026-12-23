@@ -32,12 +32,12 @@ impl Weights<'_> {
         let t = match &self.0 {
             Source::Safe(t) => t.tensor(name)?,
             Source::Gguf(loader, _) => {
-                let data = loader.tensor(name)?;
+                let data = loader.dense_tensor(name)?;
                 ensure!(
                     data.shape().as_slice() == shape,
                     "expected {name} with shape {shape:?}"
                 );
-                return Ok(data.try_to_vec::<f32>()?);
+                return Ok(data.try_into_vec_as::<f32>()?);
             }
         };
         ensure!(
@@ -65,6 +65,12 @@ impl Weights<'_> {
     pub fn linear(&self, name: &str, input: usize, output: usize, bias: bool) -> Result<Linear> {
         let key = format!("{name}.weight");
         let weight = match &self.0 {
+            #[cfg(not(target_arch = "wasm32"))]
+            Source::Gguf(_, _)
+                if matches!(self.1.as_dispatch(), burn::backend::DispatchDevice::Flex(_)) =>
+            {
+                Matrix::Dense(self.get(&key, [output, input])?)
+            }
             #[cfg(not(target_arch = "wasm32"))]
             Source::Gguf(loader, mode) => {
                 let packed = loader.tensor_gpu(&key, self.1)?;
@@ -176,6 +182,14 @@ impl Linear {
             Matrix::Packed(w) => w
                 .embedding(super::super::decoder::tokens(&[token], device)?)
                 .reshape([1, w.shape()[2]]),
+        })
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn embeddings(&self, ids: &[u32], device: &Device) -> Result<Tensor<2>> {
+        let indices = super::super::decoder::tokens(ids, device)?;
+        Ok(match &self.weight {
+            Matrix::Dense(w) => w.clone().select(0, indices.flatten(0, 1)),
+            Matrix::Packed(w) => w.embedding(indices).reshape([ids.len(), w.shape()[2]]),
         })
     }
     fn project(&self, x: Tensor<2>) -> Tensor<2> {
@@ -319,7 +333,16 @@ impl Attention {
             self.heads(self.v.apply(x), None),
         )
     }
-    pub fn apply(&self, x: Tensor<2>, (k, v): &Kv, tables: Option<&Tables>) -> Tensor<2> {
+    pub fn apply(&self, x: Tensor<2>, kv: &Kv, tables: Option<&Tables>) -> Tensor<2> {
+        self.apply_with_mask(x, kv, tables, None)
+    }
+    pub fn apply_with_mask(
+        &self,
+        x: Tensor<2>,
+        (k, v): &Kv,
+        tables: Option<&Tables>,
+        mask: Option<&Tensor<3>>,
+    ) -> Tensor<2> {
         let shape = x.dims();
         let q = self.normalized_heads(self.q.apply(x), &self.q_norm, tables);
         // Decoder self-attention shares one KV head between adjacent queries.
@@ -335,6 +358,10 @@ impl Attention {
             }
         };
         let scores = q.matmul(expand(k).transpose());
+        let scores = match mask {
+            Some(m) => scores + m.clone(),
+            None => scores,
+        };
         #[cfg(not(target_arch = "wasm32"))]
         let weights = if self.q_norm.fused && self.dim == 96 {
             super::encoder_kernels::softmax(scores)

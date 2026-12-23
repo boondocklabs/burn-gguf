@@ -1,5 +1,13 @@
 //! Cohere Transcribe 2 Nano greedy speech recognition with packed GGUF or BF16 safetensors.
 mod alignment;
+#[cfg(not(target_arch = "wasm32"))]
+mod draft;
+#[cfg(not(target_arch = "wasm32"))]
+pub use draft::{Draft, DraftStream};
+#[cfg(not(target_arch = "wasm32"))]
+mod correction;
+#[cfg(not(target_arch = "wasm32"))]
+pub use correction::Correction;
 mod encoder;
 #[cfg(not(target_arch = "wasm32"))]
 mod encoder_kernels;
@@ -71,6 +79,8 @@ pub struct TranscribeNano {
     execution: Execution,
     #[cfg(not(target_arch = "wasm32"))]
     decoder_phases: Option<Tensor<2>>,
+    #[cfg(not(target_arch = "wasm32"))]
+    draft: Option<draft::Head>,
     alignment: Option<alignment::Heads>,
     features: Features,
     encoder: Encoder,
@@ -257,6 +267,8 @@ impl TranscribeNano {
             execution,
             #[cfg(not(target_arch = "wasm32"))]
             decoder_phases,
+            #[cfg(not(target_arch = "wasm32"))]
+            draft: draft::Head::load(&w)?,
             alignment: alignment_json
                 .map(|json| alignment::Heads::load(&w, json))
                 .transpose()?,
@@ -302,7 +314,7 @@ impl TranscribeNano {
     ) -> Result<String> {
         let prompt = prompt(&self.tokenizer, language, mode)?;
         let mel = self.mel(pcm)?;
-        self.decode(self.encoder.apply(mel, |_, _| {}), &prompt)
+        self.decode(self.encoder.apply(mel, |_, _| Ok(()))?, &prompt)
             .await
     }
 
@@ -333,11 +345,14 @@ impl TranscribeNano {
         let mel = self.mel(pcm)?;
         let mut ctc = None;
         let mut boundary = None;
-        let encoded = self.encoder.apply(mel.clone(), |i, x| match i {
-            alignment::CTC_LAYER => ctc = Some(x.clone()),
-            alignment::BOUNDARY_LAYER => boundary = Some(x.clone()),
-            _ => {}
-        });
+        let encoded = self.encoder.apply(mel.clone(), |i, x| {
+            match i {
+                alignment::CTC_LAYER => ctc = Some(x.clone()),
+                alignment::BOUNDARY_LAYER => boundary = Some(x.clone()),
+                _ => {}
+            }
+            Ok(())
+        })?;
         let text = self.decode(encoded, &prompt).await?;
         heads
             .align(
@@ -389,7 +404,7 @@ impl TranscribeNano {
             let tables = rope_tables(pos, 1, 128, 10000., &device);
             let mut x = self.embedding.embedding(token, &device)?;
             for (layer, cache) in self.layers.iter().zip(&mut caches) {
-                x = layer.step(x, &tables, cache);
+                x = layer.step(x, &tables, cache, None);
             }
             if let Some(&next) = prompt.get(pos + 1) {
                 token = next;
@@ -440,7 +455,13 @@ impl DecoderLayer {
             ffn: w.ffn(&format!("{p}.ffn"), 1024, false)?,
         })
     }
-    fn step(&self, x: Tensor<2>, tables: &Tables, cache: &mut Cache) -> Tensor<2> {
+    fn step(
+        &self,
+        x: Tensor<2>,
+        tables: &Tables,
+        cache: &mut Cache,
+        mask: Option<&Tensor<3>>,
+    ) -> Tensor<2> {
         let y = self.self_norm.apply(x.clone());
         let (k, v) = self.attention.keys_values(y.clone(), Some(tables));
         let kv = match cache.history.take() {
@@ -450,7 +471,7 @@ impl DecoderLayer {
             ),
             None => (k, v),
         };
-        let x = x + self.attention.apply(y, &kv, Some(tables));
+        let x = x + self.attention.apply_with_mask(y, &kv, Some(tables), mask);
         cache.history = Some(kv);
         let x = x.clone()
             + self

@@ -19,6 +19,12 @@ impl Features {
             "expected normalized PCM in [-1, 1]"
         );
         let frames = audio.len() / 160;
+        let mut mel = self.log_mel(audio, frames, 200);
+        Self::normalize(&mut mel, frames);
+        Ok(mel)
+    }
+
+    pub(super) fn log_mel(&self, audio: &[f32], frames: usize, left: isize) -> Vec<f32> {
         let fft = FftPlanner::new().plan_fft_forward(512);
         let mut scratch = vec![Complex32::default(); fft.get_inplace_scratch_len()];
         // Only a few Fourier bins contribute to each triangular filter.
@@ -37,7 +43,7 @@ impl Features {
         for t in 0..frames {
             let mut buf = [Complex32::default(); 512];
             for (i, w) in self.window.iter().enumerate() {
-                let Some(j) = (160 * t + i).checked_sub(200) else {
+                let Some(j) = (160 * t + i).checked_add_signed(-left) else {
                     continue;
                 };
                 if j >= audio.len() {
@@ -53,6 +59,10 @@ impl Features {
                 mel.push((sum + 2f32.powi(-24)).ln());
             }
         }
+        mel
+    }
+
+    fn normalize(mel: &mut [f32], frames: usize) {
         for bin in 0..128 {
             let values = mel[bin..].iter().step_by(128);
             let mean = (values.clone().map(|&x| x as f64).sum::<f64>() / frames as f64) as f32;
@@ -61,7 +71,6 @@ impl Features {
                 *x = (*x - mean) / (variance.sqrt() + 1e-5);
             }
         }
-        Ok(mel)
     }
 }
 
@@ -78,6 +87,18 @@ mod tests {
             window: vec![1.; 400],
             filters,
         }
+    }
+
+    #[test]
+    fn streaming_windows_match_across_boundary() {
+        let f = features();
+        let pcm: Vec<_> = (0..241 + 16 * 160)
+            .map(|i| (i as f32 * 0.13).sin())
+            .collect();
+        let all = f.log_mel(&pcm, 16, -1);
+        let mut parts = f.log_mel(&pcm[..241 + 8 * 160], 8, -1);
+        parts.extend(f.log_mel(&pcm[8 * 160..], 8, -1));
+        assert_eq!(all, parts);
     }
 
     #[test]

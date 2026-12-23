@@ -945,6 +945,7 @@ dependencies = [
  "anyhow",
  "burn",
  "burn-cubecl",
+ "burn-dispatch",
  "bytes",
  "caseless",
  "clap",

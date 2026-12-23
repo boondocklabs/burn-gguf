@@ -162,6 +162,50 @@ result uses CTC times or lists words in `unaligned_words` when there are too
 few frames. Plain `transcribe` skips both heads. Older text-only GGUFs still
 work for plain transcription. Reconvert from the original files to add timing.
 
+#### Optional vocabulary CTC draft on CPU
+
+A joint Nano GGUF can emit provisional decoder tokens from an intermediate
+encoder block. This head is independent of timestamp alignment. To replay
+16 kHz mono PCM as 320 ms chunks and correct every four chunks, run
+
+```sh
+cargo run --locked --release --no-default-features --features speech,cpu \
+  --example transcribe -- joint.gguf speech.wav --cpu --language en \
+  --draft --chunk-ms 320 --decode-every 4 --verify-width 4
+```
+
+The example prints JSON lines. Drafts and corrections are cumulative snapshots.
+Replace the previous hypothesis on each update. The example reads the WAV
+without sleeping. `audio_ms` measures input consumed and `elapsed_ms` measures
+processing time after loading the model. CPU Flex expands matrices to f32 at
+load time and simulates the head's INT8 rounding.
+
+- `transcribe_with_draft` taps the full-context encoder once before continuing
+  to the normal decoder. Without a draft head only the final result is returned.
+- `draft_stream(320)` accepts 5,120 samples per `push`. Use a multiple of 80 ms,
+  a short last chunk if needed and a new stream for each utterance (35 s max).
+  This uses causal mel normalization and cached lower-block history. Chunk
+  duration controls the actual step, with no overlapping audio.
+- `decode` runs the remaining encoder blocks and decoder on all accumulated
+  rows. Corrections get more expensive as speech continues. The example also
+  corrects the last partial interval when `--decode-every` is set.
+- `--verify-width` enables parallel causal verification of up to that many
+  proposals per decoder call. The proposal starts as raw CTC. Each correction
+  replaces it, and new CTC tokens extend it. A mismatch discards unverified
+  cache rows and emits the decoder's choice. Width zero gives batched prompt
+  prefill and greedy decoding. Fewer calls can still cost more CPU time.
+- `finalize` runs the full encoder again on the original PCM and checks the
+  proposal against that context. If the width option is omitted the example
+  uses ordinary transcription for the final result. Streaming corrections
+  can differ from this final text.
+
+The GGUF namespace `cohere_asr_v2.ctc.` uses `version=1`, `blank=0` and
+one-based `block` (1–24). Optional `int8` defaults to true and
+`attention_chunks` defaults to four including the current chunk. The head
+requires `ctc.weight` [16384, 768], `ctc.bias` [1, 16384], `ctc.mean` and
+`ctc.std` [1, 768] in logical row-major shape. Use the tokenizer and encoder
+that were trained with the head.
+
 ### Chat with North Mini Code
 
 From the repository root, run with the

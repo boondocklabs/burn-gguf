@@ -225,6 +225,15 @@ impl GgufLoader {
     }
 
     pub fn tensor(&self, name: &str) -> Result<TensorData, EngineError> {
+        self.load_tensor_data(name, false)
+    }
+
+    /// Expand Q8_0 directly for backends that need dense matrices.
+    pub fn dense_tensor(&self, name: &str) -> Result<TensorData, EngineError> {
+        self.load_tensor_data(name, true)
+    }
+
+    fn load_tensor_data(&self, name: &str, dense: bool) -> Result<TensorData, EngineError> {
         let i = self
             .index
             .get(name)
@@ -240,7 +249,12 @@ impl GgufLoader {
         // (for example Linear's [in, out]) belong at the model-loading boundary.
         let shape = burn_shape(&source.shape)?;
 
-        let data = decode_tensor(self.tensor_bytes(source)?, shape.clone(), kind)?;
+        let bytes = self.tensor_bytes(source)?;
+        let data = if dense && matches!(kind, GGMLType::Q8_0) {
+            q8::dense(bytes, shape.clone())?
+        } else {
+            decode_tensor(bytes, shape.clone(), kind)?
+        };
 
         info!("Loaded {} shape {}", name, shape);
 

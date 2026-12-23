@@ -9,6 +9,16 @@ use crate::error::EngineError;
 const QK8_0: usize = 32;
 const Q8_0_BLOCK_BYTES: usize = 2 + QK8_0;
 
+pub(super) fn dense(bytes: &[u8], shape: Shape) -> Result<TensorData, EngineError> {
+    let count = super::validate_quantized_bytes(bytes, &shape, QK8_0, Q8_0_BLOCK_BYTES)?;
+    let mut output = Vec::with_capacity(count);
+    for block in bytes.chunks_exact(Q8_0_BLOCK_BYTES) {
+        let scale = f16::from_le_bytes([block[0], block[1]]).to_f32();
+        output.extend(block[2..].iter().map(|&q| (q as i8) as f32 * scale));
+    }
+    Ok(TensorData::new(output, shape))
+}
+
 pub fn q8_0_to_tensordata(bytes: &[u8], shape: Shape) -> Result<TensorData, EngineError> {
     let numel = super::validate_quantized_bytes(bytes, &shape, QK8_0, Q8_0_BLOCK_BYTES)?;
     let num_blocks = numel / QK8_0;
@@ -64,6 +74,10 @@ mod tests {
             shape,
         }
         .into_vec_i8();
+        let dense = dense(&bytes, Shape::new([2, 64])).unwrap();
+        for (i, &x) in dense.as_slice::<f32>().unwrap().iter().enumerate() {
+            assert_eq!(x, expected_values[i] as f32 * scales[i / QK8_0]);
+        }
         assert_eq!(values, expected_values);
         assert_eq!(decoded.block, scales);
         assert_eq!(decoded.coarser, None);

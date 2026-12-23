@@ -10,6 +10,7 @@ readme = "README.md"
 [features]
 webgpu = ["burn/webgpu", "burn/extension", "burn-cubecl/webgpu", "cubecl/webgpu"]
 default = ["cuda"]
+cpu = ["burn/flex", "dep:burn-dispatch"]
 cuda = ["burn/cuda", "burn-cubecl/cuda", "cubecl/cuda", "cubecl/cuda-cpp"]
 kernel-bench = []
 ane = ["dep:ane"]
@@ -67,6 +68,8 @@ hf-hub = { version = "0.4.3", optional = true, default-features = false, feature
 rand = { version = "0.9", optional = true }
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+# Register extension types for native code without enabling any GPU runtime.
+burn-dispatch = { git = "https://github.com/tracel-ai/burn.git", rev = "3d5e8423ed5c7770bf54ee6a6e4518421934cae8", default-features = false, features = ["external-cubecl"], optional = true }
 futures-lite = { version = "2", optional = true }
 libloading = "0.8.9"
 clap = { version = "4.5", features = ["derive"] }
