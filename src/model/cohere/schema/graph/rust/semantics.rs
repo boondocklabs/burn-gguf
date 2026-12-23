@@ -10,6 +10,8 @@ use std::sync::Arc;
 pub enum RustSemantics {
     #[default]
     Off,
+    #[cfg(test)]
+    Unconstrained,
     Cpu,
     Cuda,
 }
@@ -31,6 +33,8 @@ impl RustGrammar {
     pub(in crate::model::cohere) fn cursor(&self, device: &Device) -> Result<Cursor> {
         let stack = match self.mode {
             RustSemantics::Off => None,
+            #[cfg(test)]
+            RustSemantics::Unconstrained => None,
             RustSemantics::Cpu => Some(Stack::Cpu(Env::default())),
             RustSemantics::Cuda => Some(Stack::Gpu(DeviceStack::new(device, 512)?)),
         };

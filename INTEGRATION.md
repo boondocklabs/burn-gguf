@@ -598,3 +598,34 @@ This opt-in path neither links nor runs the generated binary or tests.
 Use an isolated environment with resource limits for untrusted input.
 The library does not sandbox rustc or enforce a compiler timeout. Macro
 expansion can read files or execute procedural macros.
+
+### Test-guided speculative retries
+
+`RustdocSymbols::integer_value("binary::elf::SHT_PROGBITS")` returns
+a normalized decimal string after indexing the module. Only documented
+integer literals are supported. Missing values and expressions return
+`None`. Generate the docs with the same dependency versions, features
+and target as the supplied libraries.
+
+Pass `Some(&mut guide)` as the last argument to
+`RustSession::generate_tested` after the arguments to `generate_checked`.
+The caller implements `RustTestGuide` and controls test isolation, feedback
+and permitted edits.
+
+* `failures` runs only after both compiler checks pass. Return an empty
+  vector for success, failing test names for another attempt, or an
+  error for infrastructure failures.
+* `instructions` constructs a self-contained repair request. The engine
+  adds the failing names. Supply only the relevant code and facts.
+* `apply` validates the speculative Rust proposal and returns the updated
+  file. Reject edits outside the intended scope. The engine rechecks the
+  file and reruns the tests before accepting it.
+
+Compiler and test feedback share the retry budget. Rejected proposals,
+repeated files and runner errors stop generation. The default compiler
+path never executes generated tests. The inventory benchmark uses an
+opt-in Linux runner with Bubblewrap, GCC, prlimit and Python 3. It mounts
+the toolchain and dependencies for compilation and runs executables in
+fresh namespaces with time and resource limits. The initial rustc metadata
+checks still run in the caller's environment. Isolate the entire process
+when handling untrusted sources.

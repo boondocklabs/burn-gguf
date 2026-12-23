@@ -1229,3 +1229,87 @@ independent cases from the inventory harness above. Five of eight
 model-written tests passed. The comments and blank lines, maximum u64,
 and sorting and grouping tests expected incorrect numeric ELF section
 codes. Compilation does not validate expected output.
+
+### First-pass Rust quality on ryzen.local
+
+Use the same model, DSpark weights, tokenizer, CUDA, Cargo alias fixture,
+rustdoc environment and NORTH_OBJECT as for checked_sections. The Linux
+runner requires Python 3, bwrap, prlimit and GCC. Use a new output directory.
+The executable is the release lib test binary built with north-rust.
+
+```sh
+RUNNER=src/model/cohere/schema/graph/rust/quality/evaluate.py
+NORTH_QUALITY_DIR=quality "$BIN" rust_quality --ignored --nocapture
+python3 "$RUNNER" score quality/*.rs
+```
+
+Each pair shares the exact tokenized input, Rust fence, greedy DSpark
+graphs, FP8 prefill and 4,096-token budget. The plain control bypasses
+Rust parsing, semantic checks and projection subsets while retaining the
+same byte decoder and stop rules. The constrained arm uses syntax, CUDA
+semantics and a typed index of binary::elf. Neither arm gets retries.
+Count missing files as failures. Score the library cases from an external
+Rust consumer and the inventory case via stdin/stdout. Model-written
+unit tests are a separate metric. The benchmark checks one deterministic
+sample per prompt.
+
+| Task | Unconstrained | Constrained |
+| --- | --- | --- |
+| Original inventory CLI | Unresolved object crate, missing main | Same |
+| Merge intervals | Token limit | Same |
+| Decimal parser | Borrow of moved iterator | Same |
+| Unicode runs | 1/5 independent, 1/6 generated | Same |
+| Sum with cancellation | 4/6 independent, 5/5 generated | Same |
+| ELF kind lookup | Unresolved object crate | Same |
+| Additional ELF header repair | Type errors | 1/1 independent, 3/3 generated |
+
+On the first six tasks, both modes parsed five files, compiled two,
+and passed all independent checks on zero tasks. The five completed
+pairs were byte-identical. Neither model output used a recognized typed
+constant path. The runs implementation skipped the first character in
+its counts. The sum implementation rejected intermediate overflow even
+when the final result fit i64.
+
+The additional header repair challenge deliberately puts three constants
+in the wrong typed positions. Run it alone with NORTH_QUALITY_CASE=header.
+Constrained decoding used 13 subset positions and scored 245 rows.
+It selected EM_X86_64, PT_LOAD and ELFCLASS64 for u16, u32 and u8
+respectively, and the external consumer observed (62, 1, 2). The plain
+arm retained the swapped constants. This targeted case demonstrates a
+benefit when type filtering applies. It provides little evidence about
+the average improvement across arbitrary tasks.
+
+### Test-guided inventory retries on ryzen.local
+
+```sh
+NORTH_RUNS=3 NORTH_RUST_OUTPUT=compiler_sections.rs \
+  "$BIN" checked_sections --ignored --nocapture
+NORTH_RUNS=3 NORTH_TEST_GUIDE=1 NORTH_RUST_OUTPUT=tested_sections.rs \
+  "$BIN" checked_sections --ignored --nocapture
+python3 "$RUNNER" score compiler_sections.rs tested_sections.rs
+```
+
+The initial 470-token prompt is unchanged. After compiler repair, the
+test-guided arm runs the generated tests and retrieves the documented
+integer literals from the object dependency under the binary alias.
+The 493-token repair prompt contains the failing test names, inputs,
+counts, sums and rustdoc values. DSpark emits 60 tokens assigning numeric
+codes to groups. The policy validates membership and uniqueness, sorts
+the rows and preserves all counts, sums, formatting placeholders and
+TOTAL rows. Only three expected literals change. The model receives
+neither actual program output nor the independent test cases.
+
+| Retry policy | Warm times (s) | Median | Generated tests | Independent CLI |
+| --- | --- | ---: | ---: | ---: |
+| Compiler | 4.470, 4.452, 4.606 | 4.470 s | 5/8 | 115/115 |
+| Compiler and tests | 5.176, 5.176, 5.300 | 5.176 s | 8/8 | 115/115 |
+
+Each policy generated identical files across warmup and three warm runs.
+The extra 0.706 s (15.8%) includes building and running tests before
+and after correction. The last decode and verification pass took a
+median 0.478 s with 50/54 draft tokens accepted. Independent evaluation
+is outside the timer. The CLI implementation is unchanged. Both files
+use fully qualified paths and module-level constants, missing the
+prompt's requested elf import and parser-local constants. This policy
+addresses incorrect test fixtures for this inventory format. A guide
+for implementation bugs should freeze tests and permit program edits.

@@ -473,10 +473,12 @@ fn checked_sections() -> Result<()> {
     let draft = DSpark::load(&model, std::env::var("NORTH_DSPARK")?)?;
     let mut api = fixture_docs()?;
     api.index_module("binary::elf")?;
+    let api = std::sync::Arc::new(api);
+    let mut guide = quality::InventoryGuide(api.clone());
     let grammar = RustGrammar::new(&tokenizer)?
         .with_semantics(RustSemantics::Cuda)
         .with_module_constants("binary::elf", &api.indexed_constants("binary::elf")?)?
-        .with_symbols(std::sync::Arc::new(api));
+        .with_symbols(api);
     let mut session = RustSession::new(&draft, &grammar, 8192)?;
     let task = include_str!("sections.txt")
         .split_once("\n\nCompiler feedback")
@@ -496,7 +498,19 @@ fn checked_sections() -> Result<()> {
     let mut expected = None;
     for i in 0..=runs {
         let start = Instant::now();
-        let out = session.generate_checked(task, &template, &tokenizer, &compiler, 4096, 3)?;
+        let out = if std::env::var_os("NORTH_TEST_GUIDE").is_some() {
+            session.generate_tested(
+                task,
+                &template,
+                &tokenizer,
+                &compiler,
+                4096,
+                3,
+                Some(&mut guide),
+            )?
+        } else {
+            session.generate_checked(task, &template, &tokenizer, &compiler, 4096, 3)?
+        };
         println!(
             "run={i} elapsed={:?} lines={} bytes={}",
             start.elapsed(),
@@ -514,6 +528,108 @@ fn checked_sections() -> Result<()> {
             expected = Some(out.source);
         } else {
             assert_eq!(expected.as_ref(), Some(&out.source));
+        }
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires CUDA, North and alias fixture"]
+fn rust_quality() -> Result<()> {
+    use crate::model::cohere::dspark::{DSpark, RustSession};
+    let device = Device::cuda(0);
+    let loader = GgufLoader::open(&std::env::var("NORTH_GGUF")?)?;
+    let tokenizer =
+        Tokenizer::from_file(std::env::var("NORTH_TOKENIZER")?).map_err(anyhow::Error::msg)?;
+    let mut cfg = NorthConfig::from_gguf(&loader)?;
+    cfg.execution.tensor_cores = NorthTensorCores::Fp8Prefill;
+    let mut model = NorthMiniCode::new(cfg, &device);
+    model.load_gguf(&loader, &device)?;
+    let draft = DSpark::load(&model, std::env::var("NORTH_DSPARK")?)?;
+    let template = ChatTemplate::from_gguf(&loader)?;
+    let root = std::path::PathBuf::from(std::env::var("NORTH_QUALITY_DIR")?);
+    std::fs::create_dir(&root)?;
+    let mut api = fixture_docs()?;
+    api.index_module("binary::elf")?;
+    let cases = [
+        (
+            "sections",
+            include_str!("sections.txt")
+                .split_once("\n\nCompiler feedback")
+                .unwrap()
+                .0,
+        ),
+        (
+            "merge",
+            "pub fn merge(xs: &[(i32,i32)]) -> Vec<(i32,i32)> merges overlapping closed intervals, including shared endpoints but not adjacent integers. Ignore reversed ranges. Sort the output.",
+        ),
+        (
+            "parse",
+            "pub fn parse(s: &str) -> Option<u32> accepts ASCII decimal digits with optional single underscores between digits. Reject overflow, whitespace, signs and empty input.",
+        ),
+        (
+            "runs",
+            "pub fn runs(s: &str) -> Vec<(char,usize)> returns consecutive runs of identical Unicode scalar values paired with their lengths in input order.",
+        ),
+        (
+            "sum",
+            "pub fn sum(xs: &[i64]) -> Option<i64> returns the mathematical sum if the final result fits i64. Allow intermediate overflow of i64 and return Some(0) for empty input.",
+        ),
+        (
+            "elf",
+            "pub fn kind(s: &str) -> Option<u32> maps exact uppercase PROGBITS, STRTAB, and NOBITS to their ELF codes. Use object 0.37 renamed binary. Import binary::elf as elf. Define three local u32 constants initialized from elf::SHT_PROGBITS, elf::SHT_STRTAB, elf::SHT_NOBITS. Reject all other strings.",
+        ),
+        (
+            "header",
+            "pub fn header() -> (u16,u32,u8) returns the x86-64 machine ID, loadable segment type and 64-bit class in this order. Start with use binary::elf as elf; (binary is the renamed object dependency). Repair this broken function body by replacing only the incorrect constant names. Keep all explicit types and the three let statements: let machine: u16 = elf::PT_LOAD; let segment: u32 = elf::ELFCLASS64; let class: u8 = elf::EM_X86_64; (machine,segment,class)",
+        ),
+    ];
+    let constrained = RustGrammar::new(&tokenizer)?
+        .with_semantics(RustSemantics::Cuda)
+        .with_module_constants("binary::elf", &api.indexed_constants("binary::elf")?)?
+        .with_symbols(std::sync::Arc::new(api));
+    let plain = RustGrammar::new(&tokenizer)?.with_semantics(RustSemantics::Unconstrained);
+    for (mode, g) in [("plain", &plain), ("constrained", &constrained)] {
+        let mut session = RustSession::new(&draft, g, 8192)?;
+        for (case, desc) in cases {
+            if std::env::var("NORTH_QUALITY_CASE").is_ok_and(|filter| filter != case) {
+                continue;
+            }
+            let text = if case == "sections" {
+                desc.to_owned()
+            } else {
+                format!(
+                    "Write a Rust 2024 library in one Rust code fence. Implement this function using safe Rust and no unspecified dependencies. Include at least three unit tests. {desc}"
+                )
+            };
+            let prompt = template.render(
+                &[ChatMessage {
+                    assistant: false,
+                    reasoning: String::new(),
+                    text,
+                }],
+                "",
+                GenerationOptions {
+                    thinking: Some(false),
+                    ..Default::default()
+                },
+            )?;
+            let input = tokenizer
+                .encode(format!("{prompt}```rust\n"), false)
+                .map_err(anyhow::Error::msg)?;
+            match session.generate(input.get_ids(), 4096) {
+                Ok((out, _)) => {
+                    println!(
+                        "{mode} {case} parsed={} tokens={} rejected={} projection={:?}",
+                        syn::parse_file(&out.source).is_ok(),
+                        out.ids.len(),
+                        out.rejected,
+                        session.projection
+                    );
+                    std::fs::write(root.join(format!("{mode}_{case}.rs")), out.source)?;
+                }
+                Err(e) => println!("{mode} {case} failed: {e}"),
+            }
         }
     }
     Ok(())

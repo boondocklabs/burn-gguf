@@ -13,6 +13,7 @@ use std::{
 pub struct RustdocSymbols {
     roots: HashMap<String, PathBuf>,
     catalog: Catalog,
+    integers: HashMap<String, String>,
     constants: HashMap<String, Vec<String>>,
 }
 
@@ -26,6 +27,7 @@ impl RustdocSymbols {
                 .map(|s| (s.to_owned(), html.join(s)))
                 .collect(),
             catalog: Catalog::default(),
+            integers: HashMap::new(),
             constants: Default::default(),
         }
     }
@@ -134,6 +136,12 @@ impl RustdocSymbols {
                 .replace("&amp;", "&");
             if let Some(ty) = signature(&decl, kind, name) {
                 if kind == "constant" {
+                    let path = format!("{namespace}::{name}");
+                    if let Some(value) = integer(&decl) {
+                        self.integers.insert(path, value);
+                    } else {
+                        self.integers.remove(&path);
+                    }
                     self.constants
                         .entry(namespace.into())
                         .or_default()
@@ -144,6 +152,12 @@ impl RustdocSymbols {
             }
         }
         Ok(count)
+    }
+
+    /// Decimal value of a documented integer literal through its Cargo alias.
+    /// Expressions, hidden initializers and unsupported types remain unknown.
+    pub fn integer_value(&self, path: &str) -> Option<&str> {
+        self.integers.get(path).map(String::as_str)
     }
 
     /// Opt into exactly the documented primitive constants in this module.
@@ -178,6 +192,39 @@ impl SymbolProvider for RustdocSymbols {
     fn lookup(&self, key: &Symbol) -> Lookup {
         self.catalog.lookup(key)
     }
+}
+
+fn integer(decl: &str) -> Option<String> {
+    let (left, right) = decl.split_once('=')?;
+    let ty = left.split_once(':')?.1.trim();
+    if !matches!(
+        ty,
+        "u8" | "u16"
+            | "u32"
+            | "u64"
+            | "u128"
+            | "usize"
+            | "i8"
+            | "i16"
+            | "i32"
+            | "i64"
+            | "i128"
+            | "isize"
+    ) {
+        return None;
+    }
+    let raw = right.trim().strip_suffix(';')?.trim();
+    let raw = raw.strip_suffix(ty).unwrap_or(raw).replace('_', "");
+    let (sign, digits) = match raw.strip_prefix('-') {
+        Some(s) if ty.starts_with('i') => ("-", s),
+        _ => ("", raw.as_str()),
+    };
+    let (radix, digits) = [("0x", 16), ("0o", 8), ("0b", 2)]
+        .into_iter()
+        .find_map(|(prefix, r)| digits.strip_prefix(prefix).map(|d| (r, d)))
+        .unwrap_or((10, digits));
+    let n = u128::from_str_radix(digits, radix).ok()?;
+    Some(format!("{sign}{n}"))
 }
 
 fn signature(decl: &str, kind: &str, name: &str) -> Option<Type> {
@@ -224,6 +271,17 @@ fn signature(decl: &str, kind: &str, name: &str) -> Option<Type> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn documented_values() {
+        assert_eq!(
+            integer("pub const A: u32 = 0x1_0u32;").as_deref(),
+            Some("16")
+        );
+        assert_eq!(integer("pub const B: i8 = -3;").as_deref(), Some("-3"));
+        assert_eq!(integer("pub const B: u8 = 1 << 2;"), None);
+        assert_eq!(integer("pub const C: f32 = 1;"), None);
+    }
+
     #[test]
     fn simple_signatures() {
         assert_eq!(

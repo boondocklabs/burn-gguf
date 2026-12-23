@@ -181,11 +181,21 @@ pub struct RustAttempt {
     pub compared: usize,
     pub elapsed: Duration,
     pub diagnostics: Vec<RustDiagnostic>,
+    pub test_failures: Vec<String>,
 }
 
 pub struct CheckedRust {
     pub source: String,
     pub attempts: Vec<RustAttempt>,
+}
+
+/// Opt-in, caller-isolated execution and patch policy. A runner error
+/// aborts generation. Only failing test names and the supplied instructions
+/// enter the next prompt, never arbitrary process output.
+pub trait RustTestGuide {
+    fn failures(&mut self, source: &str) -> Result<Vec<String>>;
+    fn instructions(&self, source: &str, failed: &[String]) -> Result<String>;
+    fn apply(&self, source: &str, proposal: &str, failed: &[String]) -> Result<String>;
 }
 
 impl RustSession<'_, '_> {
@@ -201,7 +211,22 @@ impl RustSession<'_, '_> {
         limit: usize,
         retries: usize,
     ) -> Result<CheckedRust> {
-        checked(compiler, task, retries, |text| {
+        self.generate_tested(task, template, tokenizer, compiler, limit, retries, None)
+    }
+
+    /// Share a single bounded budget across compiler and test feedback.
+    #[allow(clippy::too_many_arguments)]
+    pub fn generate_tested(
+        &mut self,
+        task: &str,
+        template: &ChatTemplate,
+        tokenizer: &Tokenizer,
+        compiler: &RustCompiler,
+        limit: usize,
+        retries: usize,
+        guide: Option<&mut dyn RustTestGuide>,
+    ) -> Result<CheckedRust> {
+        checked(compiler, task, retries, guide, |text| {
             let prompt = template.render(
                 &[ChatMessage {
                     assistant: false,
@@ -233,11 +258,13 @@ fn checked(
     compiler: &RustCompiler,
     task: &str,
     retries: usize,
+    mut guide: Option<&mut dyn RustTestGuide>,
     mut generate: impl FnMut(String) -> Result<(String, usize, usize, usize)>,
 ) -> Result<CheckedRust> {
     let mut attempts = vec![];
     let mut request = Some(task.to_owned());
     let mut prefix = String::new();
+    let mut patch: Option<(String, Vec<String>)> = None;
     let mut seen = std::collections::HashSet::new();
     for pass in 0..=retries {
         let start = Instant::now();
@@ -245,13 +272,25 @@ fn checked(
             Some(prompt) => generate(prompt)?,
             None => (String::new(), 0, 0, 0),
         };
-        let source = format!("{prefix}{suffix}");
+        let source = if let Some((original, failures)) = patch.take() {
+            guide
+                .as_deref()
+                .context("missing test policy")?
+                .apply(&original, &suffix, &failures)?
+        } else {
+            format!("{prefix}{suffix}")
+        };
         ensure!(
             seen.insert(source.clone()),
             "compiler retry repeated a rejected file"
         );
         let diagnostics = compiler.check(&source)?;
+        let test_failures = match guide.as_deref_mut() {
+            Some(g) if diagnostics.is_empty() => g.failures(&source)?,
+            _ => Vec::new(),
+        };
         attempts.push(RustAttempt {
+            test_failures: test_failures.clone(),
             generated,
             accepted,
             compared,
@@ -265,6 +304,23 @@ fn checked(
             pass + 1,
             generated
         );
+        if !test_failures.is_empty() {
+            ensure!(
+                pass < retries,
+                "test retry budget exhausted: {test_failures:?}"
+            );
+            let instructions = guide
+                .as_deref()
+                .context("missing test policy")?
+                .instructions(&source, &test_failures)?;
+            request = Some(format!(
+                "Failed tests: {}\n{instructions}",
+                test_failures.join(", ")
+            ));
+            prefix.clear();
+            patch = Some((source, test_failures));
+            continue;
+        }
         if errors.is_empty() {
             return Ok(CheckedRust { source, attempts });
         }
@@ -308,7 +364,9 @@ mod tests {
 struct Data { text: String }
 fn main(){}
 #[test] fn equal() { let x=String::from("x"); let y=&format!("x"); assert_eq!(x,y); }"#;
-        let checked = checked(&compiler, "task", 2, |_| Ok((program.to_owned(), 1, 0, 0)))?;
+        let checked = checked(&compiler, "task", 2, None, |_| {
+            Ok((program.to_owned(), 1, 0, 0))
+        })?;
         assert!(!checked.source.contains("Copy"));
         assert!(checked.source.contains("y.as_str()"));
         assert_eq!(checked.attempts.last().unwrap().generated, 0);
@@ -318,7 +376,7 @@ fn main(){}
     #[test]
     fn missing_main_retries_only_the_missing_item() -> Result<()> {
         let mut n = 0;
-        let result = checked(&RustCompiler::default(), "task", 1, |request| {
+        let result = checked(&RustCompiler::default(), "task", 1, None, |request| {
             n += 1;
             if n == 1 {
                 assert_eq!(request, "task");
@@ -334,10 +392,52 @@ fn main(){}
     }
 
     #[test]
+    fn reruns_tests_and_bounds_failures() -> Result<()> {
+        struct Guide(usize);
+        impl RustTestGuide for Guide {
+            fn failures(&mut self, _: &str) -> Result<Vec<String>> {
+                self.0 += 1;
+                Ok(if self.0 == 1 {
+                    vec!["example".into()]
+                } else {
+                    vec![]
+                })
+            }
+            fn instructions(&self, _: &str, _: &[String]) -> Result<String> {
+                Ok("repair".into())
+            }
+            fn apply(&self, _: &str, proposal: &str, _: &[String]) -> Result<String> {
+                Ok(proposal.into())
+            }
+        }
+        for retries in [0, 1] {
+            let mut guide = Guide(0);
+            let result = checked(
+                &RustCompiler::default(),
+                "task",
+                retries,
+                Some(&mut guide),
+                |prompt| {
+                    let source = if prompt == "task" {
+                        "fn main(){}"
+                    } else {
+                        assert!(prompt.contains("example"));
+                        "fn main(){let _ = 1;}"
+                    };
+                    Ok((source.into(), 1, 0, 0))
+                },
+            );
+            assert_eq!(result.is_ok(), retries == 1);
+            assert_eq!(guide.0, retries + 1);
+        }
+        Ok(())
+    }
+
+    #[test]
     fn bounded_failures() {
         for retries in [0, 2] {
             let mut n = 0;
-            let err = checked(&RustCompiler::default(), "task", retries, |_| {
+            let err = checked(&RustCompiler::default(), "task", retries, None, |_| {
                 n += 1;
                 Ok(("fn main(){let x:u32=false;}".to_owned(), 1, 0, 0))
             });

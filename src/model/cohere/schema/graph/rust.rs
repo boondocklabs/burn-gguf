@@ -149,6 +149,15 @@ impl RustGrammar {
                 id
             };
             let piece = self.bytes.get(&id);
+            // Paired benchmark control: keep the same graphs and fence boundary.
+            #[cfg(test)]
+            if self.mode == RustSemantics::Unconstrained {
+                if self.stops.contains(&id) || piece.is_some_and(|p| closing_fence(bytes, p)) {
+                    return Ok(None);
+                }
+                bytes.extend_from_slice(piece.context("non-source token")?);
+                return Ok(Some(id));
+            }
             if self.stops.contains(&id) || piece.is_some_and(|p| closing_fence(bytes, p)) {
                 if accepts(bytes, true) {
                     return Ok(None);
@@ -400,3 +409,5 @@ mod tests {
 
 #[cfg(test)]
 mod benchmark;
+#[cfg(test)]
+mod quality;

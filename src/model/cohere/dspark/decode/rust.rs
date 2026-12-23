@@ -2,7 +2,7 @@
 use super::*;
 mod retry;
 use crate::model::cohere::schema::{ProjectionStats, RustCursor, RustGrammar, RustOutput};
-pub use retry::{CheckedRust, RustAttempt, RustCompiler, RustDiagnostic};
+pub use retry::{CheckedRust, RustAttempt, RustCompiler, RustDiagnostic, RustTestGuide};
 
 pub struct RustSession<'a, 'm> {
     reference_graphs: [Option<(BackendGraph<Dispatch>, Tensor<2>)>; 4],
