@@ -5,6 +5,9 @@ use crate::{DecoderModel, GgufLoader, LoadOptions, Model, ModelInfo, PackedWeigh
 use anyhow::{Result, ensure};
 use burn::tensor::{Device, Int, IntDType, Tensor, TensorData, activation};
 
+mod graph;
+pub use graph::Qwen4Session;
+
 const VOCAB: usize = 248320;
 const WIDTH: usize = 2048;
 const LAYERS: usize = 40;
@@ -174,6 +177,14 @@ impl DecoderModel for Qwen4 {
             embedding,
             experts,
         })
+    }
+
+    fn decoder_session(&self, device: Device, _: usize) -> Box<dyn crate::TextSession + '_> {
+        if graph::supported(&device) {
+            Box::new(self.session(self.new_cache()))
+        } else {
+            crate::model::decoder::cached_session(self, device)
+        }
     }
 
     fn new_cache(&self) -> Self::Cache {

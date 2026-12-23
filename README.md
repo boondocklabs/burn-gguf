@@ -59,7 +59,9 @@ helps with random lookups. The KV cache grows with the prompt, so the full
 checkpoint context length can exceed a 24 GiB card's capacity. The decoder
 prefills up to 128 tokens per chunk and uses FP16 tensor-core operands for
 batched dense projections on supported GPUs. Decode activations and KV state
-stay in F32. Vision and multi-token prediction weights are omitted. See the
+stay in F32. CUDA sessions warm up on two decode tokens and replay a graph
+through token 2,048. Longer contexts use eager decode with the same cache.
+Vision and multi-token prediction weights are omitted. See the
 [RTX 4090 results](BENCHMARKS.md#qwen4-35b-a3b-on-rtx-4090).
 
 ### Speculative decoding with North Mini Code

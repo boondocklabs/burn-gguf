@@ -339,6 +339,34 @@ profiles now live with the Rust adapter in the Infer workspace.
 
 ## Qwen4-35B-A3B on RTX 4090
 
+### CUDA graph decode at 1K
+
+On the same RTX 4090 with the same Q4_0 fixture and benchmark settings as
+the batched run below, CUDA graph replay increased median steady decode
+throughput by **2.88×**. The eager row is from the earlier run at `749def3`.
+
+| Decoder | Prefill tok/s | Prefill seconds | Decode tok/s | Seconds for 96 decode tokens |
+| --- | ---: | ---: | ---: | ---: |
+| Batched, eager decode | 846.71 | 1.209 | 37.33 | 2.572 |
+| Batched, CUDA graph decode | 848.65 | 1.207 | 107.56 | 0.893 |
+
+Each of three trials forked the cache after 1,024 prompt tokens, ran two
+uncaptured steps and 102 replays, and read back all logits on every step.
+The first eight steps, including warm-up and capture, took 1.052, 0.226 and
+0.227 seconds respectively. The remaining 96 steps reached 107.78, 107.56
+and 107.52 tok/s. Setup can dominate short replies.
+
+The [Qwen4 session](src/model/qwen/flash_next/qwen4/graph.rs) reuses North's
+dynamic KV writes and grouped-query attention. It refreshes the host n-gram
+and rotary inputs each step. At 2,048 cached tokens it pools the accumulated
+index keys and switches to eager execution before cache growth and sparse
+attention. Direct calls to `DecoderModel::append` remain eager.
+
+Set `QWEN4_BENCH_VERIFY=1` for a separate comparison with eager decode.
+The top token matched at 104/104 positions after the 1K prompt and 16/16
+after a 2,041-token prompt spanning the transition. Maximum absolute logit
+differences were 0.000142 and 0.0000134 respectively.
+
 ### Optimized 1K run
 
 Single-sequence medians over three trials per version on the same RTX 4090,
@@ -358,7 +386,7 @@ whose logits are discarded. Dense prefill uses FP16 tensor-core operands
 where supported. The 256-expert router and weighted reduction share kernels
 with North. The KV cache remains F32.
 
-The comparison also replayed the same 104 fixed decode inputs outside the
+The comparison between the baseline and batched eager decoder also replayed the same 104 fixed decode inputs outside the
 timed section. The highest-scoring token matched at all 104 positions. Mean
 cosine similarity of the full logit vectors was 0.9928. This checks one
 fixture and does not establish general model quality.

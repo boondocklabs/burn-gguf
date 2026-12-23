@@ -669,12 +669,15 @@ impl Drop for LayerGraph<'_> {
     }
 }
 
-fn snapshot<const D: usize>(source: BurnTensor<D>) -> BurnTensor<D> {
+pub(super) fn snapshot<const D: usize>(source: BurnTensor<D>) -> BurnTensor<D> {
     let target = BurnTensor::empty(source.dims(), &source.device());
     copy_into(source, target)
 }
 
-fn copy_into<const D: usize>(source: BurnTensor<D>, target: BurnTensor<D>) -> BurnTensor<D> {
+pub(super) fn copy_into<const D: usize>(
+    source: BurnTensor<D>,
+    target: BurnTensor<D>,
+) -> BurnTensor<D> {
     let dims = target.dims();
     let len: usize = dims.iter().product();
     BurnTensor::<1>::from_dispatch(Dispatch::flash_graph_copy(
