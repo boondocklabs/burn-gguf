@@ -224,6 +224,22 @@ full-context finalization and device synchronization. Model loading and
 audio file I/O are excluded. GPU work is asynchronous, so per-call decoder
 timers may include pending encoder work.
 
+#### Separate draft and final weights
+
+A dual checkpoint stores the original Nano tensors under their ordinary
+names. Set `cohere_asr_v2.ctc.encoder_block_count` to the same one-based
+depth as `cohere_asr_v2.ctc.block`. For depth 12 include a second complete
+set of layers 0–11 named `ctc.encoder.layers.{i}.*`, alongside the four
+CTC head tensors. Missing layers cause a load error. Omit the depth key to
+keep using shared lower weights. Use matching frontend, tokenizer, upper
+encoder and decoder parameters when combining two checkpoints.
+
+Streaming drafts use the tuned layers. Interim revisions reuse those
+activations with the original upper encoder and decoder. Endpoint
+transcription, word timestamps and stream finalization use the entire
+original encoder. The offline draft callback shares the acoustic projection
+and runs the two prefixes separately when their weights differ.
+
 ### Chat with North Mini Code
 
 From the repository root, run with the

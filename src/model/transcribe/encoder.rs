@@ -14,10 +14,27 @@ pub(super) struct Encoder {
     fused_conv: bool,
     projection: Linear,
     layers: Vec<Block>,
+    draft_layers: Option<Vec<Block>>,
     norm: Norm,
 }
 impl Encoder {
     pub fn load(w: &Weights) -> Result<Self> {
+        let mut draft_layers = None;
+        if let Source::Gguf(loader, _) = &w.0 {
+            let meta = loader.model().metadata();
+            if let Some(depth) = meta.get("cohere_asr_v2.ctc.encoder_block_count") {
+                anyhow::ensure!(
+                    Some(depth) == meta.get("cohere_asr_v2.ctc.block")
+                        && matches!(depth.as_u64(), Some(1..=24)),
+                    "draft prefix must end at the CTC tap"
+                );
+                draft_layers = Some(
+                    (0..depth.as_u64().unwrap() as usize)
+                        .map(|i| Block::load(w, "ctc.encoder", i))
+                        .collect::<Result<_>>()?,
+                );
+            }
+        }
         let mut convs = vec![];
         for (i, input, k, groups, activate) in [
             (0, 1, 3, 1, true),
@@ -45,7 +62,10 @@ impl Encoder {
             #[cfg(target_arch = "wasm32")]
             fused_conv: false,
             projection: w.linear("encoder.pre_encode.out", 4096, 768, true)?,
-            layers: (0..24).map(|i| Block::load(w, i)).collect::<Result<_>>()?,
+            draft_layers,
+            layers: (0..24)
+                .map(|i| Block::load(w, "encoder", i))
+                .collect::<Result<_>>()?,
             norm: w.norm("encoder.final_norm", 768)?,
         })
     }
@@ -80,14 +100,43 @@ impl Encoder {
         let n = projected.dims()[0];
         let mut hidden = projected.slice([n - rows..n, 0..768]);
         let tables = rope_tables(state.position, rows, 96, 10000., &hidden.device());
-        let mut normalized = self.layers[0].first.0.apply(hidden.clone());
+        let layers = self.draft_layers.as_ref().unwrap_or(&self.layers);
+        let mut normalized = layers[0].first.0.apply(hidden.clone());
         for (i, h) in state.layers.iter_mut().enumerate() {
-            let next = self.layers.get(i + 1).map_or(&self.norm, |l| &l.first.0);
+            let next = layers.get(i + 1).map_or(&self.norm, |l| &l.first.0);
             (hidden, normalized) =
-                self.layers[i].apply(hidden, normalized, &tables, false, next, Some(h));
+                layers[i].apply(hidden, normalized, &tables, false, next, Some(h));
         }
         state.position += rows;
         hidden
+    }
+
+    /// Only the projection is shared when the CTC prefix has its own weights.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(super) fn with_draft(
+        &self,
+        features: Tensor<2>,
+        depth: usize,
+        mut emit: impl FnMut(&Tensor<2>) -> Result<()>,
+    ) -> Result<Tensor<2>> {
+        let input = self.project(features);
+        let Some(layers) = &self.draft_layers else {
+            return self.suffix(
+                input,
+                0,
+                |i, x| if i + 1 == depth { emit(x) } else { Ok(()) },
+            );
+        };
+        let mut hidden = input.clone();
+        let tables = rope_tables(0, hidden.dims()[0], 96, 10000., &hidden.device());
+        let mut normalized = layers[0].first.0.apply(hidden.clone());
+        for (i, layer) in layers.iter().enumerate() {
+            let next = layers.get(i + 1).map_or(&self.norm, |l| &l.first.0);
+            (hidden, normalized) =
+                layer.apply(hidden, normalized, &tables, self.fused_conv, next, None);
+        }
+        emit(&hidden)?;
+        self.suffix(input, 0, |_, _| Ok(()))
     }
 
     pub fn apply(
@@ -160,8 +209,8 @@ struct Block {
     shift: Tensor<2>,
 }
 impl Block {
-    fn load(w: &Weights, i: usize) -> Result<Self> {
-        let p = format!("encoder.layers.{i}");
+    fn load(w: &Weights, prefix: &str, i: usize) -> Result<Self> {
+        let p = format!("{prefix}.layers.{i}");
         let ff = |j| -> Result<_> {
             Ok((
                 w.norm(&format!("{p}.norm_feed_forward{j}"), 768)?,

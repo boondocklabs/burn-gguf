@@ -154,19 +154,19 @@ impl TranscribeNano {
         };
         let prompt = super::prompt(&self.tokenizer, language, mode)?;
         let mut callback = Some(on_draft);
-        let encoded = self.encoder.apply(self.mel(pcm)?, |i, hidden| {
-            if i + 1 == head.config.block {
+        let encoded = self
+            .encoder
+            .with_draft(self.mel(pcm)?, head.config.block, |hidden| {
                 let ids = futures_lite::future::block_on(head.project(hidden.clone(), &mut 0))?;
                 let text = self.text(&ids)?;
                 let emit = callback.take().context("duplicate Nano draft tap")?;
                 emit(Draft {
-                    block: i + 1,
+                    block: head.config.block,
                     ids,
                     text,
                 });
-            }
-            Ok(())
-        })?;
+                Ok(())
+            })?;
         futures_lite::future::block_on(self.decode(encoded, &prompt))
     }
 }
