@@ -4,17 +4,17 @@ use burn::tensor::{Bytes, Shape, TensorData};
 use gguf_rs::{
     ByteOrder, FILE_MAGIC_GGUF_BE, FILE_MAGIC_GGUF_LE, GGMLType, GGUFContainer, GGUFModel, Tensor,
 };
+#[cfg(not(target_arch = "wasm32"))]
 use memmap2::Mmap;
-use std::{
-    fs::File,
-    io::{BufReader, Read},
-};
+#[cfg(not(target_arch = "wasm32"))]
+use std::{fs::File, io::BufReader};
 use tracing::info;
 
+#[cfg(not(target_arch = "wasm32"))]
+use crate::packed::{PackedWeight, TensorCoreMode, WeightDesc};
 use crate::{
     error::EngineError,
     loader::{q4::q4_k_to_f32_tensordata, q5::q5_k_to_f32_tensordata, q8::q8_0_to_tensordata},
-    packed::{PackedWeight, TensorCoreMode, WeightDesc},
 };
 
 pub(crate) mod extra;
@@ -36,6 +36,7 @@ pub struct GgufLoader {
     index: HashMap<String, usize>,
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 fn prefer_int8_layout(mode: TensorCoreMode, q8_activations: bool) -> bool {
     !q8_activations
         && matches!(
@@ -50,6 +51,7 @@ impl GgufLoader {
     pub fn packed_tensor_bytes(&self, name: &str) -> Result<&[u8], EngineError> {
         self.tensor_bytes(self.tensor_info(name)?)
     }
+    #[cfg(not(target_arch = "wasm32"))]
     /// Upload a tensor's original GGUF bytes without expanding its weights.
     pub fn tensor_gpu(
         &self,
@@ -59,6 +61,7 @@ impl GgufLoader {
         self.upload_packed(name, device, false)
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn tensor_gpu_typed(
         &self,
         name: &str,
@@ -73,6 +76,7 @@ impl GgufLoader {
     }
 
     /// Upload a layer's packed weights together, then configure each projection.
+    #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn tensor_gpu_batch<const N: usize>(
         &self,
         requests: [(String, TensorCoreMode); N],
@@ -97,6 +101,7 @@ impl GgufLoader {
         }))
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
     fn upload_packed(
         &self,
         name: &str,
@@ -107,6 +112,7 @@ impl GgufLoader {
         PackedWeight::from_mapping(&self.mmap, range, desc, device, prefer_int8_layout)
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
     fn packed_source(
         &self,
         name: &str,
@@ -116,13 +122,23 @@ impl GgufLoader {
         let desc = WeightDesc::new(range.len(), &burn_shape(&source.shape)?, source.kind)?;
         Ok((range, desc))
     }
+    #[cfg(not(target_arch = "wasm32"))]
     pub fn open(path: &str) -> anyhow::Result<Self> {
         info!("Opening GGUF: {}", path);
         let file = File::open(path)?;
         // GGUF files must remain immutable while loaded. Map tensor payloads
         // directly; gguf-rs's MmapGGUF::open copies the entire file to a Vec.
         let mmap = bytes::Bytes::from_owner(unsafe { Mmap::map(&file)? });
-        let mut reader = BufReader::new(file);
+        Self::parse(mmap, BufReader::new(file))
+    }
+
+    /// Load an owned GGUF buffer without mapping a file or copying its payload.
+    pub fn from_bytes(data: Vec<u8>) -> anyhow::Result<Self> {
+        let bytes = bytes::Bytes::from(data);
+        Self::parse(bytes.clone(), std::io::Cursor::new(bytes))
+    }
+
+    fn parse(mmap: bytes::Bytes, mut reader: impl std::io::Read + 'static) -> anyhow::Result<Self> {
         let mut magic = [0u8; 4];
         reader.read_exact(&mut magic)?;
         let order = match i32::from_le_bytes(magic) {

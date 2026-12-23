@@ -1,5 +1,5 @@
 use anyhow::{Context, Result, bail, ensure};
-use burn_gguf::quantized_format::gguf::{F32, GgufFormat, Q2_K, Q4_0, Q4_K, Q8_0};
+use burn_gguf::quantized_format::gguf::{BF16, F32, GgufFormat, Q2_K, Q4_0, Q4_K, Q8_0};
 use clap::Parser;
 use gguf_rs::GGMLType;
 mod profile;
@@ -24,6 +24,9 @@ struct Args {
     /// Built-in profile name or JSON path (default: detect from tensor names)
     #[arg(long)]
     profile: Option<String>,
+    /// Override the profile's matrix format. Expert stacks and FP32 exceptions are unchanged.
+    #[arg(long, value_enum)]
+    matrix: Option<profile::Format>,
     /// Show available built-in profiles
     #[arg(long, exclusive = true)]
     list_profiles: bool,
@@ -200,7 +203,10 @@ fn main() -> Result<()> {
     let checkpoint = args.checkpoint.context("missing checkpoint")?;
     let destination = args.output.context("missing output")?;
     ensure!(!destination.try_exists()?, "output already exists");
-    let (profile, maps, sources) = index(&checkpoint, args.profile.as_deref())?;
+    let (mut profile, maps, sources) = index(&checkpoint, args.profile.as_deref())?;
+    if let Some(matrix) = args.matrix {
+        profile.matrix = matrix;
+    }
     let metadata = profile.entries(&checkpoint)?;
     let shards = maps
         .iter()
@@ -289,6 +295,8 @@ fn main() -> Result<()> {
                 GGMLType::Q2_K => encode::<Q2_K, 256, 84>(data, view.dtype(), &mut output)?,
                 GGMLType::Q4_0 => encode::<Q4_0, 32, 18>(data, view.dtype(), &mut output)?,
                 GGMLType::Q4_K => encode::<Q4_K, 256, 144>(data, view.dtype(), &mut output)?,
+                GGMLType::BF16 if view.dtype() == Dtype::BF16 => output.write_all(data)?,
+                GGMLType::BF16 => encode::<BF16, 1, 2>(data, view.dtype(), &mut output)?,
                 GGMLType::Q8_0 => encode::<Q8_0, 32, 34>(data, view.dtype(), &mut output)?,
                 GGMLType::I64 => {
                     ensure!(view.dtype() == Dtype::I64, "expected I64 tensor {name}");

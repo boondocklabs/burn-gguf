@@ -1,19 +1,28 @@
+#[cfg(not(target_arch = "wasm32"))]
 #[path = "decode.rs"]
 mod decode;
-use super::super::dense::rope;
+#[cfg(all(target_arch = "wasm32", feature = "webgpu"))]
+#[path = "webgraph.rs"]
+pub(super) mod webgraph;
+use super::super::rope::rope;
 use anyhow::{Result, ensure};
 use burn::tensor::{Device, Tensor, TensorData, activation};
+#[cfg(not(target_arch = "wasm32"))]
 pub(super) use decode::decode;
 use safetensors::{Dtype, SafeTensors};
 
-use crate::{GgufLoader, PackedWeight};
+use crate::GgufLoader;
+#[cfg(not(target_arch = "wasm32"))]
+use crate::PackedWeight;
 
 pub(super) enum Source<'a> {
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     Safe(SafeTensors<'a>),
     Gguf(&'a GgufLoader, super::Execution),
 }
 pub(super) struct Weights<'a>(pub Source<'a>, pub &'a Device);
 impl Weights<'_> {
+    #[cfg(not(target_arch = "wasm32"))]
     pub(super) fn fused(&self) -> bool {
         // Execution::gguf already checked the device's fixed-plane capabilities.
         matches!(self.0, Source::Gguf(_, super::Execution::Auto))
@@ -49,12 +58,14 @@ impl Weights<'_> {
     pub fn norm(&self, name: &str, size: usize) -> Result<Norm> {
         Ok(Norm {
             weight: self.get(&format!("{name}.weight"), [size])?,
+            #[cfg(not(target_arch = "wasm32"))]
             fused: self.fused(),
         })
     }
     pub fn linear(&self, name: &str, input: usize, output: usize, bias: bool) -> Result<Linear> {
         let key = format!("{name}.weight");
         let weight = match &self.0 {
+            #[cfg(not(target_arch = "wasm32"))]
             Source::Gguf(loader, mode) => {
                 let packed = loader.tensor_gpu(&key, self.1)?;
                 let packed = if *mode == super::Execution::Auto {
@@ -65,8 +76,20 @@ impl Weights<'_> {
                 ensure!(packed.shape() == [1, output, input], "invalid matrix {key}");
                 Matrix::Packed(Box::new(packed))
             }
-            Source::Safe(_) => {
-                let shape = if name.contains(".pointwise_conv") || name == "aux_ctc.heads.8.net.1" {
+            #[cfg(all(target_arch = "wasm32", feature = "webgpu"))]
+            Source::Gguf(loader, _) => {
+                if let Some(packed) =
+                    super::words::Packed::load(loader, &key, self.1, output, input)?
+                {
+                    Matrix::Words(packed)
+                } else {
+                    Matrix::Dense(self.get(&key, [output, input])?)
+                }
+            }
+            _ => {
+                let shape = if matches!(self.0, Source::Safe(_))
+                    && (name.contains(".pointwise_conv") || name == "aux_ctc.heads.8.net.1")
+                {
                     vec![output, input, 1]
                 } else {
                     vec![output, input]
@@ -88,6 +111,7 @@ impl Weights<'_> {
     }
     pub fn ffn(&self, name: &str, size: usize, bias: bool) -> Result<Ffn> {
         Ok(Ffn {
+            #[cfg(not(target_arch = "wasm32"))]
             fused: self.fused() && bias,
             up: self.linear(&format!("{name}.up_proj"), size, 3 * size, bias)?,
             gate: self.linear(&format!("{name}.gate_proj"), size, 3 * size, bias)?,
@@ -120,7 +144,10 @@ impl Weights<'_> {
 }
 
 enum Matrix {
+    #[cfg(all(target_arch = "wasm32", feature = "webgpu"))]
+    Words(super::words::Packed),
     Dense(Tensor<2>),
+    #[cfg(not(target_arch = "wasm32"))]
     Packed(Box<PackedWeight>),
 }
 pub(super) struct Linear {
@@ -128,17 +155,24 @@ pub(super) struct Linear {
     bias: Option<Tensor<1>>,
 }
 impl Linear {
+    #[cfg(not(target_arch = "wasm32"))]
     pub fn packed(&self) -> Option<&PackedWeight> {
         match &self.weight {
             Matrix::Dense(_) => None,
+            #[cfg(not(target_arch = "wasm32"))]
             Matrix::Packed(w) => Some(w),
         }
     }
 
     pub fn embedding(&self, token: u32, device: &Device) -> Result<Tensor<2>> {
+        #[cfg(target_arch = "wasm32")]
+        let _ = device;
         let row = token as usize;
         Ok(match &self.weight {
+            #[cfg(all(target_arch = "wasm32", feature = "webgpu"))]
+            Matrix::Words(w) => w.embedding(row)?,
             Matrix::Dense(w) => w.clone().slice([row..row + 1, 0..w.dims()[1]]),
+            #[cfg(not(target_arch = "wasm32"))]
             Matrix::Packed(w) => w
                 .embedding(super::super::decoder::tokens(&[token], device)?)
                 .reshape([1, w.shape()[2]]),
@@ -146,7 +180,10 @@ impl Linear {
     }
     fn project(&self, x: Tensor<2>) -> Tensor<2> {
         match &self.weight {
+            #[cfg(all(target_arch = "wasm32", feature = "webgpu"))]
+            Matrix::Words(w) => w.project(x),
             Matrix::Dense(w) => x.matmul(w.clone().transpose()),
+            #[cfg(not(target_arch = "wasm32"))]
             Matrix::Packed(w) => w.matmul(x, 0),
         }
     }
@@ -160,19 +197,22 @@ impl Linear {
 }
 pub(super) struct Norm {
     weight: Tensor<1>,
+    #[cfg(not(target_arch = "wasm32"))]
     fused: bool,
 }
 impl Norm {
     const EPSILON: f32 = 2.44140625e-10;
 
     pub fn add_normalize(&self, residual: Tensor<2>, update: Tensor<2>) -> (Tensor<2>, Tensor<2>) {
-        if !self.fused {
-            let sum = residual + update;
-            return (sum.clone(), self.apply(sum));
+        #[cfg(not(target_arch = "wasm32"))]
+        if self.fused {
+            return self.add_normalize_fused(residual, update);
         }
-        self.add_normalize_fused(residual, update)
+        let sum = residual + update;
+        (sum.clone(), self.apply(sum))
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
     fn add_normalize_fused(
         &self,
         residual: Tensor<2>,
@@ -186,6 +226,7 @@ impl Norm {
         )
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
     fn apply_fused(&self, x: Tensor<2>) -> Tensor<2> {
         let shape = x.dims();
         let width = self.weight.dims()[0];
@@ -198,6 +239,7 @@ impl Norm {
     }
 
     pub fn apply(&self, x: Tensor<2>) -> Tensor<2> {
+        #[cfg(not(target_arch = "wasm32"))]
         if self.fused {
             return self.apply_fused(x);
         }
@@ -209,6 +251,7 @@ impl Norm {
     }
 }
 pub(super) struct Ffn {
+    #[cfg(not(target_arch = "wasm32"))]
     fused: bool,
     up: Linear,
     gate: Linear,
@@ -216,6 +259,7 @@ pub(super) struct Ffn {
 }
 impl Ffn {
     pub fn apply(&self, x: Tensor<2>) -> Tensor<2> {
+        #[cfg(not(target_arch = "wasm32"))]
         if self.fused
             && let (Some(g), Some(u)) = (&self.gate.bias, &self.up.bias)
         {
@@ -258,6 +302,7 @@ impl Attention {
         y.reshape([seq, heads, self.dim]).swap_dims(0, 1)
     }
     fn normalized_heads(&self, x: Tensor<2>, norm: &Norm, tables: Option<&Tables>) -> Tensor<3> {
+        #[cfg(not(target_arch = "wasm32"))]
         if norm.fused
             && self.dim == 96
             && let Some((cos, sin)) = tables
@@ -290,11 +335,14 @@ impl Attention {
             }
         };
         let scores = q.matmul(expand(k).transpose());
+        #[cfg(not(target_arch = "wasm32"))]
         let weights = if self.q_norm.fused && self.dim == 96 {
             super::encoder_kernels::softmax(scores)
         } else {
             activation::softmax(scores / (self.dim as f32).sqrt(), 2)
         };
+        #[cfg(target_arch = "wasm32")]
+        let weights = activation::softmax(scores / (self.dim as f32).sqrt(), 2);
         let context = weights.matmul(expand(v));
         self.o.apply(context.swap_dims(0, 1).reshape(shape))
     }

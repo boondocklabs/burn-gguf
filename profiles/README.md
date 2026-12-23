@@ -12,11 +12,16 @@ select one with `--profile NAME`. A JSON path loads an edited profile directly.
 
 ## Editing a profile
 
+Use `quantize CHECKPOINT --profile transcribe-2-nano --matrix BF16 -o nano.gguf`
+to preserve BF16 matrix bytes. FP16 and FP32 inputs are rounded to BF16.
+The override affects ordinary matrices only. Expert stacks and the profile's
+FP32 exceptions keep their existing formats.
+
 - `detect` names a required source tensor. `required_shapes` checks source
   dimensions in safetensors order before writing the output.
 - `layout` is either `identity` to keep source names or `north` to rename
   layers and stack numbered experts in ascending order.
-- `matrix` and the North-only `experts` accept `Q8_0`, `Q4_0`, `Q4_K` and
+- `matrix` and the North-only `experts` accept `BF16`, `Q8_0`, `Q4_0`, `Q4_K` and
   `Q2_K`. Rows must be divisible by 32 for Q8_0 and Q4_0, or 256 for K
   formats. Unaligned ordinary matrices stay FP32. Unaligned experts fail.
 - `skip_prefixes` and `skip_suffixes` omit source tensors. Nano retains both

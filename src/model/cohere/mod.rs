@@ -284,6 +284,13 @@ pub struct NorthMoe {
     gate_exps: Option<PackedWeight>,
     up_exps: Option<PackedWeight>,
     down_exps: Option<PackedWeight>,
+    // Separate gradient leaves during training, contiguous routed banks in a decoder.
+    expert_lora: Vec<crate::model::training::Lora>,
+    bank: Option<crate::model::training::Lora>,
+    #[module(skip)]
+    routes_seen: std::sync::Arc<std::sync::Mutex<Vec<usize>>>,
+    #[module(skip)]
+    updated: Vec<bool>,
 
     hidden_size: usize,
     intermediate_size: usize,
@@ -302,6 +309,10 @@ impl NorthMoe {
             gate_exps: None,
             up_exps: None,
             down_exps: None,
+            expert_lora: Vec::new(),
+            bank: None,
+            routes_seen: Default::default(),
+            updated: Vec::new(),
 
             hidden_size: cfg.hidden_size,
             intermediate_size: cfg.intermediate_size,
@@ -392,8 +403,32 @@ impl NorthMoe {
             }
         });
         let x = x.reshape([tokens, self.hidden_size]);
-        if x.is_autodiff() {
+        if x.is_autodiff() || !self.expert_lora.is_empty() {
             return self.forward_tracked(x, weights, ids, batch, seq);
+        }
+        if let Some(bank) = &self.bank {
+            let rows = tokens * self.top_k;
+            let hidden = self
+                .gate_exps
+                .as_ref()
+                .unwrap()
+                .routed_swiglu(self.up_exps.as_ref().unwrap(), x, ids.clone())
+                .reshape([rows, self.intermediate_size]);
+            let reduced = bank
+                .a
+                .routed_matmul(hidden.clone(), ids.clone(), true)
+                .reshape([rows, bank.a.desc.rows]);
+            let delta = bank.b.routed_matmul(reduced, ids.clone(), true);
+            let base = self
+                .down_exps
+                .as_ref()
+                .unwrap()
+                .routed_matmul(hidden, ids, true);
+            return crate::kernel::combine_expert_outputs(base + delta, weights, decode).reshape([
+                batch,
+                seq,
+                self.hidden_size,
+            ]);
         }
         self.gate_exps
             .as_ref()
@@ -435,6 +470,9 @@ impl NorthMoe {
             by_expert[expert].push(route);
         }
         let device = x.device();
+        if !self.expert_lora.is_empty() {
+            *self.routes_seen.lock().unwrap() = by_expert.iter().map(Vec::len).collect();
+        }
         let flat_weights = weights.reshape([routes, 1]);
         let mut grouped = Vec::new();
         let mut inverse = vec![0i32; routes];
@@ -462,7 +500,11 @@ impl NorthMoe {
             let input = x.clone().select(0, token_ids);
             let hidden =
                 activation::silu(gate.matmul(input.clone(), expert)) * up.matmul(input, expert);
-            let output = down.matmul(hidden, expert) * flat_weights.clone().select(0, route_index);
+            let mut output = down.matmul(hidden.clone(), expert);
+            if let Some(lora) = self.expert_lora.get(expert) {
+                output = output + lora.b.matmul(lora.a.matmul(hidden, 0), 0);
+            }
+            let output = output * flat_weights.clone().select(0, route_index);
             for &route in route_ids {
                 inverse[route] = position as i32;
                 position += 1;
@@ -661,9 +703,14 @@ impl NorthMiniCode {
     pub(super) fn uses_graphs(&self, device: &Device) -> bool {
         self.execution.graphs
             && !device.is_autodiff()
-            // Trainable adapters force reference attention. Frozen adapters
-            // run inside the same native cache path as ordinary projections.
-            && self.layers.iter().all(|layer| !layer.attn.reference)
+            && self.layers.iter().all(|layer| {
+                let attn = &layer.attn;
+                !attn.reference
+                    && [&attn.q_lora, &attn.v_lora]
+                        .into_iter()
+                        .flatten()
+                        .all(|l| !l.a.is_trainable() && !l.b.is_trainable())
+            })
     }
 
     fn ensure_cubecl(device: &Device) -> anyhow::Result<()> {
@@ -780,6 +827,43 @@ impl NorthMiniCode {
     pub fn forward(&self, input_ids: Tensor<2, Int>, device: &Device) -> Tensor<3> {
         self.logits(self.prefill_hidden(input_ids, device, &mut self.new_cache()))
     }
+    /// Logits at the last real token of each right-padded input. Selecting
+    /// hidden rows before the vocabulary projection also works with LoRA autodiff.
+    pub fn forward_at_lengths(
+        &self,
+        ids: Tensor<2, Int>,
+        lengths: &[usize],
+    ) -> anyhow::Result<Tensor<2>> {
+        let [batch, seq] = ids.dims();
+        anyhow::ensure!(
+            batch > 0
+                && seq <= self.context
+                && lengths.len() == batch
+                && lengths.iter().all(|&n| n > 0 && n <= seq),
+            "invalid batch lengths"
+        );
+        anyhow::ensure!(
+            batch.saturating_mul(seq) <= i32::MAX as usize,
+            "batch index overflow"
+        );
+        let device = ids.device().without_autodiff();
+        let x = self.prefill_hidden(ids, &device, &mut self.new_cache());
+        let hidden = x.dims()[2];
+        let rows = lengths
+            .iter()
+            .enumerate()
+            .map(|(i, &n)| (i * seq + n - 1) as i32)
+            .collect::<Vec<_>>();
+        let index = Tensor::<1, Int>::from_data(TensorData::new(rows, [batch]), &x.device());
+        let selected = x
+            .reshape([batch * seq, hidden])
+            .select(0, index)
+            .reshape([batch, 1, hidden]);
+        let logits = self.logits(selected);
+        let vocab = logits.dims()[2];
+        Ok(logits.reshape([batch, vocab]))
+    }
+
     pub fn new_cache(&self) -> NorthCache {
         NorthCache::new(self.layers.len())
     }

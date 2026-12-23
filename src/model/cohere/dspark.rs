@@ -75,6 +75,7 @@ fn map_offsets(bytes: &[u8]) -> Result<Vec<u32>> {
         .collect()
 }
 
+#[derive(Clone)]
 struct Layer {
     input: Tensor<2>,
     q: PackedWeight,
@@ -88,6 +89,7 @@ struct Layer {
 }
 
 /// Reusable companion weights for a single North target.
+#[derive(Clone)]
 pub struct DSpark<'a> {
     verification_width: usize,
     adaptive: bool,
@@ -144,6 +146,25 @@ impl Source<'_> {
 }
 
 impl<'a> DSpark<'a> {
+    /// Share the resident draft weights, verifying against a fresh LoRA decoder
+    /// of the same North model. Start a new generation session after each update.
+    pub fn for_adapter<'b>(&'b self, target: &'b NorthMiniCode) -> Result<DSpark<'b>> {
+        ensure!(
+            target.layers.len() == self.target.layers.len()
+                && target
+                    .tok_embeddings
+                    .weight
+                    .as_ref()
+                    .is_some_and(|w| w.shape() == [1, V, H])
+                && target.final_norm.gamma.val().device() == self.device,
+            "incompatible North DSpark adapter target"
+        );
+        Ok(DSpark {
+            target,
+            ..self.clone()
+        })
+    }
+
     /// Choose the number of proposals per draft (1 through 7, default 7).
     /// This controls the bidirectional query block independently of verification.
     pub fn set_draft_length(&mut self, length: usize) -> Result<()> {
@@ -439,6 +460,19 @@ impl DSpark<'_> {
 
     /// Greedily generate up to `limit` tokens from a non-empty target-tokenized prompt.
     pub fn generate(&self, prompt: &[u32], limit: usize, stop: &[u32]) -> Result<Generation> {
+        self.generate_with_progress(prompt, limit, stop, |_| Ok(true))
+    }
+
+    /// Report the verified prefix before each prefill chunk and after the first
+    /// token and each verification block. The prefix can be empty or unchanged.
+    /// Return false to stop and receive the partial generation.
+    pub fn generate_with_progress(
+        &self,
+        prompt: &[u32],
+        limit: usize,
+        stop: &[u32],
+        mut progress: impl FnMut(&Generation) -> Result<bool>,
+    ) -> Result<Generation> {
         ensure!(
             !prompt.is_empty() && prompt.iter().all(|&id| (id as usize) < V),
             "invalid North prompt"
@@ -463,6 +497,9 @@ impl DSpark<'_> {
         let mut anchor = 0;
         let chunk_size = self.target.prefill_chunk_size(prompt.len()).min(WINDOW);
         for chunk in prompt.chunks(chunk_size) {
+            if !progress(&result)? {
+                return Ok(result);
+            }
             let pos = target.position;
             let (x, taps) =
                 self.target_forward(self.target, tokens(chunk, &self.device)?, &mut target);
@@ -479,7 +516,7 @@ impl DSpark<'_> {
             return Ok(result);
         }
         result.tokens.push(anchor);
-        if limit == 1 {
+        if !progress(&result)? || limit == 1 {
             return Ok(result);
         }
         let mut session =
@@ -488,7 +525,8 @@ impl DSpark<'_> {
         while result.tokens.len() < limit {
             let draft = session.propose(anchor, &mut result)?;
             result.blocks += 1;
-            if !session.verify(&draft, &mut anchor, &mut result, limit, stop)? {
+            let more = session.verify(&draft, &mut anchor, &mut result, limit, stop)?;
+            if !progress(&result)? || !more {
                 break;
             }
         }
