@@ -78,6 +78,83 @@ pub struct RustGrammar {
 }
 
 impl RustGrammar {
+    /// Return pieces whose cumulative prefixes pass the same checks as
+    /// decoding. A fence or stop also ends lookahead. Only North may stop.
+    pub(in crate::model::cohere) fn screen<'a>(
+        &'a self,
+        prefix: &[u8],
+        draft: &[u32],
+    ) -> Vec<&'a [u8]> {
+        let mut scratch = prefix.to_vec();
+        let mut pieces = Vec::with_capacity(draft.len());
+        for id in draft {
+            let Some(piece) = self.bytes.get(id) else {
+                break;
+            };
+            if self.stops.contains(id) || closing_fence(&scratch, piece) {
+                break;
+            }
+            scratch.extend_from_slice(piece);
+            if !accepts(&scratch, false) {
+                break;
+            }
+            pieces.push(piece.as_slice());
+        }
+        pieces
+    }
+
+    // Only fetch a verifier row when its GPU winner violates the grammar.
+    // None means a valid stop. Never mutate the prefix on rejection.
+    pub(in crate::model::cohere) fn select(
+        &self,
+        bytes: &mut Vec<u8>,
+        rejected: &mut usize,
+        mut winner: Option<u32>,
+        scores: impl FnOnce() -> Result<Vec<f32>>,
+    ) -> Result<Option<u32>> {
+        let mut load = Some(scores);
+        let mut row = if winner.is_none() {
+            load.take().unwrap()()?
+        } else {
+            Vec::new()
+        };
+        for _ in 0..128 {
+            let id = if let Some(id) = winner.take() {
+                id
+            } else {
+                let mut best = f32::NEG_INFINITY;
+                let mut id = 0;
+                for (i, &score) in row.iter().enumerate() {
+                    if score > best {
+                        best = score;
+                        id = i as u32;
+                    }
+                }
+                ensure!(best.is_finite(), "no finite candidate");
+                id
+            };
+            let piece = self.bytes.get(&id);
+            if self.stops.contains(&id) || piece.is_some_and(|p| closing_fence(bytes, p)) {
+                if accepts(bytes, true) {
+                    return Ok(None);
+                }
+            } else if let Some(piece) = piece {
+                let len = bytes.len();
+                bytes.extend_from_slice(piece);
+                if accepts(bytes, false) {
+                    return Ok(Some(id));
+                }
+                bytes.truncate(len);
+            }
+            *rejected += 1;
+            if let Some(fetch) = load.take() {
+                row = fetch()?;
+            }
+            row[id as usize] = f32::NEG_INFINITY;
+        }
+        bail!("no valid Rust continuation among 128 candidates")
+    }
+
     /// Use North's reversible ByteLevel alphabet, including the original
     /// bytes of tokens that are individually invalid UTF-8.
     pub fn new(tokenizer: &Tokenizer) -> Result<Self> {
@@ -175,45 +252,24 @@ impl<'a> NorthSchemaSession<'a, RustGrammar> {
             unsafe {
                 Dispatch::graph_replay(device.as_dispatch(), &projection.graph)?;
             }
-            let mut scores = projection
+            let scores = projection
                 .output
                 .clone()
                 .try_to_data()?
                 .try_to_vec::<f32>()?;
-            let mut chosen = None;
-            for _ in 0..128 {
-                let mut best = f32::NEG_INFINITY;
-                let mut id = 0;
-                for (i, &score) in scores.iter().enumerate() {
-                    if score > best {
-                        best = score;
-                        id = i as u32;
-                    }
+            match self
+                .schema
+                .select(&mut bytes, &mut rejected, None, || Ok(scores))?
+            {
+                Some(id) => ids.push(id),
+                None => {
+                    return Ok(RustOutput {
+                        source: String::from_utf8(bytes)?,
+                        ids,
+                        rejected,
+                    });
                 }
-                ensure!(best.is_finite(), "no finite candidate");
-                let piece = self.schema.bytes.get(&id);
-                let fence = piece.is_some_and(|p| closing_fence(&bytes, p));
-                if self.schema.stops.contains(&id) || fence {
-                    if accepts(&bytes, true) {
-                        return Ok(RustOutput {
-                            source: String::from_utf8(bytes)?,
-                            ids,
-                            rejected,
-                        });
-                    }
-                } else if let Some(piece) = piece {
-                    let len = bytes.len();
-                    bytes.extend_from_slice(piece);
-                    if accepts(&bytes, false) {
-                        chosen = Some(id);
-                        break;
-                    }
-                    bytes.truncate(len);
-                }
-                rejected += 1;
-                scores[id as usize] = f32::NEG_INFINITY;
             }
-            ids.push(chosen.context("no valid Rust continuation among 128 candidates")?);
         }
         bail!(
             "no complete Rust file before limit ({} tokens, {rejected} rejections): {}",
@@ -242,6 +298,31 @@ mod tests {
         ] {
             assert!(accepts(source.as_bytes(), true));
         }
+    }
+
+    #[test]
+    fn lazy_candidate_fallback() -> Result<()> {
+        let grammar = RustGrammar {
+            bytes: HashMap::from([(0, b"]".to_vec()), (1, b"}".to_vec()), (2, b"42".to_vec())]),
+            stops: HashSet::from([3]),
+        };
+        let mut bytes = b"fn f() {".to_vec();
+        let mut rejected = 0;
+        assert_eq!(grammar.screen(&bytes, &[2, 0, 1]), [b"42".as_slice()]);
+        assert_eq!(grammar.screen(&bytes, &[1, 3, 2]), [b"}".as_slice()]);
+        let id = grammar.select(&mut bytes, &mut rejected, Some(0), || {
+            Ok(vec![5., 3., 2., 4.])
+        })?;
+        assert_eq!(id, Some(1));
+        assert_eq!(rejected, 2);
+        assert_eq!(bytes, b"fn f() {}");
+        assert_eq!(
+            grammar.select(&mut bytes, &mut rejected, Some(3), || panic!(
+                "accepted stop should skip readback"
+            ))?,
+            None
+        );
+        Ok(())
     }
 
     #[test]

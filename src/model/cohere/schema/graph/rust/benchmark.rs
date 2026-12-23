@@ -43,6 +43,55 @@ fn long_rust_program() -> Result<()> {
     let repetitions: usize = std::env::var("NORTH_RUNS")
         .unwrap_or_else(|_| "3".into())
         .parse()?;
+    if let Ok(path) = std::env::var("NORTH_DSPARK") {
+        use crate::model::cohere::dspark::{DSpark, RustSession};
+        let mut draft = DSpark::load(&model, path)?;
+        let width = std::env::var("NORTH_VERIFY_WIDTH")
+            .unwrap_or_else(|_| "0".into())
+            .parse::<usize>()?;
+        if width > 1 {
+            draft.set_verification_width(width)?;
+        }
+        let mut gpu = RustSession::new(&draft, &grammar, prompt.len() + limit)?
+            .with_draft_screening(std::env::var_os("NORTH_SCREEN").is_some());
+        let mut times = vec![];
+        let mut expected = None;
+        for i in 0..=repetitions {
+            let start = Instant::now();
+            let (output, stats) = gpu.run(prompt, limit, width != 1)?;
+            let elapsed = start.elapsed();
+            println!(
+                "run={i} width={width} elapsed={elapsed:?} tokens={} rejected={} blocks={} shortened={} accepted={}/{} replays={:?}",
+                output.ids.len(),
+                output.rejected,
+                stats.blocks,
+                gpu.shortened_blocks(),
+                stats.accepted,
+                stats.compared,
+                stats.verification_counts
+            );
+            syn::parse_file(&output.source)?;
+            if i == 0 {
+                if let Ok(path) = std::env::var("NORTH_RUST_OUTPUT") {
+                    use std::io::Write;
+                    std::fs::File::create_new(path)?.write_all(output.source.as_bytes())?;
+                }
+                expected = Some(output.ids);
+            } else {
+                assert_eq!(Some(output.ids), expected);
+                times.push(elapsed);
+            }
+        }
+        if repetitions > 0 {
+            times.sort();
+            let median = times[repetitions / 2];
+            println!(
+                "median={median:?} end-to-end tok/s={:.2}",
+                expected.unwrap().len() as f64 / median.as_secs_f64()
+            );
+        }
+        return Ok(());
+    }
     let mut session = NorthSchemaSession::for_rust(&model, &grammar, prompt.len() + limit)?;
     println!("prompt={} capacity={}", prompt.len(), prompt.len() + limit);
     let start = Instant::now();

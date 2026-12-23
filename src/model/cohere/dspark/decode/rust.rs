@@ -1,0 +1,215 @@
+//! Reusable CUDA draft and target graphs for parser-constrained Rust.
+use super::*;
+use crate::model::cohere::schema::{RustGrammar, RustOutput};
+
+pub struct RustSession<'a, 'm> {
+    inner: Session<'a, 'm>,
+    grammar: &'a RustGrammar,
+    chunk: usize,
+    screen: bool,
+    shortened: usize,
+}
+
+fn select(
+    grammar: &RustGrammar,
+    bytes: &mut Vec<u8>,
+    rejected: &mut usize,
+    id: u32,
+    row: usize,
+    scores: Option<&Tensor<3>>,
+) -> Result<Option<u32>> {
+    grammar.select(bytes, rejected, Some(id), || {
+        Ok(scores
+            .context("missing target scores")?
+            .clone()
+            .slice([0..1, row..row + 1, 0..V])
+            .try_to_data()?
+            .try_to_vec::<f32>()?)
+    })
+}
+
+impl<'a, 'm> RustSession<'a, 'm> {
+    /// Capacity includes prompt and continuation. Reuse across requests
+    /// with the same DSpark configuration and private KV rings.
+    pub fn new(model: &'a DSpark<'m>, grammar: &'a RustGrammar, capacity: usize) -> Result<Self> {
+        ensure!(
+            (2..=model.target.context.min(65536)).contains(&capacity),
+            "invalid Rust capacity"
+        );
+        let verification = Verification::new(model, capacity - 1);
+        ensure!(
+            verification.graphs && verification.batched.is_some(),
+            "expected CUDA graph target with packed decode"
+        );
+        let width = verification.width;
+        let chunk = model
+            .target
+            .prefill_chunk_size(capacity)
+            .min(capacity)
+            .min(WINDOW);
+        let mut target = model.target.new_cache();
+        for (layer, slot) in model.target.layers.iter().zip(&mut target.layers) {
+            *slot = Some(layer.attn.empty_graph_cache(
+                capacity + width - 1,
+                chunk.max(width),
+                &model.device,
+            ));
+        }
+        let context = ContextCache::new(&model.device, capacity, width, model.draft_length);
+        let mut inner = Session::new(model, target, context, capacity, verification)?;
+        inner.keep_scores = true;
+        inner.bound = capacity;
+        model.target.prepare_graph_cache(
+            &mut inner.target,
+            inner.position.clone(),
+            capacity,
+            false,
+        );
+        Ok(Self {
+            inner,
+            grammar,
+            chunk,
+            screen: false,
+            shortened: 0,
+        })
+    }
+
+    /// Check adaptive proposals before choosing verifier widths. This can
+    /// shorten invalid drafts at the cost of lexing uncommitted prefixes.
+    pub fn with_draft_screening(mut self, enabled: bool) -> Self {
+        self.screen = enabled;
+        self
+    }
+
+    /// Draft blocks shortened by prefix checks or possible stops on the last request.
+    pub fn shortened_blocks(&self) -> usize {
+        self.shortened
+    }
+
+    /// Greedy Rust generation with DSpark proposals and target verification.
+    pub fn generate(&mut self, prompt: &[u32], limit: usize) -> Result<(RustOutput, Generation)> {
+        self.run(prompt, limit, true)
+    }
+
+    pub(in crate::model::cohere) fn run(
+        &mut self,
+        prompt: &[u32],
+        limit: usize,
+        draft: bool,
+    ) -> Result<(RustOutput, Generation)> {
+        let s = &mut self.inner;
+        ensure!(
+            !prompt.is_empty()
+                && prompt.len() < s.end
+                && prompt.iter().all(|&id| (id as usize) < V)
+                && limit > 0,
+            "invalid Rust prompt or limit"
+        );
+        let limit = limit.min(s.end - prompt.len());
+        if s.policy.is_some() {
+            s.policy = policy::Policy::new(s.end - 1);
+        }
+        // Same prompt boundary as NorthSchemaSession. Only the prefix
+        // uses FP8. The final input is decoded by the scalar graph.
+        let (&last, prefix) = prompt.split_last().unwrap();
+        let mut anchor = last;
+        let mut prefill = s.target.clone();
+        prefill.position = 0;
+        for chunk in prefix.chunks(self.chunk) {
+            let pos = prefill.position;
+            let offset =
+                Tensor::<1, Int>::from_data([pos as i32], &s.model.device).cast(IntDType::I32);
+            for layer in prefill.layers.iter_mut().flatten() {
+                layer.graph_prefill = true;
+                layer.graph_position = Some(offset.clone());
+            }
+            let (_, taps) = s.model.target_forward(
+                s.model.target,
+                tokens(chunk, &s.model.device)?,
+                &mut prefill,
+            );
+            s.context.append(s.model, taps, pos);
+        }
+        s.target.position = prefix.len();
+        let mut stats = Generation {
+            verification_width: s.width(),
+            ..Default::default()
+        };
+        let mut bytes = vec![];
+        let mut rejected = 0;
+        self.shortened = 0;
+        while stats.tokens.len() < limit {
+            if stats.tokens.is_empty() || !draft {
+                let (picks, scores) = s.predict(&s.token.clone(), anchor, 0, 1, false)?;
+                let id = token_ids(picks)?[0];
+                stats.verifier_replays += 1;
+                stats.verification_counts[0] += 1;
+                let Some(id) = select(
+                    self.grammar,
+                    &mut bytes,
+                    &mut rejected,
+                    id,
+                    0,
+                    scores.as_ref(),
+                )?
+                else {
+                    break;
+                };
+                stats.tokens.push(id);
+                s.target.position += 1;
+                anchor = id;
+            } else {
+                let block = s.propose(anchor, &mut stats)?;
+                stats.blocks += 1;
+                let packet = if self.screen && s.policy.is_some() {
+                    Some(token_ids(block.clone())?)
+                } else {
+                    None
+                };
+                let mut checked = Vec::new();
+                let screened = packet.as_deref().map(|p| {
+                    let n = s.model.draft_length.min(limit - stats.tokens.len());
+                    checked = self.grammar.screen(&bytes, &p[1..=n]);
+                    self.shortened += usize::from(checked.len() < n);
+                    (p, checked.len())
+                });
+                let mut offset = 0;
+                if !s.verify_with(
+                    &block,
+                    &mut anchor,
+                    &mut stats,
+                    limit,
+                    screened,
+                    |id, row, scores| {
+                        // All preceding proposals matched. Reuse their lexical
+                        // checks, but never reuse one after a target mismatch.
+                        let index = offset;
+                        offset += 1;
+                        if let Some((p, _)) = screened
+                            && index < checked.len()
+                            && p[index + 1] == id
+                        {
+                            bytes.extend_from_slice(checked[index]);
+                            return Ok(Some(id));
+                        }
+                        select(self.grammar, &mut bytes, &mut rejected, id, row, scores)
+                    },
+                )? {
+                    break;
+                }
+            }
+        }
+        ensure!(
+            stats.tokens.len() < limit,
+            "no complete Rust file before limit"
+        );
+        Ok((
+            RustOutput {
+                ids: stats.tokens.clone(),
+                source: String::from_utf8(bytes)?,
+                rejected,
+            },
+            stats,
+        ))
+    }
+}

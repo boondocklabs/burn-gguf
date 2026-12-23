@@ -183,6 +183,42 @@ split inside literals and comments. It invokes rust-analyzer's source
 file parser at top-level semicolons and before accepting EOS or a closing
 code fence. Returned IDs exclude the stop token.
 
+For CUDA graph speculation, load North's companion DSpark checkpoint
+and reuse one session across prompts. The session captures target
+graphs lazily and reuses its private target and draft KV caches.
+
+```rust,ignore
+use burn_gguf::model::cohere::dspark::{DSpark, RustSession};
+use burn_gguf::model::cohere::schema::RustGrammar;
+
+let grammar = RustGrammar::new(&tokenizer)?;
+let draft = DSpark::load(&model, "dspark.gguf")?;
+let mut session = RustSession::new(&draft, &grammar, prompt.len() + 4096)?;
+let (output, stats) = session.generate(&prompt, 4096)?;
+println!("{} of {} proposals matched", stats.accepted, stats.compared);
+println!("{}", output.source);
+```
+
+DSpark proposes up to seven tokens per block. The target scores the
+full vocabulary in batches. The CPU checks the winning IDs in order,
+fetching a row of scores only when the grammar rejects that winner.
+A mismatch commits the legal target correction and discards the rest
+of the draft. A valid stop ends generation immediately. The default
+adaptive policy uses the session capacity to choose available widths.
+Call `draft.set_verification_width(4)?` on a mutable draft before
+creating the session for fixed-width verification. Graph capture adds
+first-request latency. Both checkpoints must fit on the same GPU.
+
+For adaptive verification, opt into early checks with
+`session.with_draft_screening(true)`. The CPU tests cumulative draft
+prefixes before choosing a width. At the first failed check or possible
+stop, it reserves one final target prediction for the correction or stop.
+The scheduler can then choose a smaller graph. Available widths can
+still leave padding. This does not mask the draft network's vocabulary
+or save work inside DSpark itself. Matched pieces reuse their prefix
+checks. `shortened_blocks()` counts affected blocks in the last request.
+Fixed-width sessions bypass screening.
+
 Prefix checks are incomplete. A bad choice can leave no valid completion.
 Generation fails if the top 128 candidates are rejected or the budget
 expires before a valid stop. A successful parse does not check macro

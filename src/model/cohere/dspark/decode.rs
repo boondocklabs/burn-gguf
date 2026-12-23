@@ -146,11 +146,18 @@ impl Verification {
     }
 }
 
+#[cfg(all(feature = "north-rust", feature = "cuda"))]
+mod rust;
+#[cfg(all(feature = "north-rust", feature = "cuda"))]
+pub use rust::RustSession;
+
+type Prediction = (Tensor<2, Int>, Option<Tensor<3>>);
 struct Replay {
     graph: BackendGraph<Dispatch>,
-    output: Tensor<2, Int>,
+    output: Prediction,
 }
 pub(super) struct Session<'a, 'm> {
+    keep_scores: bool,
     draft: Option<Replay>,
     verifiers: [Option<Replay>; 4],
     policy: Option<policy::Policy>,
@@ -195,6 +202,7 @@ impl<'a, 'm> Session<'a, 'm> {
             width,
         } = verification;
         Ok(Self {
+            keep_scores: false,
             draft: None,
             verifiers: [const { None }; 4],
             policy,
@@ -264,12 +272,12 @@ impl<'a, 'm> Session<'a, 'm> {
         device: &Device,
         slot: &mut Option<Replay>,
         capture_only: bool,
-        step: impl Fn() -> Tensor<2, Int>,
-    ) -> Result<Tensor<2, Int>> {
+        step: impl Fn() -> Prediction,
+    ) -> Result<Prediction> {
         if slot.is_none() {
             // Compile/tune before capture. Every planning pass writes the
             // same current row, never advancing the live cache position.
-            let _ = step().try_to_data()?;
+            let _ = step().0.try_to_data()?;
             let (graph, output) = capture_step(device, step)?;
             *slot = Some(Replay { graph, output });
         }
@@ -302,7 +310,10 @@ impl<'a, 'm> Session<'a, 'm> {
         };
         if self.graphs {
             stats.draft_replays += 1;
-            Self::run(&self.model.device, &mut self.draft, false, step)
+            Ok(Self::run(&self.model.device, &mut self.draft, false, || {
+                (step(), None)
+            })?
+            .0)
         } else {
             Ok(step())
         }
@@ -315,7 +326,7 @@ impl<'a, 'm> Session<'a, 'm> {
         offset: usize,
         width: usize,
         capture_only: bool,
-    ) -> Result<Tensor<2, Int>> {
+    ) -> Result<Prediction> {
         // A continuation is possible only after a fully accepted prefix,
         // so block[offset] is always the current anchor. Reuse the scalar
         // input as an offset for the verifier and as an ID for the drafter.
@@ -335,14 +346,16 @@ impl<'a, 'm> Session<'a, 'm> {
             };
             let (x, taps) = self.model.target_forward(target, ids, cache);
             let _ = self.context.write(self.model, taps, self.position.clone());
-            let predictions = target.logits(x).argmax(2).reshape([1, width]);
+            let logits = target.logits(x);
+            let predictions = logits.clone().argmax(2).reshape([1, width]);
             // Adaptive sessions already have the draft IDs. Fixed sessions
             // read them alongside the predictions in the same transfer.
-            if self.policy.is_some() {
+            let ids = if self.policy.is_some() {
                 predictions
             } else {
                 Tensor::cat(vec![predictions, block.clone()], 1)
-            }
+            };
+            (ids, self.keep_scores.then_some(logits))
         };
         if self.graphs {
             Self::run(
@@ -364,15 +377,37 @@ impl<'a, 'm> Session<'a, 'm> {
         limit: usize,
         stop: &[u32],
     ) -> Result<bool> {
+        self.verify_with(block, anchor, stats, limit, None, |id, _, _| {
+            Ok((!stop.contains(&id)).then_some(id))
+        })
+    }
+
+    fn verify_with(
+        &mut self,
+        block: &Tensor<2, Int>,
+        anchor: &mut u32,
+        stats: &mut Generation,
+        limit: usize,
+        screened: Option<(&[u32], usize)>,
+        mut select: impl FnMut(u32, usize, Option<&Tensor<3>>) -> Result<Option<u32>>,
+    ) -> Result<bool> {
         let n = self.model.draft_length.min(limit - stats.tokens.len());
         stats.proposed += n;
         // An informed first replay needs the current scores. Transfer just
         // one small packet per draft, never one per row or routed layer.
-        let packet = self
-            .policy
-            .as_ref()
-            .map(|_| token_ids(block.clone()))
-            .transpose()?;
+        let loaded;
+        let (packet, n) = if let Some((packet, valid)) = screened {
+            // A rejected draft token still needs a target correction.
+            // Treat that position as the bonus row of a shorter draft.
+            (Some(packet), valid.min(n))
+        } else {
+            loaded = self
+                .policy
+                .as_ref()
+                .map(|_| token_ids(block.clone()))
+                .transpose()?;
+            (loaded.as_deref(), n)
+        };
         let mut i = 0;
         while i <= n {
             self.prepare_verifier()?;
@@ -394,11 +429,12 @@ impl<'a, 'm> Session<'a, 'm> {
             } else {
                 self.width()
             };
-            let ids = token_ids(self.predict(block, *anchor, i, width, false)?)?;
+            let (picks, scores) = self.predict(block, *anchor, i, width, false)?;
+            let ids = token_ids(picks)?;
             stats.verifier_replays += usize::from(self.graphs);
             stats.verification_counts[width.ilog2() as usize] += 1;
             let (predictions, extra) = ids.split_at(width);
-            let block_ids = packet.as_deref().unwrap_or(extra);
+            let block_ids = packet.unwrap_or(extra);
             debug_assert_eq!(block_ids[i], *anchor);
             let draft = &block_ids[1..=n];
             // At most one bonus prediction follows the remaining proposals.
@@ -409,10 +445,12 @@ impl<'a, 'm> Session<'a, 'm> {
                 1
             };
             let before = stats.tokens.len();
-            let action = commit(stats, draft, i, &predictions[..count], limit, stop);
+            let action = commit(stats, draft, i, &predictions[..count], limit, |row, id| {
+                select(id, row, scores.as_ref())
+            })?;
             let committed = stats.tokens.len() - before;
             if let Some(policy) = self.policy.as_mut() {
-                policy.observe(i, draft, &predictions[..committed]);
+                policy.observe(i, draft, &stats.tokens[before..]);
             }
             if self.graphs {
                 self.target.position += committed;
@@ -443,12 +481,12 @@ fn commit(
     offset: usize,
     predictions: &[u32],
     limit: usize,
-    stop: &[u32],
-) -> Action {
-    for (i, &id) in predictions.iter().enumerate() {
-        if stop.contains(&id) {
-            return Action::Stop;
-        }
+    mut select: impl FnMut(usize, u32) -> Result<Option<u32>>,
+) -> Result<Action> {
+    for (i, &candidate) in predictions.iter().enumerate() {
+        let Some(id) = select(i, candidate)? else {
+            return Ok(Action::Stop);
+        };
         stats.tokens.push(id);
         let index = offset + i;
         let matched = draft.get(index) == Some(&id);
@@ -458,18 +496,44 @@ fn commit(
             stats.accepted_by_position[index] += 1;
         }
         if stats.tokens.len() == limit {
-            return Action::Stop;
+            return Ok(Action::Stop);
         }
         if !matched {
-            return Action::Draft;
+            return Ok(Action::Draft);
         }
     }
-    Action::Continue
+    Ok(Action::Continue)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn commit(
+        stats: &mut Generation,
+        draft: &[u32],
+        offset: usize,
+        predictions: &[u32],
+        limit: usize,
+        stop: &[u32],
+    ) -> Action {
+        super::commit(stats, draft, offset, predictions, limit, |_, id| {
+            Ok((!stop.contains(&id)).then_some(id))
+        })
+        .unwrap()
+    }
+
+    #[test]
+    fn only_parse_committed_rows() -> Result<()> {
+        let mut stats = Generation::default();
+        let action = super::commit(&mut stats, &[1, 2, 3], 0, &[4, 2, 3], 10, |row, _| {
+            assert_eq!(row, 0);
+            Ok(Some(5))
+        })?;
+        assert_eq!(action, Action::Draft);
+        assert_eq!(stats.tokens, [5]);
+        Ok(())
+    }
 
     #[test]
     fn rejection_discards_lookahead_and_keeps_the_correction() {
