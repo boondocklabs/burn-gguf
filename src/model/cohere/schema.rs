@@ -352,5 +352,8 @@ mod graph;
 #[cfg(feature = "cuda")]
 pub use graph::NorthSchemaSession;
 
+#[cfg(all(feature = "north-rust", feature = "cuda"))]
+pub use graph::{RustGrammar, RustOutput};
+
 #[cfg(test)]
 mod tests;

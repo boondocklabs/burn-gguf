@@ -32,7 +32,7 @@ impl Replay {
 /// Reuse across independent prompts on one CUDA device. Capacity includes
 /// the prompt and reply. Each call starts at position zero and overwrites
 /// the private KV cache before attending to it.
-pub struct NorthSchemaSession<'a> {
+pub struct NorthSchemaSession<'a, S = NorthSchema> {
     // Release readers before their input buffers.
     heads: HashMap<usize, Replay>,
     transformer: Replay,
@@ -41,7 +41,8 @@ pub struct NorthSchemaSession<'a> {
     cache: NorthCache,
     prefill_chunk: usize,
     model: &'a NorthMiniCode,
-    schema: &'a NorthSchema,
+    schema: &'a S,
+    device: Device,
     capacity: usize,
     #[cfg(test)]
     pub(super) dense: bool,
@@ -50,7 +51,17 @@ pub struct NorthSchemaSession<'a> {
 impl<'a> NorthSchemaSession<'a> {
     pub fn new(model: &'a NorthMiniCode, schema: &'a NorthSchema, capacity: usize) -> Result<Self> {
         model.validate_schema(schema)?;
-        let device = &schema.device;
+        Self::init(model, schema, &schema.device, capacity)
+    }
+}
+
+impl<'a, S> NorthSchemaSession<'a, S> {
+    fn init(
+        model: &'a NorthMiniCode,
+        schema: &'a S,
+        device: &Device,
+        capacity: usize,
+    ) -> Result<Self> {
         ensure!(
             Target::of(device) == Target::Cuda && model.uses_graphs(device),
             "North CUDA graph replay unavailable"
@@ -102,6 +113,7 @@ impl<'a> NorthSchemaSession<'a> {
             },
             model,
             schema,
+            device: device.clone(),
             capacity,
             #[cfg(test)]
             dense: false,
@@ -124,6 +136,46 @@ impl<'a> NorthSchemaSession<'a> {
         self
     }
 
+    fn advance(&mut self, pending: &[u32], prompt_len: usize, cursor: &mut usize) -> Result<()> {
+        let device = &self.device;
+        // Defer prefill until the first choice, after prompt validation.
+        // Leave the last token to populate the captured hidden output.
+        let mut replay = pending;
+        if *cursor == 0 && prompt_len > 2 && self.prefill_chunk > 1 {
+            let prefix = prompt_len - 1;
+            self.cache.position = 0;
+            for chunk in pending[..prefix].chunks(self.prefill_chunk) {
+                // Fusion may defer several batches. Keep each offset immutable
+                // instead of overwriting replay's shared position scalar.
+                let offset =
+                    Tensor::<1, Int>::from_data([*cursor as i32], device).cast(IntDType::I32);
+                for layer in self.cache.layers.iter_mut().flatten() {
+                    layer.graph_position = Some(offset.clone());
+                }
+                drop(
+                    self.model
+                        .prefill_hidden(tokens(chunk, device)?, device, &mut self.cache),
+                );
+                *cursor += chunk.len();
+            }
+            replay = &pending[prefix..];
+        }
+        for &id in replay {
+            (self.token, self.position) =
+                refresh_inputs(self.token.clone(), self.position.clone(), id, *cursor);
+            // Safety: all graph inputs, KV and the hidden output remain
+            // live in this session. Writes and consumers are ordered on
+            // the same stream. No replay buffer escapes to the caller.
+            unsafe {
+                Dispatch::graph_replay(device.as_dispatch(), &self.transformer.graph)?;
+            }
+            *cursor += 1;
+        }
+        Ok(())
+    }
+}
+
+impl NorthSchemaSession<'_> {
     /// Prefill the prompt prefix in batches, then replay the final prompt
     /// token and subsequent decode steps. Forced tokens skip projection.
     pub fn generate(
@@ -144,40 +196,7 @@ impl<'a> NorthSchemaSession<'a> {
             rng,
             limit,
             |pending, index, rows| {
-                // Defer prefill until the first choice, after prompt validation.
-                // Leave the last token to populate the captured hidden output.
-                let mut replay = pending;
-                if cursor == 0 && prompt.len() > 2 && self.prefill_chunk > 1 {
-                    let prefix = prompt.len() - 1;
-                    self.cache.position = 0;
-                    for chunk in prompt[..prefix].chunks(self.prefill_chunk) {
-                        // Fusion may defer several batches. Keep each offset immutable
-                        // instead of overwriting replay's shared position scalar.
-                        let offset = Tensor::<1, Int>::from_data([cursor as i32], device)
-                            .cast(IntDType::I32);
-                        for layer in self.cache.layers.iter_mut().flatten() {
-                            layer.graph_position = Some(offset.clone());
-                        }
-                        drop(self.model.prefill_hidden(
-                            tokens(chunk, device)?,
-                            device,
-                            &mut self.cache,
-                        ));
-                        cursor += chunk.len();
-                    }
-                    replay = &pending[prefix..];
-                }
-                for &id in replay {
-                    (self.token, self.position) =
-                        refresh_inputs(self.token.clone(), self.position.clone(), id, cursor);
-                    // Safety: all graph inputs, KV and the hidden output remain
-                    // live in this session. Writes and consumers are ordered on
-                    // the same stream. No replay buffer escapes to the caller.
-                    unsafe {
-                        Dispatch::graph_replay(device.as_dispatch(), &self.transformer.graph)?;
-                    }
-                    cursor += 1;
-                }
+                self.advance(pending, prompt.len(), &mut cursor)?;
                 let projection = match self.heads.entry(index) {
                     std::collections::hash_map::Entry::Occupied(e) => e.into_mut(),
                     std::collections::hash_map::Entry::Vacant(e) => {
@@ -208,8 +227,13 @@ impl<'a> NorthSchemaSession<'a> {
     }
 }
 
-impl Drop for NorthSchemaSession<'_> {
+impl<S> Drop for NorthSchemaSession<'_, S> {
     fn drop(&mut self) {
-        let _ = self.schema.device.sync();
+        let _ = self.device.sync();
     }
 }
+
+#[cfg(feature = "north-rust")]
+mod rust;
+#[cfg(feature = "north-rust")]
+pub use rust::{RustGrammar, RustOutput};

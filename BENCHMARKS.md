@@ -434,3 +434,54 @@ All three paths matched eager greedy token IDs on these prompts. A separate
 check switched from minimum to maximum on one session with 31-token chunks
 and retried after a truncated reply. Both functions passed the compile-time
 assertions. Other prompts may produce different tokens with reduced precision.
+
+### Open Rust program generation
+
+North Mini Code Q4_K_M on ryzen.local, RTX 4090. The default prompt asks
+for a bitwise and arithmetic CLI. North generated [wordlab.rs](docs/wordlab/wordlab.rs)
+with 177 lines, 5,564 bytes and 1,704 output tokens from 267 prompt tokens.
+The limit was 4,096 tokens. All three warm generations matched the first
+generation token for token. No first-choice candidate was rejected on this
+prompt. The parser ran during decoding and accepted the completed file.
+This measures full vocabulary projection with CPU grammar checks. It
+does not measure a speedup from pruning vocabulary rows.
+
+| Measurement | Time |
+|---|---:|
+| Prompt only, CUDA replay | 1,026.36 ms |
+| Prompt only, FP8 batched prefill and last-token replay | 34.75 ms |
+| First batched request | 15.32 s |
+| Warm batched requests | 8.206, 8.329, 8.210 s |
+
+The prompt-only medians over three synchronized trials show a 29.5×
+speedup for prefill. The warm median including generation was **207.56
+output tokens/s**. Model loading, grammar creation and session setup are
+excluded. First request includes lazy projection capture and kernel warmup.
+
+```sh
+NORTH_GGUF=/path/to/North-Q4_K_M.gguf NORTH_TOKENIZER=/path/to/tokenizer.json \
+NORTH_RUST_OUTPUT=generated.rs NORTH_RUNS=3 \
+cargo test --release --locked --features north-rust --lib \
+  long_rust_program -- --ignored --nocapture
+```
+
+Set `NORTH_RUST_PROMPT` to change the task. The output path must be new.
+Earlier prompt variants hit the token limit or generated invalid tests.
+This is a single successful generation benchmark, not a completion rate.
+
+The unmodified executable passed 175 numeric row comparisons and
+reported three invalid operands on stderr, though it returns success
+on errors. Shift labels describe rotations. North supplied six tests
+despite the request for eight. The original tests failed to compile.
+The separate [patch](docs/wordlab/tests.patch) derives PartialEq, adds
+integer suffixes and fixes two expected left rotations. All six then pass.
+Run these checks on the reviewed sample from the repository root.
+
+```sh
+cd docs/wordlab
+rustc --edition 2024 wordlab.rs -o wordlab
+python3 check.py ./wordlab
+patch -o corrected.rs wordlab.rs < tests.patch
+rustc --edition 2024 --test corrected.rs -o wordlab-tests
+./wordlab-tests
+```

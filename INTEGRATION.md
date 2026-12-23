@@ -158,3 +158,33 @@ NORTH_FULL_MODEL=1 NORTH_GGUF=/path/to/North-Q4_K_M.gguf NORTH_TOKENIZER=/path/t
 cargo test --release --locked --features north-facet --lib \
   schema::tests::projection_benchmark -- --ignored --nocapture
 ```
+
+### Open Rust source files
+
+Enable `north-rust` with CUDA for greedy Rust 2024 generation. The
+model chooses the items, identifiers and bodies. There is no Facet
+template to enumerate. For a chat model, append an opening Rust code
+fence to the assistant prompt before tokenization.
+
+```rust,ignore
+use burn_gguf::model::cohere::schema::{NorthSchemaSession, RustGrammar};
+
+let grammar = RustGrammar::new(&tokenizer)?;
+let limit = 4096;
+let mut session = NorthSchemaSession::for_rust(&model, &grammar, prompt.len() + limit)?;
+let output = session.generate_rust(&prompt, limit)?;
+println!("{}", output.source);
+```
+
+The session replays the full vocabulary projection, copies logits to
+the CPU and checks candidates in descending score order. It re-lexes
+the byte prefix to check UTF-8 and delimiter nesting, including tokens
+split inside literals and comments. It invokes rust-analyzer's source
+file parser at top-level semicolons and before accepting EOS or a closing
+code fence. Returned IDs exclude the stop token.
+
+Prefix checks are incomplete. A bad choice can leave no valid completion.
+Generation fails if the top 128 candidates are rejected or the budget
+expires before a valid stop. A successful parse does not check macro
+expansion, types, safety or behavior. Review generated code before
+compiling or running it.
