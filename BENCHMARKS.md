@@ -339,6 +339,37 @@ profiles now live with the Rust adapter in the Infer workspace.
 
 ## Qwen4-35B-A3B on RTX 4090
 
+### Routed Q4_0 and mixer optimization at 1K
+
+Median throughput over three trials on Ryzen's RTX 4090 using the same
+Q4_0 file and [1K benchmark](#optimized-1k-run). Each trial times 96
+decode steps with full logit readback after eight setup and warm-up steps.
+
+| CUDA graph implementation | Prefill tok/s | Decode tok/s |
+| --- | ---: | ---: |
+| Paired Q8_0 projections (`afc0acd`) | 849.52 | 133.82 |
+| Plus routed Q4_0 kernel | 851.62 | 142.57 |
+| Plus fused mixer | 849.52 | **149.76** |
+
+The final three trials reached 149.76, 149.80 and 149.09 decode tok/s.
+The first eight steps took 0.999, 0.220 and 0.220 seconds respectively.
+Steady decode improved 11.9% over `afc0acd`.
+
+A separate Nsight Systems profile of `afc0acd` with CUDA graph node tracing
+recorded 2,080 kernels and 7.26 ms of summed GPU kernel time per replay
+across 102 replays. The 40 routed gate/up projections took 0.878 ms and
+the 40 down projections took 0.424 ms per token. The
+[routed kernel](src/packed/simd32/routed_q4.rs) now reads four Q4_0
+blocks per warp, sharing a scale across eight lanes. The
+[mixer](src/model/qwen/flash_next/qwen4/mixer.rs) computes the sigmoid
+gates, four-stream average and residual scales in one launch.
+
+Grouping four products per scale changes FP32 rounding. Compared with
+saved logits from `afc0acd`, all 104 top tokens matched and minimum cosine
+similarity exceeded 0.99999999999. Graph and updated eager logits matched
+exactly for 104 steps at 1K and 16 steps starting at 2,041 tokens across
+the transition to sparse attention. These checks use one fixed fixture.
+
 ### Tuned CUDA graph decode at 1K
 
 With the same RTX 4090, Q4_0 checkpoint, prompt and 96 timed steps as

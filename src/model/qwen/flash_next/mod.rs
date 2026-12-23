@@ -109,15 +109,26 @@ impl Mixer {
         .reshape([1, 4 * width]);
         let (down, inject) = if let Some(p) = &self.inject {
             let (down, raw) = self.down.0.decode_pair(&p.0, xn.clone());
-            (
-                down,
-                Some(activation::sigmoid(raw * 0.25).reshape([4, 1]) * 2.0),
-            )
+            (down, Some(raw))
         } else {
             (self.down.apply(xn.clone()), None)
         };
-        let gate = activation::sigmoid(self.up.apply(activation::silu(down * 0.25)));
-        ((xn * gate).reshape([4, width]).mean_dim(0), inject)
+        let gate = self.up.apply(activation::silu(down * 0.25));
+        if width == 2048
+            && self.fused_rms
+            && crate::target::Target::of(&xn.device()) == crate::target::Target::Cuda
+            && let Some(raw) = &inject
+        {
+            let (mixed, scales) = qwen4::mixer::combine(xn, gate, raw.clone());
+            return (mixed, Some(scales));
+        }
+        let inject = inject.map(|raw| activation::sigmoid(raw * 0.25).reshape([4, 1]) * 2.);
+        (
+            (xn * activation::sigmoid(gate))
+                .reshape([4, width])
+                .mean_dim(0),
+            inject,
+        )
     }
     fn mix_batch(&self, hidden: Tensor<3>) -> (Tensor<2>, Tensor<3>) {
         let [seq, _, width] = hidden.dims();

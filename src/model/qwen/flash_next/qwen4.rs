@@ -6,6 +6,7 @@ use anyhow::{Result, ensure};
 use burn::tensor::{Device, Int, IntDType, Tensor, TensorData, activation};
 
 mod graph;
+pub(super) mod mixer;
 pub use graph::Qwen4Session;
 
 const VOCAB: usize = 248320;

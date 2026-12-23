@@ -2365,3 +2365,47 @@ fn paired_q8_decode_matches_individual_cuda() {
         }
     }
 }
+
+#[cfg(feature = "cuda")]
+#[test]
+#[ignore = "requires CUDA"]
+fn q4_0_routed_decode_matches_host_cuda() {
+    let device = Device::cuda(0);
+    let rows = 12;
+    let experts = 4;
+    for (cols, expanded) in [(2048usize, false), (512, true)] {
+        let mut raw = vec![0u8; experts * rows * cols / 32 * 18];
+        for (i, block) in raw.chunks_exact_mut(18).enumerate() {
+            let scale = (i % 13 + 1) as f32 / 256.;
+            block[..2].copy_from_slice(&half::f16::from_f32(scale).to_le_bytes());
+            for (j, byte) in block[2..].iter_mut().enumerate() {
+                *byte = (i * 17 + j * 29) as u8;
+            }
+        }
+        let shape = Shape::new([experts, rows, cols]);
+        let dense = floats(decode_tensor(&raw, shape.clone(), gguf_rs::GGMLType::Q4_0).unwrap());
+        let weights =
+            PackedWeight::from_gguf(&raw, shape, gguf_rs::GGMLType::Q4_0 as u32, &device).unwrap();
+        let routes = [3i32, 0, 3, -1];
+        let n = if expanded { routes.len() } else { 1 };
+        let values: Vec<_> = (0..n * cols)
+            .map(|i| ((i * 19 % 31) as f32 - 15.) / 16.)
+            .collect();
+        let x = Tensor::from_data(TensorData::new(values.clone(), [n, cols]), &device);
+        let ids = Tensor::from_data([routes], &device);
+        let result = floats(weights.routed_matmul(x, ids, expanded).into_data());
+        for (r, &id) in routes.iter().enumerate() {
+            for row in 0..rows {
+                let y = result[r * rows + row];
+                if id < 0 {
+                    assert!(y.is_nan());
+                    continue;
+                }
+                let w = (id as usize * rows + row) * cols;
+                let offset = if expanded { r * cols } else { 0 };
+                let expected: f32 = (0..cols).map(|i| dense[w + i] * values[offset + i]).sum();
+                assert_eq!(y, expected);
+            }
+        }
+    }
+}
