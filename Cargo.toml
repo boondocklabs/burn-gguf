@@ -141,3 +141,9 @@ name = "transcribe-bench"
 harness = false
 test = false
 required-features = ["speech"]
+
+[[bench]]
+name = "nano-draft"
+harness = false
+test = false
+required-features = ["speech"]

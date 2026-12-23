@@ -162,7 +162,7 @@ result uses CTC times or lists words in `unaligned_words` when there are too
 few frames. Plain `transcribe` skips both heads. Older text-only GGUFs still
 work for plain transcription. Reconvert from the original files to add timing.
 
-#### Optional vocabulary CTC draft on CPU
+#### Optional vocabulary CTC draft
 
 A joint Nano GGUF can emit provisional decoder tokens from an intermediate
 encoder block. This head is independent of timestamp alignment. To replay
@@ -205,6 +205,24 @@ one-based `block` (1–24). Optional `int8` defaults to true and
 requires `ctc.weight` [16384, 768], `ctc.bias` [1, 16384], `ctc.mean` and
 `ctc.std` [1, 768] in logical row-major shape. Use the tokenizer and encoder
 that were trained with the head.
+
+For native Metal use `--no-default-features --features speech,metal` and
+omit `--cpu`. To compare greedy and speculative decoding in one process, run
+
+```sh
+cargo bench --locked --no-default-features --features speech,metal \
+  --bench nano-draft -- joint.gguf speech.wav --chunk-ms 320 \
+  --decode-every 4 --width 4 --rounds 3
+```
+
+The benchmark prints one JSON line per pass. Round zero warms both widths
+and can include extensive shader compilation and autotuning. Timed rounds
+alternate order. `matches` checks all correction and final token IDs against
+the first greedy run. `update_ms` sums the correction calls, including the
+upper encoder blocks. `streaming_ms` also includes drafting. `total_ms` adds
+full-context finalization and device synchronization. Model loading and
+audio file I/O are excluded. GPU work is asynchronous, so per-call decoder
+timers may include pending encoder work.
 
 ### Chat with North Mini Code
 

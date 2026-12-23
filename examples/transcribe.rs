@@ -20,6 +20,7 @@ struct Args {
     /// Emit JSON with word start and end times in seconds
     #[arg(long)]
     timestamps: bool,
+    #[cfg(feature = "cpu")]
     /// Select the Flex CPU backend.
     #[arg(long)]
     cpu: bool,
@@ -51,6 +52,9 @@ fn main() -> Result<()> {
         .samples::<i16>()
         .map(|x| x.map(|v| v as f32 / 32768.))
         .collect::<Result<Vec<_>, _>>()?;
+    #[cfg(not(feature = "cpu"))]
+    let device = Device::default();
+    #[cfg(feature = "cpu")]
     let device = if args.cpu {
         Device::flex()
     } else {

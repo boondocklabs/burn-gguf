@@ -65,7 +65,7 @@ impl Weights<'_> {
     pub fn linear(&self, name: &str, input: usize, output: usize, bias: bool) -> Result<Linear> {
         let key = format!("{name}.weight");
         let weight = match &self.0 {
-            #[cfg(not(target_arch = "wasm32"))]
+            #[cfg(all(feature = "cpu", not(target_arch = "wasm32")))]
             Source::Gguf(_, _)
                 if matches!(self.1.as_dispatch(), burn::backend::DispatchDevice::Flex(_)) =>
             {

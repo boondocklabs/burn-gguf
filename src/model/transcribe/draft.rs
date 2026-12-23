@@ -343,6 +343,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(feature = "cpu")]
     #[ignore = "set NANO_DRAFT_GGUF and NANO_DRAFT_WAV to a joint checkpoint and mono 16 kHz speech"]
     fn cpu_parity() -> Result<()> {
         let model = TranscribeNano::load(
