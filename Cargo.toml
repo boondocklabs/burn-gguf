@@ -143,3 +143,7 @@ name = "transcribe-bench"
 harness = false
 test = false
 required-features = ["speech"]
+
+[[example]]
+name = "qwen4_bench"
+required-features = ["chat-tui", "cuda"]

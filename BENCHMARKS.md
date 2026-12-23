@@ -336,3 +336,65 @@ dense and Q8 routed prefill paths.
 
 Open-ended code generation benchmarks and language-specific DAG
 profiles now live with the Rust adapter in the Infer workspace.
+
+## Qwen4-35B-A3B on RTX 4090
+
+Measured on Ryzen with the [Qwen4 profile](profiles/qwen4-35b-a3b.json),
+Q4_0 experts, Q8_0 projections, host n-gram lookup, F32 activations and F32 KV.
+The decoder at `b5d3945` processes each 32-token input chunk one token at a time.
+
+| Prompt tokens | Prefill seconds | Prefill tok/s | Decode tok/s |
+| ---: | ---: | ---: | ---: |
+| 1,024 | 61.53 | 16.64 | 25.04 |
+| 4,096 | 200.61 | 20.42 | 19.61 |
+| 8,192 | 382.39 | 21.42 | 18.79 |
+| 16,384 | 816.12 | 20.08 | 16.35 |
+
+This is one single-sequence sweep after a 128-token prefill and eight decode
+warm-up steps. The input repeats the 3,194 token IDs from the repository README
+at `b5d3945`. Timing excludes tokenization and loading. Each prefill rate uses
+the cumulative time from token zero to that prefix, synchronizing every 512
+tokens. First-use overhead for new shapes can still contribute. At each
+boundary the runner clones the cache and feeds 104 fixed tokens, timing the
+last 96 with full logits readback. Decode time is excluded from prefill.
+The highest total GPU memory reading at five-second intervals was 23,711 MiB,
+including the desktop and the benchmark's extra cache state.
+
+```sh
+git show b5d3945:README.md > /tmp/qwen4-fixture.txt
+cargo run --locked --release --features chat-tui --example qwen4_bench -- \
+  Qwen4-35B-A3B-Q4_0.gguf tokenizer.json /tmp/qwen4-fixture.txt
+```
+
+### Qwen4 CUDA profile
+
+A separate Nsight Systems 2026.5.2 run traced one 32-token prefill followed
+by eight untimed decode steps and 16 measured steps. Prefix lengths below
+are positions before the 32-token chunk. These instrumented samples explain
+the workload and are separate from the throughput sweep.
+
+| Prefix | Operation | Kernels/token | GPU kernel ms/token | Wall ms/token | Device-to-host copies/token |
+| ---: | --- | ---: | ---: | ---: | ---: |
+| 256 | Decode | 2,773 | 9.96 | 41.25 | 2 |
+| 2,304 | Prefill | 2,927 | 10.35 | 41.58 | 10.03 |
+| 2,304 | Decode | 2,938 | 10.94 | 43.12 | 12 |
+
+The first short prefill trace included a 1.97-second gap and is omitted.
+For sparse decode, 65% of kernel launch calls started after the preceding
+GPU kernel ended. Matching CUDA API calls to kernels by correlation ID
+and summing those positive delays gave 22.31 ms/token. This includes
+host work and waits. CUDA API and GPU times can overlap.
+
+- [Qwen4::append](src/model/qwen/flash_next/qwen4.rs) loops over tokens
+  before layers. Batch the projections and routed experts across prompt
+  tokens to amortize dispatch and reuse the loaded weights.
+- [Sparse attention](src/model/qwen/flash_next/qsa.rs) reads scores back
+  to the host for selection and gathers keys and values in each of ten
+  attention layers. The extra ten readbacks match the trace. The sparse
+  decode sample spent only 0.084 ms/token on all GPU copies combined.
+  Device-side selection could remove host dependencies and allow more
+  CUDA graph replay.
+- [North's expert reduction](src/kernel/routed.rs) accepts Qwen4's eight
+  selected expert outputs. The fused Q4_K/Q6_K down projection requires
+  additional Q4_0 support. The optimized top-k path currently handles up
+  to 128 experts, while Qwen4 routes over 256.
