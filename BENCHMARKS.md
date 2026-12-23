@@ -990,9 +990,9 @@ the final file and compiler checks are outside the warm measurements.
 
 | Mode | Median | Output tok/s | Target replays | Typed positions | Typed rows scored |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| 0 · scalar dense reference | 1,013.86 ms | 98.63 | 51 | 27 | 7,077,888 |
-| 1 · batched dense then gather | 1,001.53 ms | 99.85 | 41 | 28 | 7,340,032 |
-| 2 · batched indexed | 989.65 ms | 101.05 | 41 | 28 | 263 |
+| 0 · scalar dense reference | 1,013.86 ms | 119.35 | 51 | 27 | 7,077,888 |
+| 1 · batched dense then gather | 1,001.53 ms | 120.81 | 41 | 28 | 7,340,032 |
+| 2 · batched indexed | 989.65 ms | 122.26 | 41 | 28 | 263 |
 
 The two batched modes used identical widths, prefix plans and dense scoring
 for open positions. Mode 1 projected the full vocabulary at typed positions
@@ -1053,3 +1053,64 @@ For compiler verification, check the printed SOURCE block and unfiltered
 source separately as `src/main.rs` in the fixture with `cargo check --locked`.
 The measurements here used equivalent metadata-only rustc checks linked
 against the fixture's object rlib as binary.
+
+### Bounding Burn Fusion work during prompt prefill
+
+Reused the external constants workload, machine, model and commands above
+in a fresh process. The baseline is commit a8b38fb. Each median covers 15
+warm requests. Throughput in both tables uses the measured 121 output tokens
+divided by total request time, correcting the earlier baseline rates that
+used 100 tokens. The original latency measurements are unchanged.
+
+| Mode | Previous median | New median | New output tok/s | Speedup |
+| --- | ---: | ---: | ---: | ---: |
+| Scalar dense | 1,013.86 ms | 362.32 ms | 333.96 | 2.80× |
+| Batched dense | 1,001.53 ms | 349.63 ms | 346.08 | 2.86× |
+| Batched indexed | 989.65 ms | 337.62 ms | 358.39 | 2.93× |
+
+Indexed samples ranged from 332.66 to 477.69 ms. The generated file
+matched the baseline byte for byte, with the same four wrong-type winners
+in the scalar control. All three modes and fixed verification widths 2
+and 8 matched the serial token IDs. The indexed verifier still used 41
+target replays and scored 263 rows across 28 typed positions.
+
+The original trace placed 59 of the 60 inter-kernel gaps longer than
+1 ms before the first decode graph. In a separate CPU sample the hottest
+leaf functions during that interval were Burn Fusion execution policy,
+Burn IR operation comparisons and Fusion tensor conversion. The fix
+submits pending operations after each layer during eager prompt prefill,
+limiting the queue the fusion planner must compare. No new device
+synchronization or prompt caching is involved.
+
+Nsight Systems results for the indexed path use one warm request in
+each separate CUDA node trace. The first graph kernel marks the end of
+the eager prefill interval. Gaps are positive differences between the
+start of a kernel and the preceding kernel's end in start-time order,
+within the logged request window.
+
+| Indexed request in Nsight | Before | After |
+| --- | ---: | ---: |
+| Time before first graph kernel | 720.9 ms | 37.0 ms |
+| First graph kernel through request end | 331.4 ms | 329.1 ms |
+| Gaps over 1 ms | 60 totaling 682.24 ms | 0 |
+| All positive inter-kernel gaps | 721.69 ms | 35.30 ms |
+| Largest gap | 24.20 ms | 0.98 ms |
+| Summed kernel durations | 328.98 ms | 330.13 ms |
+| CUDA graph launches | 77 | 77 |
+
+For host attribution use a separate run with CPU sampling enabled.
+Compare samples in the prefill window using COMPOSITE_EVENTS.start,
+SAMPLING_CALLCHAINS.id and the symbol names in StringIds. The times in
+the table above come from the CUDA-only profiling command.
+
+```sh
+TMPDIR="$PWD" NORTH_RUNS=1 nsys profile --trace=cuda,osrt \
+  --sample=process-tree --cpuctxsw=process-tree --backtrace=dwarf \
+  --cuda-graph-trace=node --export=sqlite -o prefillHost \
+  "$BIN" external_projection --ignored --nocapture
+```
+
+In the separate CPU traces, the indexed prefill window contained 699 leaf
+samples before and 41 after. Burn Fusion execution policy accounted for
+160 of the original leaf samples and none in the shorter post-change
+window. These are sample counts, not exact function timings.

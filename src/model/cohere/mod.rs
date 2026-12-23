@@ -752,16 +752,30 @@ impl NorthMiniCode {
         cache: &mut NorthCache,
         mut observe: impl FnMut(usize, &Tensor<3>),
     ) -> Tensor<3> {
+        self.try_prefill_with_taps(input_ids, device, cache, |index, x| {
+            observe(index, x);
+            Ok::<_, std::convert::Infallible>(())
+        })
+        .unwrap()
+    }
+
+    fn try_prefill_with_taps<E>(
+        &self,
+        input_ids: Tensor<2, Int>,
+        device: &Device,
+        cache: &mut NorthCache,
+        mut observe: impl FnMut(usize, &Tensor<3>) -> Result<(), E>,
+    ) -> Result<Tensor<3>, E> {
         assert_eq!(cache.layers.len(), self.layers.len());
         let seq = input_ids.dims()[1];
         let mut x = self.tok_embeddings.forward(input_ids.without_autodiff());
         let mut rotary = RotaryCache::default();
         for (index, (layer, past)) in self.layers.iter().zip(&mut cache.layers).enumerate() {
             x = layer.forward_cached(x, device, cache.position, past, &mut rotary);
-            observe(index, &x);
+            observe(index, &x)?;
         }
         cache.position += seq;
-        x
+        Ok(x)
     }
     pub fn forward(&self, input_ids: Tensor<2, Int>, device: &Device) -> Tensor<3> {
         self.logits(self.prefill_hidden(input_ids, device, &mut self.new_cache()))

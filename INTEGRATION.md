@@ -118,6 +118,12 @@ prompt token runs through replay to populate the hidden vector used by the
 projection graphs. Subsequent tokens use the same graphs without recapture.
 One- and two-token prompts go straight to replay.
 
+During batched prompt processing, North schema and DSpark Rust sessions
+submit Burn Fusion work to CUDA at each transformer layer. This bounds
+the number of queued operations used for plan matching. Submission does
+not wait for GPU completion. Decode and verifier graphs keep their
+original capture boundaries.
+
 Tensor-core modes enable batching by default. With `NorthTensorCores::Off`
 the session defaults to token replay. Use `with_prefill_chunk(32)` to
 request batches of up to 32 tokens, or `with_prefill_chunk(1)` to replay

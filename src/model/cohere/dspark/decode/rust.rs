@@ -168,17 +168,11 @@ impl<'a, 'm> RustSession<'a, 'm> {
         prefill.position = 0;
         for chunk in prefix.chunks(self.chunk) {
             let pos = prefill.position;
-            let offset =
-                Tensor::<1, Int>::from_data([pos as i32], &s.model.device).cast(IntDType::I32);
-            for layer in prefill.layers.iter_mut().flatten() {
-                layer.graph_prefill = true;
-                layer.graph_position = Some(offset.clone());
-            }
-            let (_, taps) = s.model.target_forward(
-                s.model.target,
-                tokens(chunk, &s.model.device)?,
-                &mut prefill,
-            );
+            let outputs =
+                s.model
+                    .target
+                    .prefill_graph_chunk(chunk, &s.model.device, &mut prefill, &TAPS)?;
+            let taps = Tensor::cat(outputs, 2).reshape([chunk.len(), H * TAPS.len()]);
             s.context.append(s.model, taps, pos);
         }
         s.target.position = prefix.len();

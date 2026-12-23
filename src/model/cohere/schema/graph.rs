@@ -13,6 +13,35 @@ use burn::{
     tensor::IntDType,
 };
 
+impl NorthMiniCode {
+    /// Eager prompt work only. Captured decode and verification must keep
+    /// their graph boundaries and shared position buffer intact.
+    pub(in crate::model::cohere) fn prefill_graph_chunk(
+        &self,
+        ids: &[u32],
+        device: &Device,
+        cache: &mut NorthCache,
+        taps: &[usize],
+    ) -> Result<Vec<Tensor<3>>> {
+        let offset =
+            Tensor::<1, Int>::from_data([cache.position as i32], device).cast(IntDType::I32);
+        for layer in cache.layers.iter_mut().flatten() {
+            layer.graph_prefill = true;
+            layer.graph_position = Some(offset.clone());
+        }
+        let mut outputs = Vec::with_capacity(taps.len());
+        self.try_prefill_with_taps(tokens(ids, device)?, device, cache, |index, x| {
+            if taps.contains(&index) {
+                outputs.push(x.clone());
+            }
+            // Bound Burn Fusion plan matching to one transformer layer.
+            // Submit queued kernels without waiting for GPU completion.
+            device.flush()
+        })?;
+        Ok(outputs)
+    }
+}
+
 struct Replay {
     graph: BackendGraph<Dispatch>,
     output: Tensor<2>,
@@ -152,16 +181,8 @@ impl<'a, S> NorthSchemaSession<'a, S> {
         let device = &self.device;
         self.cache.position = *cursor;
         for chunk in ids.chunks(self.prefill_chunk) {
-            // Fusion may defer several batches. Keep each offset immutable
-            // instead of overwriting replay's shared position scalar.
-            let offset = Tensor::<1, Int>::from_data([*cursor as i32], device).cast(IntDType::I32);
-            for layer in self.cache.layers.iter_mut().flatten() {
-                layer.graph_position = Some(offset.clone());
-            }
-            drop(
-                self.model
-                    .prefill_hidden(tokens(chunk, device)?, device, &mut self.cache),
-            );
+            self.model
+                .prefill_graph_chunk(chunk, device, &mut self.cache, &[])?;
             *cursor += chunk.len();
         }
 
