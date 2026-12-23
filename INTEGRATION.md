@@ -437,10 +437,21 @@ The provider must enumerate the complete `crate` namespace. Rebuild the
 grammar when it changes. The host indexes possible next token IDs by path
 prefix and expected primitive type. Unknown constant types remain eligible.
 At a recognized token boundary in `let enabled: bool = crate::`, the GPU
-scores only continuations of `ENABLED;`. DSpark stops verification at the
-reference, uses scalar transformer graph replay with an indexed output head,
-then resumes drafting. `RustSession::projection` counts positions and rows
-for these decisions alone. Excluded logits are unavailable during indexed
+scores only continuations of `ENABLED;`.
+
+DSpark plans a token subset for each speculative prefix, including the
+bonus prediction. The first incompatible proposal becomes a correction
+position. A CUDA graph runs the transformer at the chosen verification
+width. Open positions share a dense head call and typed positions share
+an indexed call over (position, token ID) pairs. Only accepted prefixes
+advance the Rust cursor. Planning and indexed winner selection run on
+the host. Use `RustSession::with_batched_references(false)` to pause
+drafting and replay the scalar graph at typed positions instead.
+
+`RustSession::projection` counts typed positions and rows scored, including
+discarded speculation. The `mixed` and `multi` counts describe batches with
+both open and typed positions and batches with multiple typed positions,
+respectively. These counts can overlap. Excluded logits are unavailable during indexed
 scoring, so only the dense benchmark can count rejected winners.
 
 This policy restricts recognized, explicitly typed simple let initializers

@@ -191,7 +191,7 @@ fn constant_projection() -> Result<()> {
     cfg.execution.tensor_cores = NorthTensorCores::Fp8Prefill;
     let mut model = NorthMiniCode::new(cfg, &device);
     model.load_gguf(&loader, &device)?;
-    let draft = DSpark::load(&model, std::env::var("NORTH_DSPARK")?)?;
+    let mut draft = DSpark::load(&model, std::env::var("NORTH_DSPARK")?)?;
     let prompt = ChatTemplate::from_gguf(&loader)?.render(
         &[ChatMessage {
             assistant: false,
@@ -263,18 +263,22 @@ fn constant_projection() -> Result<()> {
         }
     }
     let mut sessions = [
-        RustSession::new(&draft, &dense, 4363)?,
+        RustSession::new(&draft, &dense, 4363)?.with_batched_references(false),
+        RustSession::new(&draft, &indexed, 4363)?.with_batched_references(false),
         RustSession::new(&draft, &indexed, 4363)?,
     ];
-    let mut times = [vec![], vec![]];
+    let mut times = [vec![], vec![], vec![]];
     let mut expected = None;
     let runs = std::env::var("NORTH_RUNS")
         .unwrap_or_else(|_| "7".into())
         .parse::<usize>()?;
     for round in 0..=runs {
-        for i in 0..2 {
-            let k = (round + i) % 2;
+        for i in 0..3 {
+            let k = (round + i) % 3;
             let gpu = &mut sessions[k];
+            let epoch = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)?
+                .as_nanos();
             let start = Instant::now();
             let (output, stats) = gpu.generate(prompt.get_ids(), 512)?;
             let elapsed = start.elapsed();
@@ -282,7 +286,8 @@ fn constant_projection() -> Result<()> {
                 times[k].push(elapsed);
             }
             println!(
-                "round={round} k={k} elapsed={elapsed:?} prompt={} tokens={} projection={:?} replays={:?}",
+                "round={round} k={k} elapsed={elapsed:?} epoch={epoch} ns={} prompt={} tokens={} projection={:?} replays={:?}",
+                elapsed.as_nanos(),
                 prompt.len(),
                 output.ids.len(),
                 gpu.projection,
@@ -319,11 +324,22 @@ fn constant_projection() -> Result<()> {
             println!("k={k} median={:?} samples={v:?}", v[runs / 2]);
         }
     }
-    drop(sessions);
-    let mut serial = NorthSchemaSession::for_rust(&model, &indexed, 4363)?;
-    assert_eq!(
-        serial.generate_rust(prompt.get_ids(), 512)?.ids,
-        expected.unwrap()
+    ensure!(
+        sessions[2].projection.mixed > 0 && sessions[2].projection.multi > 0,
+        "expected mixed and multi-reference verification"
     );
+    drop(sessions);
+    let expected = expected.unwrap();
+    // Fixed verification has no confidence side channel. Check both
+    // continuation offsets and a padded final batch in that path.
+    for width in [2, 8] {
+        draft.set_verification_width(width)?;
+        let mut fixed = RustSession::new(&draft, &indexed, 4363)?;
+        let (output, _) = fixed.generate(prompt.get_ids(), 512)?;
+        assert_eq!(output.ids, expected);
+        assert!(fixed.projection.positions > 0);
+    }
+    let mut serial = NorthSchemaSession::for_rust(&model, &indexed, 4363)?;
+    assert_eq!(serial.generate_rust(prompt.get_ids(), 512)?.ids, expected);
     Ok(())
 }

@@ -5,8 +5,12 @@ use std::collections::BTreeMap;
 
 #[derive(Default, Debug, Clone, Copy)]
 pub struct ProjectionStats {
-    /// Decode positions using a closed constant reference.
+    /// Typed positions scored, including discarded speculative rows.
     pub positions: usize,
+    /// Verifier calls containing more than one typed position.
+    pub multi: usize,
+    /// Verifier calls combining open and typed positions.
+    pub mixed: usize,
     /// Actual vocabulary rows scored at these positions.
     pub rows: usize,
     /// Rows legal for the spelling but excluded by type.
@@ -183,6 +187,26 @@ impl RustGrammar {
         }
     }
 
+    // Include a final correction/bonus row. A draft outside a closed
+    // subset cannot be accepted, so no later prefix is reachable.
+    pub(in crate::model::cohere) fn plan(&self, bytes: &[u8], draft: &[u32]) -> ReferencePlan<'_> {
+        let mut prefix = bytes.to_vec();
+        let mut rows = Vec::with_capacity(draft.len() + 1);
+        for &id in draft {
+            let choices = self.choices(&prefix);
+            rows.push(choices);
+            if choices.is_some_and(|r| r.legal.binary_search(&id).is_err()) {
+                return ReferencePlan(rows);
+            }
+            let Some(piece) = self.bytes.get(&id) else {
+                return ReferencePlan(rows);
+            };
+            prefix.extend_from_slice(piece);
+        }
+        rows.push(self.choices(&prefix));
+        ReferencePlan(rows)
+    }
+
     // Stop an adaptive packet at the anchor that enters a closed slot.
     // The next logit row must be projected from its typed candidate set.
     pub(in crate::model::cohere) fn before_reference(&self, bytes: &[u8], draft: &[u32]) -> usize {
@@ -209,6 +233,104 @@ impl RustGrammar {
                 row.full = true;
             }
         }
+    }
+}
+
+pub(in crate::model::cohere) struct ReferencePlan<'a>(Vec<Option<&'a Choices>>);
+
+impl ReferencePlan<'_> {
+    pub(in crate::model::cohere) fn proposals(&self) -> usize {
+        self.0.len() - 1
+    }
+
+    pub(in crate::model::cohere) fn active(&self, start: usize, count: usize) -> bool {
+        self.0[start..start + count].iter().any(Option::is_some)
+    }
+
+    // Flatten ragged (position, token) pairs into a single routed matvec.
+    // Each pair reads one hidden vector and exactly one vocabulary row.
+    pub(in crate::model::cohere) fn project(
+        &self,
+        model: &NorthMiniCode,
+        hidden: Tensor<2>,
+        start: usize,
+        count: usize,
+        stats: &mut ProjectionStats,
+    ) -> Result<(Vec<u32>, Vec<Option<usize>>, Option<Tensor<3>>)> {
+        let device = hidden.device();
+        let [width, h] = hidden.dims();
+        let mut winners = vec![0; width];
+        let mut dense = vec![];
+        let mut map = vec![None; width];
+        let mut positions = vec![];
+        let mut ids = vec![];
+        let mut spans = vec![];
+        for (i, choice) in self.0[start..start + count].iter().enumerate() {
+            if let Some(r) = choice {
+                ensure!(!r.full, "dense control requires scalar references");
+                ensure!(
+                    (*r.legal.last().unwrap() as usize) < model.vocab,
+                    "token outside vocabulary"
+                );
+                let begin = ids.len();
+                ids.extend_from_slice(&r.legal);
+                positions.extend(std::iter::repeat_n(i as u32, r.legal.len()));
+                spans.push((i, begin..ids.len()));
+                stats.excluded += r.all.len() - r.legal.len();
+            } else {
+                map[i] = Some(dense.len());
+                dense.push(i as u32);
+            }
+        }
+        stats.multi += usize::from(spans.len() > 1);
+        stats.mixed += usize::from(!dense.is_empty());
+        stats.positions += spans.len();
+        stats.rows += ids.len();
+        let head = model
+            .lm_head
+            .weight
+            .as_ref()
+            .context("missing target head")?;
+        let scores = if dense.is_empty() {
+            None
+        } else {
+            let x = hidden
+                .clone()
+                .select(0, tokens(&dense, &device)?.reshape([dense.len()]));
+            Some((head.matmul(x, 0) * model.logit_scale).reshape([1, dense.len(), model.vocab]))
+        };
+        let picks = scores.as_ref().map(|x| x.clone().argmax(2));
+        let rows = tokens(&ids, &device)?;
+        let logits = if spans.len() == 1 {
+            let i = spans[0].0;
+            head.vocabulary_rows(hidden.slice([i..i + 1, 0..h]), rows)
+        } else {
+            let x = hidden.select(0, tokens(&positions, &device)?.reshape([ids.len()]));
+            head.vocabulary_rows(x, rows.reshape([ids.len(), 1]))
+        };
+        let values = (logits * model.logit_scale)
+            .try_to_data()?
+            .try_to_vec::<f32>()?;
+        ensure!(
+            values.iter().all(|v| v.is_finite()),
+            "invalid reference logit"
+        );
+        for (i, span) in spans {
+            let mut best = span.start;
+            for j in span {
+                if values[j] > values[best] {
+                    best = j;
+                }
+            }
+            winners[i] = ids[best];
+        }
+        if let Some(picks) = picks {
+            let picks = picks.try_to_data()?.convert::<i32>().try_to_vec::<i32>()?;
+            for (i, id) in dense.into_iter().zip(picks) {
+                winners[i as usize] = id as u32;
+            }
+        }
+        Ok((winners, map, scores))
     }
 }
 
@@ -306,6 +428,14 @@ mod tests {
                 .contains(&(b';' as u32))
         );
         assert_eq!(g.before_reference(b"fn f(){let b:bool=", &[32, 130, 58]), 1);
+        let plan = g.plan(b"fn f(){let b:bool=", &[32, 130, 58, 58, 129, 32]);
+        assert_eq!(plan.proposals(), 4);
+        assert!(!plan.active(0, 2));
+        assert!(plan.active(2, 3));
+        assert_eq!(plan.0[4].unwrap().legal, [70, 128]);
+        let plan = g.plan(b"fn f(){let b:bool=crate::", &[128, 32]);
+        assert_eq!(plan.proposals(), 2);
+        assert!(!plan.active(1, 2));
         for text in [
             "fn f(){let b:bool=crate::FOO;",
             "fn f(){let x=crate",

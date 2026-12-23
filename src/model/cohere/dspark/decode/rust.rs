@@ -3,7 +3,8 @@ use super::*;
 use crate::model::cohere::schema::{ProjectionStats, RustCursor, RustGrammar, RustOutput};
 
 pub struct RustSession<'a, 'm> {
-    reference_graph: Option<(BackendGraph<Dispatch>, Tensor<2>)>,
+    reference_graphs: [Option<(BackendGraph<Dispatch>, Tensor<2>)>; 4],
+    batch_references: bool,
     pub projection: ProjectionStats,
     inner: Session<'a, 'm>,
     grammar: &'a RustGrammar,
@@ -12,6 +13,39 @@ pub struct RustSession<'a, 'm> {
     shortened: usize,
     pub semantic_batches: usize,
     pub semantic_checks: usize,
+}
+
+// Rust sessions reserve the whole target cache up front. The draft
+// output, offsets, position and context buffers stay bound for all replays.
+fn reference_hidden(
+    s: &Session<'_, '_>,
+    block: &Tensor<2, Int>,
+    width: usize,
+    slot: &mut Option<(BackendGraph<Dispatch>, Tensor<2>)>,
+) -> Result<Tensor<2>> {
+    let target = s.batched.as_ref().unwrap();
+    if slot.is_none() {
+        // Keep the full output head out of this graph. The
+        // same hidden output feeds every closed reference.
+        let step = || {
+            let (x, taps) = s.model.target_forward(
+                target,
+                Session::verifier_inputs(&s.token, &s.offsets, s.model.draft_length, block, width),
+                &mut s.target.clone(),
+            );
+            let _ = s.context.write(s.model, taps, s.position.clone());
+            crate::model::cohere::prefill::input_norm(x, &target.final_norm).reshape([width, H])
+        };
+        let _ = step().try_to_data()?;
+        *slot = Some(capture_step(&s.model.device, step)?);
+    }
+    let (graph, hidden) = slot.as_ref().unwrap();
+    // Safety: the session owns stable input, target KV and
+    // context buffers. Projection reads back before next replay.
+    unsafe {
+        Dispatch::graph_replay(s.model.device.as_dispatch(), graph)?;
+    }
+    Ok(hidden.clone())
 }
 
 fn select(
@@ -71,7 +105,8 @@ impl<'a, 'm> RustSession<'a, 'm> {
             false,
         );
         Ok(Self {
-            reference_graph: None,
+            reference_graphs: [const { None }; 4],
+            batch_references: true,
             projection: ProjectionStats::default(),
             inner,
             grammar,
@@ -81,6 +116,13 @@ impl<'a, 'm> RustSession<'a, 'm> {
             semantic_batches: 0,
             semantic_checks: 0,
         })
+    }
+
+    /// Keep drafting across typed constant references (default). Disable
+    /// to force scalar target replay for each closed position.
+    pub fn with_batched_references(mut self, enabled: bool) -> Self {
+        self.batch_references = enabled;
+        self
     }
 
     /// Check adaptive proposals before choosing verifier widths. This can
@@ -150,29 +192,12 @@ impl<'a, 'm> RustSession<'a, 'm> {
         self.shortened = 0;
         self.projection = ProjectionStats::default();
         while stats.tokens.len() < limit {
-            if let Some(choices) = self.grammar.choices(&bytes) {
+            if (!self.batch_references || !draft)
+                && let Some(choices) = self.grammar.choices(&bytes)
+            {
                 s.refresh(anchor, s.target.position);
+                let hidden = reference_hidden(s, &s.token, 1, &mut self.reference_graphs[0])?;
                 let target = s.batched.as_ref().unwrap();
-                if self.reference_graph.is_none() {
-                    // Keep the full output head out of this graph. The
-                    // same hidden output feeds every closed reference.
-                    let step = || {
-                        let (x, taps) =
-                            s.model
-                                .target_forward(target, s.token.clone(), &mut s.target.clone());
-                        let _ = s.context.write(s.model, taps, s.position.clone());
-                        crate::model::cohere::prefill::input_norm(x, &target.final_norm)
-                            .reshape([1, H])
-                    };
-                    let _ = step().try_to_data()?;
-                    self.reference_graph = Some(capture_step(&s.model.device, step)?);
-                }
-                let (graph, hidden) = self.reference_graph.as_ref().unwrap();
-                // Safety: the session owns stable input, target KV and
-                // context buffers. Projection reads back before next replay.
-                unsafe {
-                    Dispatch::graph_replay(s.model.device.as_dispatch(), graph)?;
-                }
                 let id = choices.project(target, hidden.clone(), &mut self.projection)?;
                 let id = self
                     .grammar
@@ -214,10 +239,20 @@ impl<'a, 'm> RustSession<'a, 'm> {
                 } else {
                     None
                 };
+                let plan = packet
+                    .as_ref()
+                    .filter(|_| self.batch_references && self.grammar.has_references())
+                    .map(|p| {
+                        let n = s.model.draft_length.min(limit - stats.tokens.len());
+                        self.grammar.plan(&bytes, &p[1..=n])
+                    });
                 let mut checked = Vec::new();
                 let screened = packet.as_deref().map(|p| {
                     let n = s.model.draft_length.min(limit - stats.tokens.len());
-                    let mut valid = self.grammar.before_reference(&bytes, &p[1..=n]);
+                    let mut valid = plan.as_ref().map_or_else(
+                        || self.grammar.before_reference(&bytes, &p[1..=n]),
+                        |p| p.proposals(),
+                    );
                     if self.screen && s.policy.is_some() {
                         checked = self.grammar.screen(&bytes, &p[1..=valid]);
                         valid = checked.len();
@@ -232,6 +267,35 @@ impl<'a, 'm> RustSession<'a, 'm> {
                     &mut stats,
                     limit,
                     screened,
+                    |s, start, width, count| {
+                        let Some(plan) = plan.as_ref().filter(|p| p.active(start, count)) else {
+                            return Ok(None);
+                        };
+                        let id = if width == 1 {
+                            packet.as_ref().unwrap()[start]
+                        } else {
+                            start as u32
+                        };
+                        s.refresh(id, s.target.position);
+                        let hidden = reference_hidden(
+                            s,
+                            &block,
+                            width,
+                            &mut self.reference_graphs[width.ilog2() as usize],
+                        )?;
+                        let (ids, map, scores) = plan.project(
+                            s.batched.as_ref().unwrap(),
+                            hidden,
+                            start,
+                            count,
+                            &mut self.projection,
+                        )?;
+                        Ok(Some(Verified {
+                            ids,
+                            scores,
+                            dense_rows: Some(map),
+                        }))
+                    },
                     |id, row, scores| {
                         // All preceding proposals matched. Reuse their lexical
                         // checks, but never reuse one after a target mismatch.

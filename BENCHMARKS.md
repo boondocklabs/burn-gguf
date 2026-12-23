@@ -920,3 +920,44 @@ NORTH_RUNS=15 cargo test --release --locked --features north-rust --lib constant
 NORTH_SEMANTICS=cuda NORTH_RUNS=5 NORTH_RUST_PROMPT="$(cat src/model/cohere/schema/graph/rust/constants.txt)" \
   cargo test --release --locked --features north-rust --lib long_rust_program -- --ignored --nocapture
 ```
+
+### Batched verification across typed Rust references
+
+The same `constant_projection` command now rotates three modes in each
+round. On ryzen.local (RTX 4090, North Q4_K_M, FP8 prefill, adaptive
+DSpark, CUDA semantics), one warmup per mode preceded 15 measured rounds.
+All modes emitted the same 100 tokens from the 252-token adversarial
+prompt. The dense control rejected PORT and ENABLED on type. The generated
+file passed Rust 2024 metadata compilation.
+
+| Mode | Median incl. prefill | tok/s | Target replays | Typed positions | Typed vocabulary rows |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 0 · scalar dense then filter | 914.39 ms | 109.36 | 35 | 14 | 3,670,016 |
+| 1 · scalar indexed | 914.08 ms | 109.40 | 35 | 14 | 61 |
+| 2 · batched indexed | 894.01 ms | 111.86 | 28 | 16 | 67 |
+
+Batched verification lowered median latency 2.19% relative to scalar
+indexed verification and won all 15 comparisons. Counts include typed
+positions scored speculatively, even if the decoder discarded them.
+Four verifier calls combined open and typed positions. Five contained
+multiple typed positions. Calls can belong to both groups. Verification
+widths 1/2/4/8 ran 4/6/12/6 times, compared with 16/1/12/6 in scalar mode.
+
+A separate Nsight Systems trace measured one warm generation per mode.
+With the same model environment, set BIN to the release library test binary.
+
+```sh
+TMPDIR="$PWD" NORTH_RUNS=1 nsys profile --trace=cuda --sample=none \
+  --cpuctxsw=none --cuda-graph-trace=node --export=sqlite -o refsBatch \
+  "$BIN" constant_projection --ignored --nocapture
+```
+
+Filter CUDA activities by the logged round 1 epoch and duration, subtracting
+`TARGET_INFO_SESSION_START_TIME.utcEpochNs` from the epoch for trace time.
+Scalar indexed to batched indexed gave 24,288 to 21,851 kernel invocations
+and 267.42 to 251.43 ms summed kernel duration. Routed gate/up and down
+kernels together fell from 102.45 to 97.27 ms. Draft graph launches grew
+from 17 to 24, leaving total graph launches at 52. Gaps longer than 1 ms
+between kernels summed to 642 ms in the batched trace. Investigate host
+work and synchronization before attributing those gaps to specific code.
+These trace times are separate from the unprofiled medians.

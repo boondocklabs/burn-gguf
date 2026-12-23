@@ -152,6 +152,14 @@ mod rust;
 pub use rust::RustSession;
 
 type Prediction = (Tensor<2, Int>, Option<Tensor<3>>);
+// Mixed verification packs only open positions into the dense score
+// tensor. A closed position has no dense fallback.
+struct Verified {
+    ids: Vec<u32>,
+    scores: Option<Tensor<3>>,
+    dense_rows: Option<Vec<Option<usize>>>,
+}
+
 struct Replay {
     graph: BackendGraph<Dispatch>,
     output: Prediction,
@@ -319,6 +327,24 @@ impl<'a, 'm> Session<'a, 'm> {
         }
     }
 
+    fn verifier_inputs(
+        token: &Tensor<2, Int>,
+        offsets: &Tensor<1, Int>,
+        length: usize,
+        block: &Tensor<2, Int>,
+        width: usize,
+    ) -> Tensor<2, Int> {
+        if width == 1 {
+            token.clone()
+        } else {
+            // Recapture can split a batch at any row. Clamp padding
+            // indices to the final proposal and discard them below.
+            let indices = (offsets.clone().slice([0..width]) + token.clone().reshape([1]))
+                .clamp_max(length as i32);
+            block.clone().select(1, indices)
+        }
+    }
+
     fn predict(
         &mut self,
         block: &Tensor<2, Int>,
@@ -334,16 +360,13 @@ impl<'a, 'm> Session<'a, 'm> {
         self.refresh(if width > 1 { offset as u32 } else { id }, pos);
         let target = self.batched.as_ref().unwrap_or(self.model.target);
         let step = |cache: &mut NorthCache| {
-            let ids = if width == 1 {
-                self.token.clone()
-            } else {
-                // Recapture can split a batch at any row. Clamp padding
-                // indices to the final proposal and discard them below.
-                let indices = (self.offsets.clone().slice([0..width])
-                    + self.token.clone().reshape([1]))
-                .clamp_max(self.model.draft_length as i32);
-                block.clone().select(1, indices)
-            };
+            let ids = Self::verifier_inputs(
+                &self.token,
+                &self.offsets,
+                self.model.draft_length,
+                block,
+                width,
+            );
             let (x, taps) = self.model.target_forward(target, ids, cache);
             let _ = self.context.write(self.model, taps, self.position.clone());
             let logits = target.logits(x);
@@ -377,9 +400,15 @@ impl<'a, 'm> Session<'a, 'm> {
         limit: usize,
         stop: &[u32],
     ) -> Result<bool> {
-        self.verify_with(block, anchor, stats, limit, None, |id, _, _| {
-            Ok((!stop.contains(&id)).then_some(id))
-        })
+        self.verify_with(
+            block,
+            anchor,
+            stats,
+            limit,
+            None,
+            |_, _, _, _| Ok(None),
+            |id, _, _| Ok((!stop.contains(&id)).then_some(id)),
+        )
     }
 
     fn verify_with(
@@ -389,6 +418,7 @@ impl<'a, 'm> Session<'a, 'm> {
         stats: &mut Generation,
         limit: usize,
         screened: Option<(&[u32], usize)>,
+        mut project: impl FnMut(&mut Self, usize, usize, usize) -> Result<Option<Verified>>,
         mut select: impl FnMut(u32, usize, Option<&Tensor<3>>) -> Result<Option<u32>>,
     ) -> Result<bool> {
         let n = self.model.draft_length.min(limit - stats.tokens.len());
@@ -429,8 +459,22 @@ impl<'a, 'm> Session<'a, 'm> {
             } else {
                 self.width()
             };
-            let (picks, scores) = self.predict(block, *anchor, i, width, false)?;
-            let ids = token_ids(picks)?;
+            let count = width.min(n + 1 - i).min(limit - stats.tokens.len());
+            let Verified {
+                ids,
+                scores,
+                dense_rows,
+            } = match project(self, i, width, count)? {
+                Some(batch) => batch,
+                None => {
+                    let (picks, scores) = self.predict(block, *anchor, i, width, false)?;
+                    Verified {
+                        ids: token_ids(picks)?,
+                        scores,
+                        dense_rows: None,
+                    }
+                }
+            };
             stats.verifier_replays += usize::from(self.graphs);
             stats.verification_counts[width.ilog2() as usize] += 1;
             let (predictions, extra) = ids.split_at(width);
@@ -445,9 +489,21 @@ impl<'a, 'm> Session<'a, 'm> {
                 1
             };
             let before = stats.tokens.len();
-            let action = commit(stats, draft, i, &predictions[..count], limit, |row, id| {
-                select(id, row, scores.as_ref())
-            })?;
+            let action =
+                commit(
+                    stats,
+                    draft,
+                    i,
+                    &predictions[..count],
+                    limit,
+                    |row, id| match &dense_rows {
+                        None => select(id, row, scores.as_ref()),
+                        Some(map) => match map[row] {
+                            Some(j) => select(id, j, scores.as_ref()),
+                            None => select(id, row, None),
+                        },
+                    },
+                )?;
             let committed = stats.tokens.len() - before;
             if let Some(policy) = self.policy.as_mut() {
                 policy.observe(i, draft, &stats.tokens[before..]);
