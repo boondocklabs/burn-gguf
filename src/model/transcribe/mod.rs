@@ -2,7 +2,7 @@
 #[cfg(all(feature = "online", target_arch = "wasm32"))]
 mod online;
 #[cfg(all(feature = "online", target_arch = "wasm32"))]
-pub use online::{Adapter, Update};
+pub use online::{Adapter, AdapterConfig, Update};
 #[cfg(any(test, all(feature = "online", target_arch = "wasm32")))]
 mod adapter_policy;
 mod alignment;

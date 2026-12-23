@@ -102,11 +102,16 @@ impl Encoder {
         let tables = rope_tables(state.position, rows, 96, 10000., &hidden.device());
         let layers = self.draft_layers.as_ref().unwrap_or(&self.layers);
         #[cfg(all(feature = "online", target_arch = "wasm32"))]
-        let layers = state.adapter.as_ref().map_or(layers, |a| &a.blocks);
+        let adapted = state
+            .adapter
+            .as_ref()
+            .filter(|a| a.config.encoder_rate > 0.);
+        #[cfg(all(feature = "online", target_arch = "wasm32"))]
+        let layers = adapted.map_or(layers, |a| &a.blocks);
         let mut normalized = layers[0].first.0.apply(hidden.clone());
         for (i, h) in state.layers.iter_mut().enumerate() {
             #[cfg(all(feature = "online", target_arch = "wasm32"))]
-            if state.adapter.is_some() && state.position + rows <= super::adapter_policy::MAX_ROWS {
+            if adapted.is_some() && state.position + rows <= super::adapter_policy::MAX_ROWS {
                 state.tape[i].push(hidden.clone());
             }
             let next = layers.get(i + 1).map_or(&self.norm, |l| &l.first.0);

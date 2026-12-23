@@ -4,8 +4,26 @@ use anyhow::{Context, Result};
 use burn::tensor::{Device, Gradients, Tensor, TensorData};
 
 const RANK: usize = 8;
+/// Set encoder_rate to zero to adapt just the vocabulary projection.
+#[derive(Clone, Copy)]
+pub struct AdapterConfig {
+    pub encoder_rate: f32,
+    pub head_rate: f32,
+    /// Weight of KL(frozen || online) summed over frames per target token.
+    pub frozen_kl: f32,
+}
+impl Default for AdapterConfig {
+    fn default() -> Self {
+        Self {
+            encoder_rate: 0.002,
+            head_rate: 0.04,
+            frozen_kl: 0.,
+        }
+    }
+}
 #[derive(Clone)]
 pub struct Adapter {
+    pub(super) config: AdapterConfig,
     pub(super) blocks: Vec<Block>,
     pub(super) head: Rank,
     pub(super) steps: usize,
@@ -14,6 +32,7 @@ pub struct Adapter {
 pub struct Update {
     pub(super) step: usize,
     pub(super) loss: f32,
+    pub(super) penalty: f32,
     pub(super) rows: usize,
     pub(super) ms: f64,
     pub(super) active_blocks: usize,

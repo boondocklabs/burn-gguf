@@ -25,6 +25,7 @@ impl Encoder {
             }
         }
         Ok(Adapter {
+            config: Default::default(),
             blocks,
             head: Rank::new(768, 16384, device, &mut seed),
             steps: 0,
@@ -104,7 +105,7 @@ impl Adapter {
                 energies.push(p.rank().as_mut().unwrap().update(
                     t.rank().as_ref().unwrap(),
                     &mut grads,
-                    0.002,
+                    self.config.encoder_rate,
                 )?);
             }
             // Fence each temporary dense block before unpacking the next.

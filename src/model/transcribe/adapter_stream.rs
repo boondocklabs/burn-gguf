@@ -1,4 +1,4 @@
-use super::super::{Adapter, Update, adapter_policy::feasible};
+use super::super::{Adapter, AdapterConfig, Update, adapter_policy::feasible};
 use super::*;
 use burn::tensor::{Int, activation, module};
 impl TranscribeNano {
@@ -12,11 +12,27 @@ impl TranscribeNano {
             )
     }
     pub fn new_adapter(&self) -> Result<Adapter> {
+        self.configured_adapter(AdapterConfig::default())
+    }
+
+    pub fn configured_adapter(&self, config: AdapterConfig) -> Result<Adapter> {
+        ensure!(
+            config.head_rate > 0.
+                && [config.head_rate, config.encoder_rate, config.frozen_kl]
+                    .iter()
+                    .all(|x| x.is_finite() && *x >= 0.),
+            "invalid adaptation config"
+        );
         ensure!(
             self.supports_online(),
             "online adaptation requires a timed dual WebGPU model"
         );
-        self.encoder.adapter(&self.device)
+        let mut a = self.encoder.adapter(&self.device)?;
+        a.config = config;
+        if config.encoder_rate == 0. {
+            a.blocks.clear();
+        }
+        Ok(a)
     }
 }
 impl<M: std::ops::Deref<Target = TranscribeNano>> Stream<M> {
@@ -39,6 +55,15 @@ impl<M: std::ops::Deref<Target = TranscribeNano>> Stream<M> {
         targets: &[u32],
         samples: usize,
     ) -> Result<Option<(Adapter, Update)>> {
+        self.adapt_with_reference(targets, samples, None).await
+    }
+
+    pub async fn adapt_with_reference(
+        &self,
+        targets: &[u32],
+        samples: usize,
+        frozen: Option<&Self>,
+    ) -> Result<Option<(Adapter, Update)>> {
         let start = web_time::Instant::now();
         let Some(mut adapter) = self.encoder.adapter.clone() else {
             return Ok(None);
@@ -52,9 +77,13 @@ impl<M: std::ops::Deref<Target = TranscribeNano>> Stream<M> {
             return Ok(None);
         }
         let h = self.model.draft.as_ref().unwrap();
-        let hidden = Tensor::cat(self.hidden.clone(), 0)
-            .autodiff()
-            .require_grad();
+        let hidden = Tensor::cat(self.hidden.clone(), 0).autodiff();
+        let train_encoder = adapter.config.encoder_rate > 0.;
+        let hidden = if train_encoder {
+            hidden.require_grad()
+        } else {
+            hidden
+        };
         let x = (hidden.clone() - h.mean.clone().autodiff()) / h.std.clone().autodiff();
         let x = if h.config.int8 {
             round_int8(x.clone().inner()).autodiff() + (x.clone() - x.detach())
@@ -75,8 +104,9 @@ impl<M: std::ops::Deref<Target = TranscribeNano>> Stream<M> {
         );
         let len =
             |v: usize| Tensor::<1, Int>::from_data(TensorData::new(vec![v as i32], [1]), &dev);
+        let logp = activation::log_softmax(logits, 1);
         let loss = module::ctc_loss(
-            activation::log_softmax(logits, 1).reshape([rows, 1, 16384]),
+            logp.clone().reshape([rows, 1, 16384]),
             labels,
             len(rows),
             len(n),
@@ -89,31 +119,62 @@ impl<M: std::ops::Deref<Target = TranscribeNano>> Stream<M> {
             .await?
             .try_into_vec_as::<f32>()?[0];
         ensure!(value.is_finite(), "nonfinite CTC loss");
-        let mut grads = loss.backward();
-        let grad = hidden
-            .grad_remove(&mut grads)
-            .context("missing CTC gradient")?;
+        let (objective, penalty) = if adapter.config.frozen_kl > 0. {
+            let base = frozen.context("regularization needs the frozen stream")?;
+            ensure!(
+                base.encoder.adapter.is_none()
+                    && base.frames == self.frames
+                    && base.chunk_samples == self.chunk_samples
+                    && std::ptr::eq(&*base.model, &*self.model),
+                "expected the matching frozen draft"
+            );
+            let z = (Tensor::cat(base.hidden.clone(), 0) - h.mean.clone()) / h.std.clone();
+            let z = if h.config.int8 { round_int8(z) } else { z };
+            let logq = activation::log_softmax(z.matmul(h.weight.clone()) + h.bias.clone(), 1);
+            let kl = (logq.clone().exp().autodiff() * (logq.autodiff() - logp)).sum()
+                * (adapter.config.frozen_kl / n as f32);
+            let scalar = kl
+                .clone()
+                .inner()
+                .into_data_async()
+                .await?
+                .try_into_vec_as::<f32>()?[0];
+            ensure!(scalar.is_finite(), "nonfinite KL");
+            (loss + kl, scalar)
+        } else {
+            (loss, 0.)
+        };
+        let mut grads = objective.backward();
         let energy = adapter
             .head
-            .update(&rank, &mut grads, 0.04)?
+            .update(&rank, &mut grads, adapter.config.head_rate)?
             .into_data_async()
             .await?
             .try_into_vec_as::<f32>()?[0];
         ensure!(energy.is_finite() && energy > 0., "invalid CTC gradients");
         let chunk = self.chunk_samples / 1280;
-        let active_blocks = adapter
-            .backward(
-                &self.encoder.tape,
-                grad,
-                chunk,
-                chunk * (h.config.attention_chunks - 1),
-            )
-            .await?;
-        ensure!(active_blocks == 12, "incomplete LoRA gradient chain");
+        let active_blocks = if train_encoder {
+            let grad = hidden
+                .grad_remove(&mut grads)
+                .context("missing CTC gradient")?;
+            let active_blocks = adapter
+                .backward(
+                    &self.encoder.tape,
+                    grad,
+                    chunk,
+                    chunk * (h.config.attention_chunks - 1),
+                )
+                .await?;
+            ensure!(active_blocks == 12, "incomplete LoRA gradient chain");
+            active_blocks
+        } else {
+            0
+        };
         adapter.steps += 1;
         let update = Update {
             step: adapter.steps,
             loss: value,
+            penalty,
             rows,
             ms: start.elapsed().as_secs_f64() * 1000.,
             active_blocks,
