@@ -111,7 +111,9 @@ fn pack_activation_group(values: Vector<f32, Const<4>>, packed: &mut Tensor<u32>
     for bit in 0u32..comptime!(ACTIVATION_PACK_LANES.ilog2()) {
         sum += plane_shuffle_xor(sum, 1u32 << bit);
     }
-    packed[code_base + lane * 2] = word;
+    // One MMA lane reads the corresponding words from both 16-code
+    // halves of both groups. Keep those four words in one aligned vector.
+    packed[code_base + (lane % 4) * 4 + (lane / 4) * 2] = word;
     if lane == 0 {
         packed[metadata] = u32::reinterpret(select(finite, scale, f32::NAN));
         // Each sum is bounded by 32 * 127 and exactly representable.
@@ -210,17 +212,16 @@ fn activation_pair(
     let mut c = 0u32;
     let mut d = 0u32;
     if comptime!(padded) || active {
-        let vectors = input.as_vectorized().with_vector_size::<Const<2>>();
-        let mut offset = (start / 2 + pair) * (ACTIVATION_PAIR_WORDS / 2) + quartet;
+        let vectors = input.as_vectorized().with_vector_size::<Const<4>>();
+        let mut offset = (start / 2 + pair) * (ACTIVATION_PAIR_WORDS / 4) + quartet;
         if comptime!(stage_input) {
-            offset += start / ACTIVATION_GROUPS_PER_BLOCK * (ACTIVATION_STAGE_PAD_WORDS / 2);
+            offset += start / ACTIVATION_GROUPS_PER_BLOCK * (ACTIVATION_STAGE_PAD_WORDS / 4);
         }
-        let lo = vectors[offset];
-        let hi = vectors[offset + 4];
-        a = lo.extract(0usize);
-        b = hi.extract(0usize);
-        c = lo.extract(1usize);
-        d = hi.extract(1usize);
+        let codes = vectors[offset];
+        a = codes.extract(0usize);
+        b = codes.extract(2usize);
+        c = codes.extract(1usize);
+        d = codes.extract(3usize);
     }
     (a, b, c, d)
 }

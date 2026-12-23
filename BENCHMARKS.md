@@ -339,6 +339,39 @@ profiles now live with the Rust adapter in the Infer workspace.
 
 ## Qwen4-35B-A3B on RTX 4090
 
+### Aligned INT8 activation loads at 1K
+
+The [INT8 packer](src/kernel/int8_matmul.rs) places each MMA lane's four
+activation words together. One aligned 128-bit load replaces two 64-bit
+loads. The code order changes only in the temporary activation buffer.
+
+On `ryzen.local`, the warm prefill median improved **0.76%** in the first
+comparison and **0.66%** with the order reversed. Both builds used the
+[same fixture](#optimized-1k-run), F16 KV, FP8 dense projections, INT8
+experts, two 512-token chunks and CUDA graph decode. Each process ran
+one first-use trial followed by five or nine timed warm trials.
+
+| Run order | Build | First prefill ms | Warm prefill tok/s | Warm decode tok/s |
+| --- | --- | ---: | ---: | ---: |
+| A then B, 5 warm | A · `d10eec2` | 1,127 | 6,355.10 | 149.76 |
+| | B · aligned | 1,133 | 6,403.16 | 149.90 |
+| B then A, 9 warm | B · aligned | 1,114 | 6,620.51 | 148.65 |
+| | A · `d10eec2` | 1,145 | 6,576.92 | 148.71 |
+
+Between-run variation exceeded the gain. Pooling all 14 warm trials per
+build gives 6,522.66 → 6,534.75 prefill tok/s and 148.75 → 148.76 decode
+tok/s. The aligned result reaches 89.3% of the [earlier llama.cpp
+measurement](#llamacpp-comparison-at-1k), which used a different trial policy.
+
+In separate Nsight Systems traces of the second prompt, 80 gate/up
+calls fell from 31.91 to 30.41 ms and 80 down calls from 16.73 to
+16.32 ms. Total expert projection time fell **3.9%**, from 48.64 to
+46.73 ms. FP8 projections stayed near 37.8 ms.
+
+All 104 logit vectors were byte-identical to `d10eec2`. Graph and eager
+decode agreed exactly at 1K and over 16 steps crossing the sparse
+attention transition.
+
 ### Vectorized DeltaNet and batched mixing at 1K
 
 On `ryzen.local`, warm prefill improved **9.0%** over a back-to-back
