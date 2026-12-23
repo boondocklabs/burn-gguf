@@ -77,25 +77,7 @@ pub(super) fn generate_rust(
     #[cfg(feature = "cuda")]
     let mut reused = None;
     for task in ["min", "max"] {
-        let text = format!(
-            "Write only Rust source for pub const fn choose(a: i32, b: i32) -> i32. \
-             Return the {task}imum of a and b using if and else."
-        );
-        let prompt = template.render(
-            &[ChatMessage {
-                assistant: false,
-                reasoning: String::new(),
-                text,
-            }],
-            "",
-            GenerationOptions {
-                thinking: Some(false),
-                ..Default::default()
-            },
-        )?;
-        let prompt = tokenizer
-            .encode(prompt, false)
-            .map_err(anyhow::Error::msg)?;
+        let prompt = rust_prompt(&template, tokenizer, task)?;
         let mut sampler = Sampler::new(
             crate::sampling::Options {
                 temperature: 0.,
@@ -256,6 +238,73 @@ fn benchmark_dag(
         dag.max_tokens(),
         dag.max_choices(),
         reference.len()
+    );
+    Ok(())
+}
+
+fn rust_prompt(
+    template: &ChatTemplate,
+    tokenizer: &Tokenizer,
+    task: &str,
+) -> Result<tokenizers::Encoding> {
+    let text = format!(
+        "Write only Rust source for pub const fn choose(a: i32, b: i32) -> i32. \
+             Return the {task}imum of a and b using if and else."
+    );
+    let prompt = template.render(
+        &[ChatMessage {
+            assistant: false,
+            reasoning: String::new(),
+            text,
+        }],
+        "",
+        GenerationOptions {
+            thinking: Some(false),
+            ..Default::default()
+        },
+    )?;
+    let prompt = tokenizer
+        .encode(prompt, false)
+        .map_err(anyhow::Error::msg)?;
+    Ok(prompt)
+}
+
+/// Isolate one graph session for Nsight. Exclude loading, capture and the
+/// first request from latency samples. Never time with tracing enabled.
+#[cfg(feature = "cuda")]
+#[test]
+#[ignore = "requires North weights and CUDA"]
+fn profile_dag() -> Result<()> {
+    let device = Device::cuda(0);
+    let loader = GgufLoader::open(&std::env::var("NORTH_GGUF")?)?;
+    let tokenizer =
+        Tokenizer::from_file(std::env::var("NORTH_TOKENIZER")?).map_err(anyhow::Error::msg)?;
+    let mut cfg = NorthConfig::from_gguf(&loader)?;
+    cfg.execution.tensor_cores = crate::model::cohere::NorthTensorCores::Fp8Prefill;
+    let mut model = NorthMiniCode::new(cfg, &device);
+    model.load_gguf(&loader, &device)?;
+    let prompt = rust_prompt(&ChatTemplate::from_gguf(&loader)?, &tokenizer, "min")?;
+    let schema =
+        NorthSchema::compile_pest(include_str!("choose.pest"), "file", &tokenizer, &device)?;
+    let dag = SyntaxDag::from_schema(&schema)?;
+    let mut gpu = DagSession::new(&model, &dag, 512)?;
+    let ids = gpu.generate(prompt.get_ids(), 96)?;
+    let runs = std::env::var("NORTH_RUNS")
+        .unwrap_or_else(|_| "15".into())
+        .parse::<usize>()?;
+    ensure!(runs > 0, "need a measured run");
+    let mut samples = vec![];
+    for _ in 0..runs {
+        let start = Instant::now();
+        let output = gpu.generate(prompt.get_ids(), 96)?;
+        samples.push(start.elapsed());
+        assert_eq!(output, ids);
+    }
+    samples.sort();
+    println!(
+        "prompt={} ids={ids:?} median={:?} samples={samples:?}",
+        prompt.len(),
+        samples[runs / 2]
     );
     Ok(())
 }

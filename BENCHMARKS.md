@@ -545,3 +545,71 @@ first helped at four tokens among the tested lengths. At 51 it reduced
 end-to-end latency by 74.6% (3.94× speedup over split replay). Combining
 graphs alone made little difference. The extra history checks on short
 runs cost about 0.6–0.7 ms on min/max compared with split replay.
+
+### Nsight profile of North DAG decode
+
+North Mini Code Q4_K_M, RTX 4090 on ryzen.local, FP8 prompt prefill.
+The focused `profile_dag` test renders the same 152-token minimum prompt
+as the DAG comparison. It loads the model once, warms the session and
+checks every subsequent 30-token response against the first. In separate
+untraced 15-request runs the median fell from **124.82 to 122.27 ms**
+(2.0%). The before and after token IDs matched.
+
+Nsight Systems 2025.5.2 traced CUDA graph nodes with one warmup and one
+repeat per build. Both traces contained 35,600 graph kernel invocations.
+Summed durations fell from 205.39 to 198.68 ms across both requests.
+These sums exclude eager prompt prefill and host gaps. Kernel timings
+under tracing should be compared separately from request latency.
+
+| Kernel | Calls | Before, µs/launch | After, µs/launch | Registers/thread |
+|---|---:|---:|---:|---:|
+| Single-row RMS normalization | 3,000 | 6.98 | 5.33 | 184 → 48 |
+| Top 8 of 128 experts | 2,880 | 3.67 | 3.34 | 33 → 39 |
+| Routed Q4_K gate/up | 2,880 | 17.07 | 17.03 | 34 → 48 |
+
+The separate seven-sample projection benchmark also passed token
+parity and Rust compile-time checks. The production DAG medians were
+121.76 ms for minimum, 121.90 ms for maximum and 50.63 ms for the
+51-token forced span. The corresponding pre-tuning results above
+were 124.53, 124.64 and 50.90 ms.
+
+The original RMS kernel used one active warp for one row. The decode
+specialization uses four warps, coalesces scalar loads and stores and
+transposes the 128 partial sums in shared memory to preserve the FP32
+reduction order. Nsight Compute recorded 2.36% achieved occupancy
+before and 8.07% after on individual launches. Each launch contains
+just one block, so occupancy remains low. The router now uses the unrolled top-eight path for
+single-token CUDA inference as well as small batches.
+
+Gate/up accounted for 23.9% of baseline graph kernel time. Nsight
+Compute 2025.4.1 measured 78.04% of peak DRAM throughput and 88.80%
+achieved occupancy on one baseline launch. Sharing activations between
+gate and up in one warp increased mean time to 17.76 µs, so the two-warp
+implementation remains. Using aligned 16-byte Q4_K header loads on
+both warps measured 16.76 and 17.03 µs in separate traces. The small
+difference from baseline is within run-to-run variation.
+
+To reproduce, set `NORTH_GGUF` and `NORTH_TOKENIZER` as above. Use the
+test executable printed by Cargo for `BIN`. The Nsight Compute command
+requires GPU counter access. Run it from a directory where the profiler
+can write its temporary files.
+
+```sh
+cargo test --release --locked --features north-rust --lib profile_dag -- --ignored --nocapture
+NORTH_RUNS=1 nsys profile --trace=cuda --sample=none --cpuctxsw=none \
+  --cuda-graph-trace=node --export=sqlite -o north-dag "$BIN" profile_dag --ignored --nocapture
+NORTH_RUNS=1 ncu --clock-control none --kernel-name 'regex:^routed_gate_up_' \
+  --launch-count 1 --kill yes --section SpeedOfLight --section LaunchStats \
+  --section Occupancy "$BIN" profile_dag --ignored --nocapture
+```
+
+For graph-only timings, query the exported SQLite database.
+
+```sql
+SELECT s.value, k.gridX, k.blockX, k.registersPerThread, COUNT(*) AS calls,
+       AVG(k.end-k.start)/1000.0 AS mean_us, SUM(k.end-k.start)/1e6 AS total_ms
+FROM CUPTI_ACTIVITY_KIND_KERNEL k JOIN StringIds s ON s.id=k.shortName
+WHERE k.graphNodeId > 0
+GROUP BY k.shortName, k.gridX, k.gridY, k.blockX, k.blockY, k.registersPerThread
+ORDER BY total_ms DESC;
+```

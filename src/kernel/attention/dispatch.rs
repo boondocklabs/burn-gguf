@@ -680,7 +680,7 @@ impl AttentionBackend for CubeBackend {
         let plane = fixed_plane(&probabilities.client).unwrap_or(1);
         unsafe {
             if !sigmoid
-                && (2..=8).contains(&tokens)
+                && (1..=8).contains(&tokens)
                 && experts == 128
                 && count == 8
                 && plane == 32

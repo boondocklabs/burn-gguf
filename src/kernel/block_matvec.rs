@@ -165,7 +165,7 @@ pub(crate) fn routed_gate_up(
                 weight_row,
                 columns,
                 true,
-                false,
+                true,
             )
         } else {
             dot_row::<Q4_K>(
@@ -176,7 +176,7 @@ pub(crate) fn routed_gate_up(
                 weight_row,
                 columns,
                 true,
-                false,
+                true,
             )
         };
         if warp == 1 && lane == 0 {
