@@ -258,31 +258,17 @@ impl NorthMiniCode {
         limit: usize,
         project: impl Fn(Tensor<2>, Tensor<2, Int>) -> Result<Tensor<2>>,
     ) -> Result<Vec<u32>> {
-        ensure!(
-            !prompt.is_empty()
-                && prompt.len() < self.context
-                && prompt.iter().all(|&id| (id as usize) < self.vocab),
-            "invalid prompt"
-        );
-        ensure!(
-            schema.vocab <= self.vocab,
-            "schema exceeds model vocabulary"
-        );
-        ensure!(
-            self.final_norm.gamma.val().device() == schema.device,
-            "schema and model must share a device"
-        );
+        self.validate_schema(schema)?;
         let device = &schema.device;
         let mut cache = self.new_cache();
-        let mut pending = prompt.to_vec();
-        let mut output = vec![];
-        let mut state = &schema.states[0];
-        while !state.ids.is_empty() {
-            ensure!(
-                output.len() < limit.min(self.context - prompt.len()),
-                "incomplete schema at token limit"
-            );
-            let id = if let Some(rows) = &state.rows {
+        schema.generate(
+            prompt,
+            self.context,
+            self.vocab,
+            sampler,
+            rng,
+            limit,
+            |pending, _, rows| {
                 let mut chunks = pending
                     .chunks(self.prefill_chunk_size(pending.len()))
                     .peekable();
@@ -293,18 +279,66 @@ impl NorthMiniCode {
                         break x;
                     }
                 };
-                pending.clear();
+
                 let [_, seq, h] = x.dims();
                 let last =
                     prefill::input_norm(x.slice([0..1, seq - 1..seq, 0..h]), &self.final_norm);
                 let logits = project(last.reshape([1, h]), rows.clone())? * self.logit_scale;
-                let scores = logits.try_to_data()?.try_to_vec::<f32>()?;
+                Ok(logits.try_to_data()?.try_to_vec::<f32>()?)
+            },
+        )
+    }
+
+    fn validate_schema(&self, schema: &NorthSchema) -> Result<()> {
+        ensure!(
+            schema.vocab <= self.vocab,
+            "schema exceeds model vocabulary"
+        );
+        ensure!(
+            self.final_norm.gamma.val().device() == schema.device,
+            "schema and model must share a device"
+        );
+        Ok(())
+    }
+}
+
+impl NorthSchema {
+    fn generate(
+        &self,
+        prompt: &[u32],
+        context: usize,
+        vocab: usize,
+        sampler: &mut Sampler,
+        rng: &mut impl rand::Rng,
+        limit: usize,
+        mut score: impl FnMut(&[u32], usize, &Tensor<2, Int>) -> Result<Vec<f32>>,
+    ) -> Result<Vec<u32>> {
+        ensure!(
+            !prompt.is_empty()
+                && prompt.len() < context
+                && prompt.iter().all(|&id| (id as usize) < vocab),
+            "invalid prompt"
+        );
+        let mut pending = prompt.to_vec();
+        let mut output = vec![];
+        let mut index = 0;
+        let mut state = &self.states[index];
+        while !state.ids.is_empty() {
+            ensure!(
+                output.len() < limit.min(context - prompt.len()),
+                "incomplete schema at token limit"
+            );
+            let id = if let Some(rows) = &state.rows {
+                let scores = score(&pending, index, rows)?;
+                ensure!(scores.len() == state.ids.len(), "wrong candidate count");
+                pending.clear();
                 sampler.sample_top_k(state.ids.iter().copied().zip(scores), rng)?
             } else {
                 state.ids[0]
             };
             let edge = state.ids.binary_search(&id).expect("sampled candidate");
-            state = &schema.states[state.next[edge]];
+            index = state.next[edge];
+            state = &self.states[index];
             sampler.observe(id);
             output.push(id);
             pending.push(id);
@@ -312,6 +346,11 @@ impl NorthMiniCode {
         Ok(output)
     }
 }
+
+#[cfg(feature = "cuda")]
+mod graph;
+#[cfg(feature = "cuda")]
+pub use graph::NorthSchemaSession;
 
 #[cfg(test)]
 mod tests;

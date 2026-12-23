@@ -83,10 +83,39 @@ Generation ends at the closing brace and returns an error on truncation.
 
 The CPU compiles whole-token transitions and tracks the current state.
 The GPU projects only the candidate rows from the packed output matrix.
-Sampling uses the original token IDs on the CPU. Single-candidate runs
-skip projection and join the next prefill. This library path uses its
-own KV cache and bypasses graph replay, DSpark and chat thinking controls.
+Sampling uses the original token IDs on the CPU. Both paths skip projection
+for forced tokens and bypass DSpark and chat thinking controls. The eager
+`generate_schema` path batches forced tokens into the next prefill.
 See the [projection benchmark](BENCHMARKS.md#north-schema-projection).
+
+### CUDA graph replay
+
+For repeated requests with one model and schema, create a CUDA session once
+and reuse it. The capacity bounds the combined prompt and output length.
+Choose the smallest practical capacity to limit KV storage and attention work.
+
+```rust,ignore
+use burn_gguf::model::cohere::schema::NorthSchemaSession;
+
+let mut session = NorthSchemaSession::new(&model, &schema, 256)?;
+for prompt in &prompts {
+    sampler.reset();
+    let ids = session.generate(prompt, &mut sampler, &mut rand::rng(), 64)?;
+    println!("{}", tokenizer.decode(&ids, false).map_err(anyhow::Error::msg)?);
+}
+```
+
+Construction warms and captures one transformer step. On the first visit
+to a branching state, the session captures a projection graph reading the
+normalized hidden vector and that state's exact token IDs. Each additional
+state costs graph storage and an output buffer. `captured_heads()` reports
+the number of such graphs. The model and schema must remain on the same
+CUDA device with native graph attention enabled.
+
+Each call starts a new sequence. Prompt and forced tokens advance the KV
+cache one token per replay, without running a head until a decision is
+needed. This trades batched prefill for fixed graph inputs. For a long
+prompt or a single request, compare the eager path before choosing replay.
 
 ### Constraining Rust source
 

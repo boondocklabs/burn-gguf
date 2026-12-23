@@ -326,7 +326,9 @@ calls per case. Readback includes materializing an FP32 vector on the CPU.
 The input, packed weights and candidate ID tensors are already on device.
 Full-model timing uses a one-token BOS prompt and seven paired runs of a
 boolean, u32 and unit-enum object. The dense control gathers the same
-candidate IDs on device after full projection. Both bypass graph capture.
+candidate IDs on device after full projection. The eager pair bypasses graph
+capture. With CUDA and `NORTH_FULL_MODEL=1` the same command additionally
+runs both projections under graph replay for JSON and Rust.
 
 ### RTX 4090 results for North Q4_K_M
 
@@ -356,3 +358,39 @@ These are short, fixed workloads. The Rust grammar fixes the signature
 and branching structure. North chooses the operands, comparison and return
 expressions. Both functions parsed with `syn` and passed five compile-time
 assertions each. The timings do not establish a speedup for arbitrary Rust.
+
+### North CUDA graph replay on RTX 4090
+
+Same North Q4_K_M checkpoint, release build and GPU. These four columns
+come from one run. Each is median request latency in milliseconds over
+seven paired samples, alternating the order of dense and indexed runs.
+All requests start at position zero, including the entire prompt. The
+eager path batches prefill and forced runs. The CUDA session replays
+one transformer step per input token and a separate head graph at each
+branching state. The last column compares the two indexed paths.
+
+| Output | Prompt / reply tokens | Eager full | Eager indexed | Graph full | Graph indexed | Indexed latency reduction |
+|---|---:|---:|---:|---:|---:|---:|
+| JSON decision | 1 / 19 | 112.83 | 106.33 | 69.54 | 61.57 | 42.1% |
+| Rust minimum | 152 / 30 | 778.41 | 769.90 | 606.09 | 593.84 | 22.9% |
+| Rust maximum | 152 / 30 | 784.64 | 771.35 | 606.16 | 593.49 | 23.1% |
+
+Within replay, selecting rows reduced latency by 11.5% for JSON and
+about 2% for Rust. The 152-token Rust prompts pay transformer costs
+without an output projection. All measured replies matched eager greedy
+token IDs exactly. Both Rust functions passed the compile-time checks.
+
+Warm timings exclude session construction, the first request and one
+additional warmup pair. The test verifies that the projection graph count
+stays fixed after the first request. Session setup includes transformer
+warmup and capture. First request includes lazy head captures.
+
+| Indexed session, in run order | Setup | First request | Head graphs |
+|---|---:|---:|---:|
+| JSON decision | 1,119.08 ms | 214.86 ms | 17 |
+| Rust minimum | 105.79 ms | 602.28 ms | 26 |
+| Rust maximum | 37.88 ms | 602.92 ms | 26 |
+
+The first session pays for cold kernels. Later sessions benefit from
+process-wide caches, so setup times depend on run order. Model loading,
+tokenization and schema compilation are excluded from all request timings.

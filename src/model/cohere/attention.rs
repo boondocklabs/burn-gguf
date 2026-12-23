@@ -449,6 +449,24 @@ impl NorthAttention {
         *past = Some(cache);
         Ok(self.o_proj.forward(ctx))
     }
+    #[cfg(all(feature = "north-facet", feature = "cuda"))]
+    pub(super) fn empty_graph_cache(&self, bound: usize, device: &Device) -> AttentionCache {
+        let capacity = if self.window == 0 {
+            bound
+        } else {
+            bound.min(self.window)
+        };
+        AttentionCache::empty(
+            1,
+            self.num_kv_heads,
+            self.head_dim,
+            capacity,
+            0,
+            device,
+            self.kv_cache_f16,
+        )
+    }
+
     pub(crate) fn prepare_graph_cache(
         &self,
         cache: &mut Option<AttentionCache>,

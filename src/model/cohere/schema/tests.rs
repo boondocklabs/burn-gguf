@@ -233,7 +233,69 @@ fn compare_generation(
             times[1][3]
         );
     }
+    #[cfg(feature = "cuda")]
+    if full_model && crate::target::Target::of(&schema.device) == crate::target::Target::Cuda {
+        compare_graphs(model, schema, prompt, sampler, &ids)?;
+    }
     Ok(ids)
 }
 
 mod rust_source;
+
+#[cfg(feature = "cuda")]
+fn compare_graphs(
+    model: &NorthMiniCode,
+    schema: &NorthSchema,
+    prompt: &[u32],
+    sampler: &mut Sampler,
+    expected: &[u32],
+) -> Result<()> {
+    // Include every prompt token in every timed request. Neither variant
+    // reuses a prefix or skips the transformer on forced runs.
+    let mut sessions = Vec::new();
+    for dense in [false, true] {
+        let start = Instant::now();
+        let mut session = NorthSchemaSession::new(model, schema, prompt.len() + 96)?;
+        let setup = start.elapsed();
+        session.dense = dense;
+        sampler.reset();
+        let first = Instant::now();
+        let ids = session.generate(prompt, sampler, &mut rand::rng(), 96)?;
+        println!(
+            "graph dense={dense} prompt={} setup={setup:?} first={:?} heads={}",
+            prompt.len(),
+            first.elapsed(),
+            session.captured_heads()
+        );
+        assert_eq!(ids, expected, "graph/eager mismatch");
+        assert!(session.captured_heads() > 0);
+        sessions.push(session);
+    }
+    let mut times = [vec![], vec![]];
+    for i in 0..8 {
+        for j in 0..2 {
+            let k = (i + j) % 2;
+            let session = &mut sessions[k];
+            let heads = session.captured_heads();
+            sampler.reset();
+            let start = Instant::now();
+            let ids = session.generate(prompt, sampler, &mut rand::rng(), 96)?;
+            let elapsed = start.elapsed();
+            assert_eq!(ids, expected);
+            assert_eq!(session.captured_heads(), heads);
+            if i > 0 {
+                times[k].push(elapsed);
+            }
+        }
+    }
+    for t in &mut times {
+        t.sort();
+    }
+    println!(
+        "graph replay full head {:?}, indexed {:?}, ratio {:.3}x",
+        times[1][3],
+        times[0][3],
+        times[1][3].as_secs_f64() / times[0][3].as_secs_f64()
+    );
+    Ok(())
+}
