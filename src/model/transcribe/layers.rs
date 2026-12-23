@@ -184,6 +184,15 @@ impl Linear {
                 .reshape([1, w.shape()[2]]),
         })
     }
+    #[cfg(target_arch = "wasm32")]
+    pub fn embeddings(&self, ids: &[u32], device: &Device) -> Result<Tensor<2>> {
+        let rows = ids
+            .iter()
+            .map(|&id| self.embedding(id, device))
+            .collect::<Result<Vec<_>>>()?;
+        Ok(Tensor::cat(rows, 0))
+    }
+
     #[cfg(not(target_arch = "wasm32"))]
     pub fn embeddings(&self, ids: &[u32], device: &Device) -> Result<Tensor<2>> {
         let indices = super::super::decoder::tokens(ids, device)?;
@@ -357,6 +366,10 @@ impl Attention {
                 .contains(cubecl::ir::features::Plane::Ops)
         {
             let scores = super::words::attention_product(q, k.clone(), true);
+            let scores = match mask {
+                Some(m) => scores + m.clone(),
+                None => scores,
+            };
             let weights = activation::softmax(scores / (self.dim as f32).sqrt(), 2);
             let context = super::words::attention_product(weights, v.clone(), false);
             return self.o.apply(context.swap_dims(0, 1).reshape(shape));

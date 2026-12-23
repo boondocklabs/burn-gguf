@@ -119,12 +119,16 @@ impl Head {
         }))
     }
 
-    fn project(&self, hidden: Tensor<2>, previous: &mut i32) -> Result<Vec<u32>> {
+    async fn project(&self, hidden: Tensor<2>, previous: &mut i32) -> Result<Vec<u32>> {
         let x = (hidden - self.mean.clone()) / self.std.clone();
         let x = if self.config.int8 { round_int8(x) } else { x };
         let logits = x.matmul(self.weight.clone()) + self.bias.clone();
-        let frames = logits.argmax(1).into_data_as::<i32>();
-        Ok(collapse(frames.as_slice::<i32>()?, previous))
+        let frames = logits
+            .argmax(1)
+            .into_data_async()
+            .await?
+            .try_into_vec_as::<i32>()?;
+        Ok(collapse(&frames, previous))
     }
 }
 
@@ -137,6 +141,7 @@ impl TranscribeNano {
     /// Deliver one full-context draft before the remaining encoder blocks and
     /// decoder run. Without a draft head this returns ordinary transcription
     /// and never calls the callback. The final decoder ignores provisional IDs.
+    #[cfg(not(target_arch = "wasm32"))]
     pub fn transcribe_with_draft(
         &self,
         pcm: &[f32],
@@ -151,7 +156,7 @@ impl TranscribeNano {
         let mut callback = Some(on_draft);
         let encoded = self.encoder.apply(self.mel(pcm)?, |i, hidden| {
             if i + 1 == head.config.block {
-                let ids = head.project(hidden.clone(), &mut 0)?;
+                let ids = futures_lite::future::block_on(head.project(hidden.clone(), &mut 0))?;
                 let text = self.text(&ids)?;
                 let emit = callback.take().context("duplicate Nano draft tap")?;
                 emit(Draft {
@@ -168,9 +173,12 @@ impl TranscribeNano {
 
 /// One utterance. Lower blocks use bounded history. Corrections can revisit
 /// every accumulated row without rerunning the lower blocks.
-pub struct DraftStream<'a> {
-    model: &'a TranscribeNano,
-    head: &'a Head,
+pub type DraftStream<'a> = Stream<&'a TranscribeNano>;
+/// An owned stream sharing the model with other browser calls.
+pub type SharedDraftStream = Stream<std::rc::Rc<TranscribeNano>>;
+pub struct Stream<M> {
+    model: M,
+    block: usize,
     encoder: super::encoder::Stream,
     samples: Vec<f32>,
     frames: usize,
@@ -187,16 +195,30 @@ pub struct DraftStream<'a> {
 impl TranscribeNano {
     /// Start a 16 kHz mono stream. Each 80 ms gives one subsampled encoder row.
     pub fn draft_stream(&self, chunk_ms: usize) -> Result<DraftStream<'_>> {
-        let head = self.draft.as_ref().context("no vocabulary CTC head")?;
+        Stream::new(self, chunk_ms)
+    }
+
+    pub fn shared_draft_stream(
+        self: &std::rc::Rc<Self>,
+        chunk_ms: usize,
+    ) -> Result<SharedDraftStream> {
+        Stream::new(self.clone(), chunk_ms)
+    }
+}
+
+impl<M: std::ops::Deref<Target = TranscribeNano>> Stream<M> {
+    fn new(model: M, chunk_ms: usize) -> Result<Self> {
+        let head = model.draft.as_ref().context("no vocabulary CTC head")?;
         ensure!(
             (80..=35000).contains(&chunk_ms) && chunk_ms.is_multiple_of(80),
             "chunk duration must be a multiple of 80 ms up to 35 seconds"
         );
         let history = chunk_ms / 80 * (head.config.attention_chunks - 1);
-        Ok(DraftStream {
-            model: self,
-            head,
-            encoder: super::encoder::Stream::new(head.config.block, history),
+        let block = head.config.block;
+        Ok(Self {
+            model,
+            block,
+            encoder: super::encoder::Stream::new(block, history),
             samples: vec![0.; 241],
             frames: 0,
             mean: [0.; 128],
@@ -209,11 +231,14 @@ impl TranscribeNano {
             proposal: vec![],
         })
     }
-}
 
-impl DraftStream<'_> {
     /// Push one chunk. A short chunk ends the utterance. Returns cumulative tokens.
+    #[cfg(not(target_arch = "wasm32"))]
     pub fn push(&mut self, pcm: &[f32]) -> Result<Draft> {
+        futures_lite::future::block_on(self.push_async(pcm))
+    }
+
+    pub async fn push_async(&mut self, pcm: &[f32]) -> Result<Draft> {
         ensure!(
             !self.finished && (1..=self.chunk_samples).contains(&pcm.len()),
             "invalid or completed chunk"
@@ -248,20 +273,41 @@ impl DraftStream<'_> {
             &mut self.encoder,
             Tensor::from_data(TensorData::new(mel, [n, 128]), &self.model.device),
         );
-        let new = self.head.project(hidden.clone(), &mut self.previous)?;
+        let new = self
+            .model
+            .draft
+            .as_ref()
+            .context("missing CTC head")?
+            .project(hidden.clone(), &mut self.previous)
+            .await?;
         self.proposal.extend_from_slice(&new);
         self.ids.extend(new);
         self.hidden.push(hidden);
         Ok(Draft {
-            block: self.head.config.block,
+            block: self.block,
             ids: self.ids.clone(),
             text: self.model.text(&self.ids)?,
         })
     }
 
+    /// Last verified correction followed by any newly emitted CTC tokens.
+    pub fn proposal_text(&self) -> Result<String> {
+        self.model.text(&self.proposal)
+    }
+
     /// Decode the growing prefix with fresh upper blocks and decoder caches.
     /// Width zero uses greedy decoding. Positive widths verify CTC proposals.
+    #[cfg(not(target_arch = "wasm32"))]
     pub fn decode(
+        &mut self,
+        language: Option<&str>,
+        mode: TranscriptMode,
+        width: usize,
+    ) -> Result<super::Correction> {
+        futures_lite::future::block_on(self.decode_async(language, mode, width))
+    }
+
+    pub async fn decode_async(
         &mut self,
         language: Option<&str>,
         mode: TranscriptMode,
@@ -270,12 +316,13 @@ impl DraftStream<'_> {
         ensure!(!self.hidden.is_empty(), "no audio yet");
         let encoded = self.model.encoder.suffix(
             Tensor::cat(self.hidden.clone(), 0),
-            self.head.config.block,
+            self.block,
             |_, _| Ok(()),
         )?;
         let result = self
             .model
-            .verify_prefix(encoded, &self.proposal, width, language, mode)?;
+            .verify_prefix(encoded, &self.proposal, width, language, mode)
+            .await?;
         // Recheck the previous correction against the next audio snapshot.
         // push() appends only the new CTC suffix. Nothing is irrevocably committed.
         self.proposal.clone_from(&result.ids);
@@ -284,7 +331,18 @@ impl DraftStream<'_> {
 
     /// Recompute the full-context encoder from the original PCM and verify
     /// the current proposal. No streaming hidden states enter the final pass.
+    #[cfg(not(target_arch = "wasm32"))]
     pub fn finalize(
+        &self,
+        pcm: &[f32],
+        language: Option<&str>,
+        mode: TranscriptMode,
+        width: usize,
+    ) -> Result<super::Correction> {
+        futures_lite::future::block_on(self.finalize_async(pcm, language, mode, width))
+    }
+
+    pub async fn finalize_async(
         &self,
         pcm: &[f32],
         language: Option<&str>,
@@ -297,6 +355,7 @@ impl DraftStream<'_> {
             .apply(self.model.mel(pcm)?, |_, _| Ok(()))?;
         self.model
             .verify_prefix(encoded, &self.proposal, width, language, mode)
+            .await
     }
 }
 
@@ -374,10 +433,16 @@ mod tests {
             }
             let encoded = model.encoder.suffix(
                 Tensor::cat(stream.hidden.clone(), 0),
-                stream.head.config.block,
+                stream.block,
                 |_, _| Ok(()),
             )?;
-            let greedy = model.verify_prefix(encoded.clone(), &[], 0, lang, mode)?;
+            let greedy = futures_lite::future::block_on(model.verify_prefix(
+                encoded.clone(),
+                &[],
+                0,
+                lang,
+                mode,
+            ))?;
             let proposed = stream.decode(lang, mode, 4)?;
             assert_eq!(proposed.ids, greedy.ids);
             assert_eq!(

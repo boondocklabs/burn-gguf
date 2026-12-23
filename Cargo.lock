@@ -980,6 +980,7 @@ dependencies = [
  "tracing-subscriber",
  "tui-markdown",
  "unicode-normalization",
+ "web-time",
 ]
 
 [[package]]

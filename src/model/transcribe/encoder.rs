@@ -68,7 +68,6 @@ impl Encoder {
             .apply(x.swap_dims(1, 2).reshape([seq, 4096]))
     }
 
-    #[cfg(not(target_arch = "wasm32"))]
     pub(super) fn chunk(&self, state: &mut Stream, mel: Tensor<2>) -> Tensor<2> {
         let rows = mel.dims()[0].div_ceil(8);
         let input = match state.prior.take() {
@@ -120,13 +119,11 @@ impl Encoder {
     }
 }
 
-#[cfg(not(target_arch = "wasm32"))]
 pub(super) struct Stream {
     prior: Option<Tensor<2>>,
     position: usize,
     layers: Vec<History>,
 }
-#[cfg(not(target_arch = "wasm32"))]
 impl Stream {
     pub(super) fn new(depth: usize, rows: usize) -> Self {
         Self {

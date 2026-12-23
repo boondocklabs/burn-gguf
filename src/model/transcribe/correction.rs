@@ -12,7 +12,7 @@ pub struct Correction {
 }
 
 impl TranscribeNano {
-    pub(super) fn verify_prefix(
+    pub(super) async fn verify_prefix(
         &self,
         encoded: Tensor<2>,
         draft: &[u32],
@@ -21,7 +21,7 @@ impl TranscribeNano {
         mode: TranscriptMode,
     ) -> Result<Correction> {
         ensure!(width <= 64, "maximum verification width is 64");
-        let start = std::time::Instant::now();
+        let start = web_time::Instant::now();
         let audio = self.bridge.apply(encoded);
         let mut pending = prompt(&self.tokenizer, language, mode)?;
         let mut caches: Vec<_> = self
@@ -58,11 +58,12 @@ impl TranscribeNano {
                 .embedding
                 .apply(self.norm.apply(x.slice([skip..len, 0..1024])))
                 .argmax(1)
-                .into_data_as::<i32>();
+                .into_data_async()
+                .await?
+                .try_into_vec_as::<i32>()?;
             result.passes += 1;
             result.proposed += n;
-            let Some((matched, next)) = result.commit(&rest[..n], predictions.as_slice::<i32>()?)
-            else {
+            let Some((matched, next)) = result.commit(&rest[..n], &predictions) else {
                 break;
             };
             // Drop speculative keys from the first mismatching input onward.

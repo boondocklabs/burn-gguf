@@ -1,12 +1,8 @@
 //! Cohere Transcribe 2 Nano greedy speech recognition with packed GGUF or BF16 safetensors.
 mod alignment;
-#[cfg(not(target_arch = "wasm32"))]
 mod draft;
-#[cfg(not(target_arch = "wasm32"))]
-pub use draft::{Draft, DraftStream};
-#[cfg(not(target_arch = "wasm32"))]
+pub use draft::{Draft, DraftStream, SharedDraftStream};
 mod correction;
-#[cfg(not(target_arch = "wasm32"))]
 pub use correction::Correction;
 mod encoder;
 #[cfg(not(target_arch = "wasm32"))]
@@ -79,7 +75,6 @@ pub struct TranscribeNano {
     execution: Execution,
     #[cfg(not(target_arch = "wasm32"))]
     decoder_phases: Option<Tensor<2>>,
-    #[cfg(not(target_arch = "wasm32"))]
     draft: Option<draft::Head>,
     alignment: Option<alignment::Heads>,
     features: Features,
@@ -267,7 +262,6 @@ impl TranscribeNano {
             execution,
             #[cfg(not(target_arch = "wasm32"))]
             decoder_phases,
-            #[cfg(not(target_arch = "wasm32"))]
             draft: draft::Head::load(&w)?,
             alignment: alignment_json
                 .map(|json| alignment::Heads::load(&w, json))
