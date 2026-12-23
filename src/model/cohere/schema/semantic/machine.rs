@@ -35,7 +35,66 @@ pub enum Type {
     },
 }
 
+/// Negative knowledge only. Leave user-defined types and trait impls
+/// to the provider/compiler instead of assuming a closed trait universe.
+#[derive(Clone, Debug)]
+pub enum TraitBound {
+    Copy,
+    Eq,
+    Ord,
+    Hash,
+    PartialEq(Type),
+}
+
+impl TraitBound {
+    pub fn permits(&self, ty: &Type) -> bool {
+        let Type::Named(name) = ty else { return true };
+        let n = name.as_str();
+        match self {
+            Self::Copy => !matches!(n, "String" | "Vec" | "Box") && !n.starts_with("&mut "),
+            Self::Eq | Self::Ord | Self::Hash => !matches!(n, "f32" | "f64"),
+            Self::PartialEq(Type::Named(other)) => {
+                let scalar = |s: &str| {
+                    matches!(
+                        s,
+                        "bool"
+                            | "char"
+                            | "i8"
+                            | "i16"
+                            | "i32"
+                            | "i64"
+                            | "i128"
+                            | "isize"
+                            | "u8"
+                            | "u16"
+                            | "u32"
+                            | "u64"
+                            | "u128"
+                            | "usize"
+                            | "f32"
+                            | "f64"
+                    )
+                };
+                let text = |s: &str| matches!(s, "String" | "&String" | "&str");
+                let m = other.as_str();
+                if scalar(n) && scalar(m) {
+                    return n == m;
+                }
+                !((scalar(n) && text(m))
+                    || (scalar(m) && text(n))
+                    || matches!((n, m), ("String", "&String") | ("&String", "String")))
+            }
+            Self::PartialEq(_) => true,
+        }
+    }
+}
+
 impl Type {
+    pub(super) fn accepts_value(&self, other: &Self) -> bool {
+        self.accepts(other)
+            || matches!((self,other),(Self::Named(a),Self::Named(b)) if a=="&str" && b=="&String")
+    }
+
     pub(super) fn accepts(&self, other: &Self) -> bool {
         match (self, other) {
             (Self::Unknown, _) | (_, Self::Unknown) => true,
@@ -155,6 +214,10 @@ pub enum Op {
     /// Consume a value and check against the current expectation.
     Check,
     EndExpect,
+    /// Check a bound on the top value without consuming it.
+    Require(TraitBound),
+    /// Consume two operands and check their PartialEq obligation.
+    Compare,
     /// Consume a callable and start checking positional arguments.
     BeginCall,
     Argument,
@@ -184,6 +247,11 @@ impl Shape {
             Push(_) | Resolve(_) => self.values += 1,
             Bind(_) => {
                 ensure!(self.scopes > 0, "binding outside scope");
+                pop(&mut self.values)?;
+            }
+            Require(_) => ensure!(self.values > 0, "missing trait receiver"),
+            Compare => {
+                pop(&mut self.values)?;
                 pop(&mut self.values)?;
             }
             Member(_) => ensure!(self.values > 0, "missing receiver"),
@@ -267,13 +335,19 @@ impl Env {
                 };
                 Arc::make_mut(&mut self.values).push(ty);
             }
+            Require(bound) => return bound.permits(self.values.last().unwrap()),
+            Compare => {
+                let stack = Arc::make_mut(&mut self.values);
+                let rhs = stack.pop().unwrap();
+                return TraitBound::PartialEq(rhs).permits(&stack.pop().unwrap());
+            }
             Expect(ty) => Arc::make_mut(&mut self.expected).push(ty.clone()),
             Check => {
                 return self
                     .expected
                     .last()
                     .unwrap()
-                    .accepts(&Arc::make_mut(&mut self.values).pop().unwrap());
+                    .accepts_value(&Arc::make_mut(&mut self.values).pop().unwrap());
             }
             EndExpect => {
                 Arc::make_mut(&mut self.expected).pop();
@@ -289,7 +363,7 @@ impl Env {
                 let arg = Arc::make_mut(&mut self.values).pop().unwrap();
                 let (sig, i) = Arc::make_mut(&mut self.calls).last_mut().unwrap();
                 if let Type::Function { params, .. } = sig
-                    && !params.get(*i).is_some_and(|p| p.accepts(&arg))
+                    && !params.get(*i).is_some_and(|p| p.accepts_value(&arg))
                 {
                     return false;
                 }

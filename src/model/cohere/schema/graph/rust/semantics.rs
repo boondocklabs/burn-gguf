@@ -2,7 +2,7 @@
 //! the unfinished statement, never interpret raw model pieces as identifiers.
 use super::*;
 use crate::model::cohere::schema::semantic::{
-    Catalog, DeviceStack, Env, Op, Op::*, Symbol, SymbolProvider, Type,
+    Catalog, DeviceStack, Env, Op, Op::*, Symbol, SymbolProvider, TraitBound, Type,
 };
 use std::sync::Arc;
 
@@ -54,6 +54,7 @@ pub(in crate::model::cohere) struct Cursor {
     stack: Option<Stack>,
     provider: Arc<dyn SymbolProvider + Send + Sync>,
     imports: imports::Imports,
+    derives: Vec<TraitBound>,
     offset: usize,
     depth: usize,
     pub(in crate::model::cohere) batches: usize,
@@ -66,6 +67,7 @@ impl Default for Cursor {
             stack: None,
             provider: Arc::new(Catalog::default()),
             imports: Default::default(),
+            derives: vec![],
             offset: 0,
             depth: 0,
             batches: 0,
@@ -92,8 +94,18 @@ pub(super) fn ident(s: &str) -> bool {
     s.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_')
         && s.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
 }
+fn annotated(words: &[&str]) -> Type {
+    match words {
+        ["String"] => Type::Named("String".into()),
+        ["&", name @ ("String" | "str")] => Type::Named(format!("&{name}")),
+        [one] => primitive(one),
+        _ => Type::Unknown,
+    }
+}
+
 fn atom(s: &str) -> Op {
     match s {
+        _ if s.starts_with('"') => Push(Type::Named("&str".into())),
         "true" | "false" => Push(primitive("bool")),
         _ if s.starts_with(char::is_numeric) => {
             // Unsuffixed numbers are polymorphic. Hex digits may include f.
@@ -108,6 +120,28 @@ fn atom(s: &str) -> Op {
 // Translate only complete expressions. An unsupported construct (e.g.
 // a turbofish or closure) must not leave a partial call on either stack.
 fn expression(words: &[&str], ops: &mut Vec<Op>) {
+    let (borrow, value) = match words {
+        ["&", tail @ ..] => (true, tail),
+        _ => (false, words),
+    };
+    // Leave method chains and compound expressions to the general parser.
+    let constructor = match value {
+        ["format", "!", "(", args @ .., ")"]
+        | ["String", ":", ":", "new" | "from", "(", args @ .., ")"] => {
+            args.iter().try_fold(0usize, |depth, token| match *token {
+                "(" => Some(depth + 1),
+                ")" => depth.checked_sub(1),
+                _ => Some(depth),
+            }) == Some(0)
+        }
+        _ => false,
+    };
+    if constructor {
+        ops.push(Push(Type::Named(
+            if borrow { "&String" } else { "String" }.into(),
+        )));
+        return;
+    }
     let mark = ops.len();
     let mut rest = words;
     if !logical(&mut rest, ops, 32) || !rest.is_empty() {
@@ -140,13 +174,11 @@ fn comparison(rest: &mut &[&str], ops: &mut Vec<Op>, depth: usize) -> bool {
         return true;
     };
     *rest = tail;
-    // PartialEq and PartialOrd allow different operand types. Only the
-    // result is known without resolving trait implementations.
-    ops.extend([Expect(Type::Unknown), Check]);
+    // Reject only known incompatible pairs, allowing heterogeneous comparisons.
     if !primary(rest, ops, depth) {
         return false;
     }
-    ops.extend([Check, EndExpect, Push(primitive("bool"))]);
+    ops.extend([Compare, Push(primitive("bool"))]);
     true
 }
 
@@ -230,7 +262,8 @@ fn statement(words: &[&str], ops: &mut Vec<Op>) {
     };
     let rest = rest.strip_prefix(&["mut"]).unwrap_or(rest);
     let (key, ty, rhs) = match rest {
-        [key, ":", ty, "=", rhs @ ..] => (*key, primitive(ty), rhs),
+        [key, ":", ty, "=", rhs @ ..] => (*key, annotated(&[ty]), rhs),
+        [key, ":", "&", ty, "=", rhs @ ..] => (*key, annotated(&["&", ty]), rhs),
         [key, "=", rhs @ ..] => (*key, Type::Unknown, rhs),
         _ => return,
     };
@@ -243,6 +276,47 @@ fn statement(words: &[&str], ops: &mut Vec<Op>) {
         ops.extend([Expect(ty.clone()), Check, EndExpect, Push(ty)]);
     }
     ops.push(Bind(symbol(key)));
+}
+
+// Only recognize plain named structs. Generic bounds, cfg-dependent
+// fields and nested type expressions remain the compiler's responsibility.
+fn derive_bounds(words: &[&str]) -> Vec<TraitBound> {
+    let [attrs @ .., "struct", _] = words else {
+        return vec![];
+    };
+    let mut bounds = vec![];
+    for (i, part) in attrs.windows(4).enumerate() {
+        if part != ["#", "[", "derive", "("] {
+            continue;
+        }
+        for name in attrs[i + 4..].iter().take_while(|t| **t != ")") {
+            match *name {
+                "Copy" => bounds.push(TraitBound::Copy),
+                "Eq" => bounds.push(TraitBound::Eq),
+                "Hash" => bounds.push(TraitBound::Hash),
+                "Ord" => bounds.push(TraitBound::Ord),
+                _ => (),
+            }
+        }
+    }
+    bounds
+}
+
+fn check_fields(words: &[&str], bounds: &[TraitBound], ops: &mut Vec<Op>) {
+    for field in words.split(|t| *t == ",") {
+        let field = field.strip_prefix(&["pub"]).unwrap_or(field);
+        let [_, ":", ty @ ..] = field else { continue };
+        let field_ty = match ty {
+            [name @ ("Vec" | "Box"), "<", .., ">"] => Type::Named((*name).into()),
+            _ => annotated(ty),
+        };
+        if field_ty == Type::Unknown {
+            continue;
+        }
+        ops.push(Push(field_ty));
+        ops.extend(bounds.iter().cloned().map(Require));
+        ops.extend([Expect(Type::Unknown), Check, EndExpect]);
+    }
 }
 
 fn enter(words: &[&str], ops: &mut Vec<Op>) {
@@ -272,8 +346,7 @@ fn enter(words: &[&str], ops: &mut Vec<Op>) {
             return;
         }
         let ty = match ty {
-            [ty] => primitive(ty),
-            ["&", _] => Type::Unknown,
+            [_] | ["&", _] => annotated(ty),
             _ => {
                 ops.extend([EnterScope, Expect(Type::Unknown)]);
                 return;
@@ -283,7 +356,7 @@ fn enter(words: &[&str], ops: &mut Vec<Op>) {
         bindings.extend([Push(ty), Bind(symbol(key))]);
     }
     let result = match &rest[end + 1..] {
-        ["-", ">", ty] => primitive(ty),
+        ["-", ">", ty @ ..] => annotated(ty),
         _ => Type::Unknown,
     };
     ops.extend([
@@ -321,6 +394,7 @@ impl Cursor {
         let mut consumed = 0;
         let mut depth = self.depth;
         let mut imports = self.imports.clone();
+        let mut derives = self.derives.clone();
         let mut groups = 0usize;
         let mut words = vec![];
         let mut ops = vec![];
@@ -356,6 +430,7 @@ impl Cursor {
                     let mark = ops.len();
                     match lex.kind(i) {
                         L_CURLY => {
+                            derives = derive_bounds(&words);
                             imports.enter();
                             enter(&words, &mut ops);
                             depth += 1;
@@ -363,7 +438,10 @@ impl Cursor {
                         R_CURLY => {
                             ensure!(depth > 0, "Rust semantic scope underflow");
                             depth -= 1;
-                            if !words.is_empty() {
+                            if !derives.is_empty() {
+                                check_fields(&words, &derives, &mut ops);
+                                derives.clear();
+                            } else if !words.is_empty() {
                                 let rhs = words.strip_prefix(&["return"]).unwrap_or(&words);
                                 expression(rhs, &mut ops);
                                 ops.push(Check);
@@ -405,7 +483,12 @@ impl Cursor {
             self.batches += 1;
             self.checks += ops
                 .iter()
-                .filter(|op| matches!(op, Check | Argument | EndCall | Resolve(_) | Member(_)))
+                .filter(|op| {
+                    matches!(
+                        op,
+                        Check | Compare | Require(_) | Argument | EndCall | Resolve(_) | Member(_)
+                    )
+                })
                 .count();
             let valid = match stack {
                 Stack::Cpu(env) => {
@@ -424,6 +507,7 @@ impl Cursor {
             }
         }
         self.imports = imports;
+        self.derives = derives;
         self.depth = depth;
         self.offset += consumed;
         Ok(true)
@@ -462,6 +546,10 @@ mod tests {
         assert!(!push(b"let bad = test(test(x));")?);
         assert!(!push(b"let bad = test((x != 2u32));")?);
         assert!(push(b"let unknown = test(custom::<A,B>(x));")?);
+        assert!(push(br#"let owned = format!("hi"); let borrowed = &format!("hi"); let view: &str = borrowed; let equal = owned == "hi";"#)?);
+        assert!(!push(b"let mismatch = owned == borrowed;")?);
+        assert!(!push(b"let mismatch: String = view;")?);
+        assert!(!push(b"let bad = true == 1u32;")?);
         // Reject a piece containing two statements without leaking the first binding.
         assert!(!push(b"let x = false; let bad: bool = 2u32;")?);
         assert!(push(
@@ -471,6 +559,13 @@ mod tests {
         assert!(!push(b"fn g() -> bool { 42u32 }")?);
         assert!(!push(b"fn g() -> u32 { return false; }")?);
         assert!(push(b"fn g() -> bool { true }")?);
+        assert!(!push(
+            b"#[derive(Debug, Clone, Copy)] struct A { name:String }"
+        )?);
+        assert!(!push(b"#[derive(PartialEq, Eq)] struct A { x:f64 }")?);
+        assert!(push(b"#[derive(Clone, Copy)] struct A {")?);
+        assert!(!push(b"name: String }")?);
+        assert!(push(b"x:u32, flag:bool }")?);
         assert_eq!(cursor.depth, 0);
         Ok(())
     }

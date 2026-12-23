@@ -130,6 +130,29 @@ mod ops {
                 }
             } else if op == 9 {
                 expected -= 1;
+            } else if op == 13 || op == 14 {
+                let map = usize::cast_from(a);
+                let top = out[6 + 3 * cap + values - 1];
+                let mut bad = false;
+                if op == 13 {
+                    for j in 0..usize::cast_from(code[map]) {
+                        if top == code[map + 1 + j] {
+                            bad = true;
+                        }
+                    }
+                } else {
+                    values -= 2;
+                    let lhs = out[6 + 3 * cap + values];
+                    for j in 0..usize::cast_from(code[map]) {
+                        if lhs == code[map + 1 + 2 * j] && top == code[map + 2 + 2 * j] {
+                            bad = true;
+                        }
+                    }
+                }
+                if bad {
+                    out[0] = 0;
+                    break;
+                }
             } else if op == 10 {
                 values -= 1;
                 let ty = out[6 + 3 * cap + values];
@@ -296,6 +319,31 @@ impl Encoder {
                 BeginCall => [10, 0, 0],
                 Argument => [11, 0, 0],
                 EndCall => [12, 0, 0],
+                Require(bound) => {
+                    let mut map = vec![0];
+                    for (t, i) in &self.types {
+                        if !bound.permits(t) {
+                            map.push(*i);
+                        }
+                    }
+                    map[0] = (map.len() - 1) as i32;
+                    maps.push((tape.len() + 1, map));
+                    [13, 0, 0]
+                }
+                Compare => {
+                    let mut map = vec![0];
+                    for (rhs, j) in &self.types {
+                        let bound = TraitBound::PartialEq(rhs.clone());
+                        for (lhs, i) in &self.types {
+                            if !bound.permits(lhs) {
+                                map.extend([*i, *j]);
+                            }
+                        }
+                    }
+                    map[0] = ((map.len() - 1) / 2) as i32;
+                    maps.push((tape.len() + 1, map));
+                    [14, 0, 0]
+                }
             };
             tape.extend(inst);
         }
@@ -318,6 +366,12 @@ impl Encoder {
                     code.extend([i, j]);
                 }
             }
+        }
+        if let (Some(a), Some(b)) = (
+            self.types.get(&Type::Named("&str".into())),
+            self.types.get(&Type::Named("&String".into())),
+        ) {
+            code.extend([*a, *b]);
         }
         let pairs = code[0] as usize;
         code[pairs] = ((code.len() - code[0] as usize - 1) / 2) as i32;

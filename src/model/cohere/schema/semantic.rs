@@ -8,7 +8,7 @@ use std::collections::{HashMap, VecDeque};
 mod machine;
 pub(super) use machine::Env;
 use machine::Shape;
-pub use machine::{Catalog, Lookup, Op, Providers, Symbol, SymbolProvider, Type};
+pub use machine::{Catalog, Lookup, Op, Providers, Symbol, SymbolProvider, TraitBound, Type};
 
 #[derive(Clone, Debug)]
 pub struct Edge {

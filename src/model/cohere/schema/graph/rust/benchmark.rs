@@ -457,3 +457,64 @@ fn projection_benchmark(external: bool) -> Result<()> {
     assert_eq!(serial.generate_rust(prompt.get_ids(), 512)?.ids, expected);
     Ok(())
 }
+
+#[test]
+#[ignore = "requires North, DSpark, CUDA, rustc and the alias fixture"]
+fn checked_sections() -> Result<()> {
+    use crate::model::cohere::dspark::{DSpark, RustCompiler, RustSession};
+    let device = Device::cuda(0);
+    let loader = GgufLoader::open(&std::env::var("NORTH_GGUF")?)?;
+    let tokenizer =
+        Tokenizer::from_file(std::env::var("NORTH_TOKENIZER")?).map_err(anyhow::Error::msg)?;
+    let mut cfg = NorthConfig::from_gguf(&loader)?;
+    cfg.execution.tensor_cores = NorthTensorCores::Fp8Prefill;
+    let mut model = NorthMiniCode::new(cfg, &device);
+    model.load_gguf(&loader, &device)?;
+    let draft = DSpark::load(&model, std::env::var("NORTH_DSPARK")?)?;
+    let mut api = fixture_docs()?;
+    api.index_module("binary::elf")?;
+    let grammar = RustGrammar::new(&tokenizer)?
+        .with_semantics(RustSemantics::Cuda)
+        .with_module_constants("binary::elf", &api.indexed_constants("binary::elf")?)?
+        .with_symbols(std::sync::Arc::new(api));
+    let mut session = RustSession::new(&draft, &grammar, 8192)?;
+    let task = include_str!("sections.txt")
+        .split_once("\n\nCompiler feedback")
+        .unwrap()
+        .0;
+    let template = ChatTemplate::from_gguf(&loader)?;
+    let compiler = RustCompiler {
+        libraries: vec![(
+            "object".into(),
+            "binary".into(),
+            std::env::var("NORTH_OBJECT")?.into(),
+        )],
+    };
+    let runs: usize = std::env::var("NORTH_RUNS")
+        .unwrap_or_else(|_| "0".into())
+        .parse()?;
+    let mut expected = None;
+    for i in 0..=runs {
+        let start = Instant::now();
+        let out = session.generate_checked(task, &template, &tokenizer, &compiler, 4096, 3)?;
+        println!(
+            "run={i} elapsed={:?} lines={} bytes={}",
+            start.elapsed(),
+            out.source.lines().count(),
+            out.source.len()
+        );
+        for step in &out.attempts {
+            println!("step={step:?}");
+        }
+        if i == 0 {
+            if let Ok(file) = std::env::var("NORTH_RUST_OUTPUT") {
+                use std::io::Write;
+                std::fs::File::create_new(file)?.write_all(out.source.as_bytes())?;
+            }
+            expected = Some(out.source);
+        } else {
+            assert_eq!(expected.as_ref(), Some(&out.source));
+        }
+    }
+    Ok(())
+}

@@ -1188,3 +1188,44 @@ Seven of eight model-written tests passed. For inputs of 5 and 7 bytes
 of type PROGBITS the grouping test expected one record totaling 5. Changing
 only its expected row to `1 2 12` made all eight pass. This was a guided
 retry with an explicit formatting example.
+
+### Compiler-guided speculation on the original sections task
+
+Use the same CUDA, DSpark and rustdoc environment as above. Build the
+alias fixture with the rustc on PATH and select its object rlib. Run in
+isolation because this benchmark invokes rustc on model output.
+
+```sh
+cargo build --manifest-path alias-fixture/Cargo.toml --target-dir alias-fixture/target
+export NORTH_OBJECT=$(ls alias-fixture/target/debug/deps/libobject-*.rlib)
+NORTH_RUNS=3 NORTH_RUST_OUTPUT=checked.rs "$BIN" checked_sections --ignored --nocapture
+```
+
+The first pass uses the original 470-token task, without the later
+compiler feedback, sample rows or ELF values. Each pass can generate
+4,096 tokens within an 8,192-token context. The retry budget is three.
+Times include prompt rendering and prefill, speculative generation,
+diagnostic handling, and binary and test metadata checks on every pass.
+They exclude initial model loading and subsequent execution of the CLI
+and its tests.
+
+On ryzen.local the warmup took 28.018 s. Three warm runs took 4.479,
+4.454 and 4.600 s (median 4.479 s). All four produced identical
+203-line, 5,630-byte files after one retry.
+
+| Pass | Prompt tokens | Output tokens | Accepted / compared | Warm median |
+| --- | ---: | ---: | ---: | ---: |
+| Original task | 470 | 1,322 | 962 / 1,277 | 3.813 s |
+| Missing main | 1,928 | 117 | 79 / 113 | 0.658 s |
+
+The first pass reproduced the three unresolved object paths (E0433),
+missing main (E0601) and String versus &String assertion (E0277).
+The compiler-guided edits replaced the three paths with the supplied
+binary alias and added `.as_str()` to the assertion operand. DSpark
+generated only main on the retry. Both metadata checks passed.
+
+After source review the unedited CLI passed 103 valid and 12 invalid
+independent cases from the inventory harness above. Five of eight
+model-written tests passed. The comments and blank lines, maximum u64,
+and sorting and grouping tests expected incorrect numeric ELF section
+codes. Compilation does not validate expected output.

@@ -1,10 +1,10 @@
 //! Greedy speculative decoding for North Mini Code 1.0.
 //! The draft checkpoint shares the target's embedding and tokenizer.
 mod decode;
-#[cfg(all(feature = "north-rust", feature = "cuda"))]
-pub use decode::RustSession;
 #[cfg(all(feature = "north-facet", feature = "cuda"))]
 pub(super) use decode::verification_target;
+#[cfg(all(feature = "north-rust", feature = "cuda"))]
+pub use decode::{CheckedRust, RustAttempt, RustCompiler, RustDiagnostic, RustSession};
 mod policy;
 use super::{NorthCache, NorthMiniCode, kernels};
 use crate::{GgufLoader, PackedWeight, model::decoder::tokens};

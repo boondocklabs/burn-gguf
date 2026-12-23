@@ -417,6 +417,35 @@ fn device_stack_parity() -> Result<()> {
             ],
             true,
         ),
+        (
+            vec![
+                Push(Type::Named("String".into())),
+                Require(TraitBound::Copy),
+            ],
+            false,
+        ),
+        (
+            vec![Push(Type::Named("f64".into())), Require(TraitBound::Eq)],
+            false,
+        ),
+        (
+            vec![
+                Push(Type::Named("String".into())),
+                Push(Type::Named("&String".into())),
+                Compare,
+            ],
+            false,
+        ),
+        (
+            vec![
+                Push(Type::Named("&String".into())),
+                Require(TraitBound::Copy),
+                Expect(Type::Named("&str".into())),
+                Check,
+                EndExpect,
+            ],
+            true,
+        ),
         (vec![Resolve(name("absent"))], false),
         (vec![LeaveScope], true),
     ] {

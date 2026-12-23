@@ -149,7 +149,7 @@ impl Verification {
 #[cfg(all(feature = "north-rust", feature = "cuda"))]
 mod rust;
 #[cfg(all(feature = "north-rust", feature = "cuda"))]
-pub use rust::RustSession;
+pub use rust::{CheckedRust, RustAttempt, RustCompiler, RustDiagnostic, RustSession};
 
 type Prediction = (Tensor<2, Int>, Option<Tensor<3>>);
 // Mixed verification packs only open positions into the dense score

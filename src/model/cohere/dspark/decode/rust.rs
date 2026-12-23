@@ -1,6 +1,8 @@
 //! Reusable CUDA draft and target graphs for parser-constrained Rust.
 use super::*;
+mod retry;
 use crate::model::cohere::schema::{ProjectionStats, RustCursor, RustGrammar, RustOutput};
+pub use retry::{CheckedRust, RustAttempt, RustCompiler, RustDiagnostic};
 
 pub struct RustSession<'a, 'm> {
     reference_graphs: [Option<(BackendGraph<Dispatch>, Tensor<2>)>; 4],

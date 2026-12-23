@@ -560,3 +560,41 @@ imported names receive incremental checks. Glob imports, forward imports,
 relative paths through parent modules and full Rust module visibility are
 outside this subset. Type compatibility alone cannot determine which
 same-typed constant the program needs.
+
+### Rust trait checks and compiler retries
+
+The semantic stack supports `Op::Require(TraitBound)` on the top value
+and `Op::Compare` on a pair of operands. CPU and CUDA evaluate the same
+rules. The Rust cursor checks simple named struct fields against derived
+Copy, Eq, Ord and Hash obligations, checks comparison operands for
+PartialEq compatibility, and allows a borrowed String where a function
+expects `&str`. These rules reject known conflicts such as Copy on String
+or Eq on f64. Unknown types remain eligible. Custom implementations,
+generics and macro expansions still need the compiler.
+
+With `north-rust`, use a RustSession with enough context for a retry
+prompt containing the previous file plus the per-pass generation limit.
+For a dependency renamed from object to binary, pass a compatible rlib
+from the same toolchain and target as rustc on PATH.
+
+```rust
+let compiler = RustCompiler {
+    libraries: vec![("object".into(), "binary".into(), object_rlib)],
+};
+let checked = session.generate_checked(task, &template, &tokenizer, &compiler, 4096, 3)?;
+for pass in &checked.attempts {
+    eprintln!("{:?} {:?}", pass.elapsed, pass.diagnostics);
+}
+```
+
+Each completed file gets Rust 2024 metadata checks in binary and test
+modes. A retry can recheck a local edit for a renamed dependency, Copy
+derive or string assertion, generate a missing main, or regenerate the
+file with diagnostics. Each new decode starts with fresh semantic state
+and prompt prefill. Repeated rejected files and exhausted budgets return
+errors. The retry count includes compiler-only edits.
+
+This opt-in path neither links nor runs the generated binary or tests.
+Use an isolated environment with resource limits for untrusted input.
+The library does not sandbox rustc or enforce a compiler timeout. Macro
+expansion can read files or execute procedural macros.
