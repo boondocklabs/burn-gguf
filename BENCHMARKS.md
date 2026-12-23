@@ -339,6 +339,38 @@ profiles now live with the Rust adapter in the Infer workspace.
 
 ## Qwen4-35B-A3B on RTX 4090
 
+### llama.cpp comparison at 1K
+
+On `ryzen.local`, llama.cpp processed the prompt **1.74× faster** and
+burn-gguf decoded **11.6% faster**. Each column shows the median of
+three trials. Peak memory is total GPU usage sampled every 200 ms.
+
+| Engine | KV | Prefill ms | Prefill tok/s | Decode tok/s | Peak MiB |
+| --- | --- | ---: | ---: | ---: | ---: |
+| burn-gguf `e053aac`, FP8 dense and INT8 experts | F32 | 244.2 | 4,193.90 | 149.35 | 23,589 |
+| llama.cpp `edec462cc`, CUDA Flash Attention | F16 | 140.0 | 7,314.59 | 133.82 | 20,853 |
+
+The llama.cpp run used a C++ harness linked against build 12525. It
+loaded a benchmark-only repack of the same Q4_0 experts and Q8_0
+projections through the existing `qwen4exp` loader. The repack mapped
+tensor names and metadata, reordered linear attention heads, converted
+norm and decay parameters, and concatenated the host n-gram shards.
+All 40 decoder layers ran on the GPU. The original burn-gguf file
+exceeds llama.cpp's tensor name limit.
+
+Both runs used the [same fixture](#optimized-1k-run), a 128-token warmup
+with eight decode steps, two synchronized 512-token prompt batches
+without logits, and 104 fixed decode inputs with full logits returned
+to the host. Only the last 96 decode steps were timed. llama.cpp used
+a 2,048-token context and batch and microbatch sizes of 512. Its three
+prefill times were 206.6, 139.7 and 140.0 ms. Decode rates were 136.17,
+133.82 and 133.57 tok/s.
+
+The two engines chose the same highest-scoring token on all 104 inputs.
+Mean logit cosine similarity was 0.9743 (minimum 0.8243). This checks
+one text fixture with different KV precisions. It does not establish
+equivalence for free generation or longer contexts.
+
 ### FP8 dense and INT8 expert prefill at 1K
 
 On Ryzen's RTX 4090 the Qwen4 Q4_0 checkpoint reached **4,193.90 prefill
