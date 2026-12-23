@@ -99,6 +99,20 @@ impl Index {
                 .checked_mul(TOKEN_BYTES)
                 .context("n-gram batch too large")?,
         );
+        // A 512-token prompt reads 8192 rows from just 128 shards. Resolve
+        // the shard names once per batch, borrowing the mapped bytes.
+        let shards = if let Some(loader) = &weights.gguf
+            && tokens.len() >= TABLES / HEADS
+        {
+            Some(
+                self.tables
+                    .iter()
+                    .map(|(_, name)| loader.packed_tensor_bytes(name))
+                    .collect::<Result<Vec<_>, _>>()?,
+            )
+        } else {
+            None
+        };
         let mut recent = history.iter().rev();
         let mut t1 = recent.next().map_or(self.eos, |t| u64::from(*t));
         let mut t2 = recent.next().map_or(self.eos, |t| u64::from(*t));
@@ -111,12 +125,15 @@ impl Index {
             for head in 0..HEADS {
                 let hash = if head < HEADS / 2 { bi } else { tri };
                 let id = (hash % self.sizes[head] + self.offsets[head]) as usize;
-                let (base, name) =
-                    &self.tables[self.tables.partition_point(|(start, _)| *start <= id) - 1];
+                let shard = self.tables.partition_point(|(start, _)| *start <= id) - 1;
+                let (base, name) = &self.tables[shard];
                 if let Some(loader) = &weights.gguf {
                     // Only copy the selected row across the host/device boundary.
                     let off = (id - base) * Q8_ROW_BYTES;
-                    let data = loader.packed_tensor_bytes(name)?;
+                    let data = match &shards {
+                        Some(shards) => shards[shard],
+                        None => loader.packed_tensor_bytes(name)?,
+                    };
                     append_q8_row(&data[off..off + Q8_ROW_BYTES], &mut output);
                     continue;
                 }
@@ -237,10 +254,15 @@ impl Client {
 }
 
 fn append_q8_row(data: &[u8], output: &mut Vec<u8>) {
-    for block in data.chunks_exact(34) {
+    let start = output.len();
+    output.resize(start + 128 * 2, 0);
+    for (block, dst) in data
+        .chunks_exact(34)
+        .zip(output[start..].chunks_exact_mut(64))
+    {
         let scale = half::f16::from_le_bytes([block[0], block[1]]).to_f32();
-        for &code in &block[2..] {
-            output.extend(half::bf16::from_f32(scale * (code as i8 as f32)).to_le_bytes());
+        for (&code, pair) in block[2..].iter().zip(dst.chunks_exact_mut(2)) {
+            pair.copy_from_slice(&half::bf16::from_f32(scale * (code as i8 as f32)).to_le_bytes());
         }
     }
 }

@@ -132,6 +132,18 @@ impl Mixer {
     }
     fn mix_batch(&self, hidden: Tensor<3>) -> (Tensor<2>, Tensor<3>) {
         let [seq, _, width] = hidden.dims();
+        if width == 2048
+            && self.fused_rms
+            && crate::target::Target::of(&hidden.device()) == crate::target::Target::Cuda
+        {
+            let xn =
+                rms_fused(hidden.reshape([seq * 4, width]), &self.gamma).reshape([seq, 4 * width]);
+            let down = self.down.apply(xn.clone());
+            let gate = self.up.apply(activation::silu(down * 0.25));
+            let inject = self.inject.as_ref().unwrap().apply(xn.clone());
+            let (mixed, scales) = qwen4::mixer::combine(xn, gate, inject);
+            return (mixed, scales.reshape([seq, 4, 1]));
+        }
         let gamma = self
             .gamma
             .clone()

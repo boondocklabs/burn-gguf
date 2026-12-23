@@ -243,11 +243,13 @@ impl TurnSenseBackend for CubeBackend {
         let width = shape[shape.num_dims() - 1];
         let rows = shape.num_elements() / width;
         let weight_shape = weight.meta.shape().as_slice();
-        let weight_per_row = weight_shape == [rows, width];
-        assert!(
-            width.is_multiple_of(4)
-                && (weight_per_row || weight_shape == [width] || weight_shape == [1, width])
-        );
+        // Hyper-connection weights repeat once per token over the four streams.
+        let weight_rows = match weight_shape {
+            [w] if *w == width => 1,
+            [n, w] if *w == width && *n > 0 && rows.is_multiple_of(*n) => *n,
+            _ => panic!("invalid RMS weight shape"),
+        };
+        assert!(width.is_multiple_of(4));
         assert_eq!((x.dtype, weight.dtype), (DType::F32, DType::F32));
         let out = empty_like(&x, shape.clone(), DType::F32);
         let plane = x.client.properties().hardware.plane_size_max as usize;
@@ -263,7 +265,7 @@ impl TurnSenseBackend for CubeBackend {
                 epsilon,
                 rows,
                 width / 4,
-                weight_per_row,
+                weight_rows,
                 if rows == 4
                     && width == 2048
                     && plane == 32
@@ -480,7 +482,7 @@ fn rms_norm_rows(
     epsilon: f32,
     #[comptime] rows: usize,
     #[comptime] width4: usize,
-    #[comptime] weight_per_row: bool,
+    #[comptime] weight_rows: usize,
     #[comptime] chunks: usize,
 ) {
     let plane = PLANE_DIM as usize;
@@ -505,7 +507,7 @@ fn rms_norm_rows(
         for j in 0..chunks {
             let i = lane + j * plane;
             let offset = row * width4 + i;
-            let weight_index = if weight_per_row { offset } else { i };
+            let weight_index = row % weight_rows * width4 + i;
             out[offset] = (values[j] * scale) * weight[weight_index];
         }
         return;
@@ -520,7 +522,7 @@ fn rms_norm_rows(
     let mut i = lane;
     while i < width4 {
         let offset = row * width4 + i;
-        let weight_index = if weight_per_row { offset } else { i };
+        let weight_index = row % weight_rows * width4 + i;
         out[offset] = (x[offset] * Vector::<f32, Const<4>>::new(scale)) * weight[weight_index];
         i += plane;
     }

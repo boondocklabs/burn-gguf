@@ -339,6 +339,44 @@ profiles now live with the Rust adapter in the Infer workspace.
 
 ## Qwen4-35B-A3B on RTX 4090
 
+### Vectorized DeltaNet and batched mixing at 1K
+
+On `ryzen.local`, warm prefill improved **9.0%** over a back-to-back
+run of `b805ac0`, or **5.1%** over the earlier F16 result below.
+Both builds used F16 KV, FP8 dense and INT8 expert prefill, two
+512-token chunks and CUDA graph decode. The [same fixture](#optimized-1k-run)
+fed 104 fixed decode inputs with the last 96 timed. The warm columns
+show medians of trials 2–6 with `QWEN4_BENCH_TRIALS=6` and
+`QWEN4_BENCH_KV=f16`. Model loading is excluded.
+
+| Build | First 1K prefill ms | Warm prefill ms | Warm prefill tok/s | Warm decode tok/s |
+| --- | ---: | ---: | ---: | ---: |
+| F16 baseline | 384 | 169.40 | 6,044.88 | 148.76 |
+| Vector loads and fused mixing | 1,247 | 155.44 | 6,587.80 | 149.76 |
+
+The first 1K trial was slower with the new kernels. The warm result
+reaches 90.1% of the [earlier llama.cpp run](#llamacpp-comparison-at-1k)
+at 7,314.59 tok/s. That comparison uses a different run and trial policy.
+
+The [DeltaNet loop](src/model/qwen/qwen35/kernel.rs) reads four adjacent
+coordinates per lane. The [mixer](src/model/qwen/flash_next/qwen4/mixer.rs)
+combines the four streams across a batch, and RMS normalization reuses
+four weight rows across tokens. The [host n-gram lookup](src/model/qwen/flash_next/ngram.rs)
+resolves 128 shard names once per chunk for 8,192 row reads.
+
+Nsight Systems measured the second 1K trial separately. DeltaNet's
+recurrent loop fell from 26.91 to 20.71 ms and four-wide F32 copies
+from 5.79 to 0.72 ms. The trace contained 6,175 GPU kernel launches,
+down from 7,556. INT8 experts (48.60 ms) and FP8 projections (37.77 ms)
+remain the largest costs. Tests of smaller INT8 unroll factors and extra
+token warps did not justify changing the existing schedule.
+
+The fused reductions change floating-point rounding. On the fixed
+decode inputs, 102 of 104 top tokens matched the baseline and all 104
+baseline winners were in the new top five. Mean logit cosine similarity
+was 0.9843 (minimum 0.9222). F16 graph and eager logits matched exactly
+on these inputs and on 16 steps crossing the sparse attention transition.
+
 ### F16 KV cache at 1K
 
 The Qwen4 decoder honors `LoadOptions::kv_f16` and defaults to F16.

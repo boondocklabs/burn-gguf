@@ -327,6 +327,8 @@ fn convolution(
 
 /// One plane per (key head, token). Store consecutive tokens together
 /// for the time loop and keep the decode kernel's reduction order.
+/// Pack each lane's four coordinates together so the time loop can
+/// load them in one vector without changing the reduction order.
 /// Each 260-float row holds Q[128], K[128] and a (decay, beta) pair
 /// for each of the two value heads sharing this key head.
 #[cube(launch_unchecked)]
@@ -362,7 +364,7 @@ fn prepare_delta(
         let inv = 1.0f32 / f32::max(plane_sum(norm), epsilon * epsilon).sqrt();
         #[unroll]
         for r in 0..4usize {
-            prepared[row * 260 + part * 128 + r * 32 + lane] = v[r] * inv;
+            prepared[row * 260 + part * 128 + lane * 4 + r] = v[r] * inv;
         }
     }
     if lane < 2 {
@@ -378,7 +380,7 @@ fn prepare_delta(
 #[cube(launch_unchecked)]
 fn recurrence_prepared(
     qkv: &Tensor<f32>,
-    prepared: &Tensor<f32>,
+    prepared: &Tensor<Vector<f32, Const<4>>>,
     state: &Tensor<f32>,
     next_state: &mut Tensor<f32>,
     output: &mut Tensor<f32>,
@@ -394,23 +396,25 @@ fn recurrence_prepared(
         s[r] = state[coordinate * 128 + r * 32 + lane];
     }
     for token in 0..seq {
-        let row = (head / 2 * seq + token) * 260;
-        let gate = row + 256 + head % 2 * 2;
-        let decay = prepared[gate];
-        let beta = prepared[gate + 1];
+        let row = (head / 2 * seq + token) * 65;
+        let query = prepared[row + lane];
+        let key = prepared[row + 32 + lane];
+        let gates = prepared[row + 64];
+        let decay = select(head % 2 == 0, gates.extract(0usize), gates.extract(2usize));
+        let beta = select(head % 2 == 0, gates.extract(1usize), gates.extract(3usize));
         // Q and K together occupy the first half of each packed token.
         let value = qkv[(2 * token + 1) * vh * 128 + coordinate];
         let mut predicted = 0.0f32;
         #[unroll]
         for r in 0..4usize {
-            predicted += s[r] * prepared[row + 128 + r * 32 + lane];
+            predicted += s[r] * key.extract(r);
         }
         let delta = (value - decay * plane_sum(predicted)) * beta;
         let mut result = 0.0f32;
         #[unroll]
         for r in 0..4usize {
-            s[r] = decay * s[r] + prepared[row + 128 + r * 32 + lane] * delta;
-            result += s[r] * prepared[row + r * 32 + lane];
+            s[r] = decay * s[r] + key.extract(r) * delta;
+            result += s[r] * query.extract(r);
         }
         let result = plane_sum(result);
         if lane == 0 {

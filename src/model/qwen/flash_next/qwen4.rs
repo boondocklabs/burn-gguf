@@ -51,8 +51,7 @@ impl Ple {
         let d = h.device();
         let e = Tensor::<2>::from_data(TensorData::new(decode(embedding), [seq, WIDTH]), &d);
         let norm = |x: Tensor<3>, gamma: &Tensor<2>| {
-            let scale = (x.clone().square().mean_dim(2) + 1e-6).sqrt().recip();
-            x * scale * gamma.clone().unsqueeze_dim::<3>(0)
+            super::rms_fused(x.reshape([seq * 4, WIDTH]), gamma).reshape([seq, 4, WIDTH])
         };
         let key = norm(
             self.key.apply(e.clone()).reshape([seq, 4, WIDTH]),
