@@ -86,13 +86,19 @@ impl<'a> NorthDecodeSession<'a> {
         self
     }
     pub fn step(&mut self, token: u32) -> anyhow::Result<Vec<f32>> {
+        self.step_with(token, |t| Ok(t.try_to_data()?.try_to_vec::<f32>()?))
+    }
+    fn step_with<T>(
+        &mut self,
+        token: u32,
+        consume: impl FnOnce(Tensor<3>) -> anyhow::Result<T>,
+    ) -> anyhow::Result<T> {
         if !self.model.uses_graphs(&self.device) {
             let token = Tensor::<2, Int>::from_data([[i32::try_from(token)?]], &self.device);
-            return Ok(self
-                .model
-                .forward_cached(token, &self.device, &mut self.cache)
-                .try_to_data()?
-                .try_to_vec::<f32>()?);
+            return consume(
+                self.model
+                    .forward_cached(token, &self.device, &mut self.cache),
+            );
         }
 
         let step_start = std::time::Instant::now();
@@ -130,7 +136,7 @@ impl<'a> NorthDecodeSession<'a> {
             let output =
                 self.model
                     .forward_cached(self.token.clone(), &self.device, &mut self.cache);
-            let data = output.try_to_data()?.try_to_vec::<f32>()?;
+            let data = consume(output)?;
             self.warmup_seconds += warmup_start.elapsed().as_secs_f64();
             self.warmups_done += 1;
             self.warmup_tokens += 1;
@@ -155,13 +161,7 @@ impl<'a> NorthDecodeSession<'a> {
         }
         self.replays += 1;
         self.cache.position = position + 1;
-        let data = self
-            .logits
-            .as_ref()
-            .unwrap()
-            .clone()
-            .try_to_data()?
-            .try_to_vec::<f32>()?;
+        let data = consume(self.logits.as_ref().unwrap().clone())?;
         let replay_seconds =
             step_start.elapsed().as_secs_f64() - (self.setup_seconds - setup_before);
         self.replay_seconds += replay_seconds;
@@ -255,6 +255,17 @@ impl TextSession for NorthDecodeSession<'_> {
         self.step(token)
     }
 
+    fn decode_with(
+        &mut self,
+        token: u32,
+        consume: &mut dyn FnMut(Tensor<3>) -> anyhow::Result<()>,
+    ) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            self.cache.position > 0 && self.cache.position < self.model.model_info().context,
+            "invalid decode position"
+        );
+        self.step_with(token, consume)
+    }
     fn steady_decode_rate(&self) -> Option<f64> {
         (self.steady_replay_seconds > 0.0)
             .then(|| self.steady_replays as f64 / self.steady_replay_seconds)

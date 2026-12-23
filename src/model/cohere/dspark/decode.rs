@@ -166,6 +166,7 @@ struct Replay {
 }
 pub(super) struct Session<'a, 'm> {
     pub(super) keep_scores: bool,
+    defer_selection: bool,
     draft: Option<Replay>,
     verifiers: [Option<Replay>; 4],
     policy: Option<policy::Policy>,
@@ -211,6 +212,7 @@ impl<'a, 'm> Session<'a, 'm> {
         } = verification;
         Ok(Self {
             keep_scores: false,
+            defer_selection: false,
             draft: None,
             verifiers: [const { None }; 4],
             policy,
@@ -370,7 +372,19 @@ impl<'a, 'm> Session<'a, 'm> {
             let (x, taps) = self.model.target_forward(target, ids, cache);
             let _ = self.context.write(self.model, taps, self.position.clone());
             let logits = target.logits(x);
-            let predictions = logits.clone().argmax(2).reshape([1, width]);
+            // In device-constrained sessions these slots are only shape
+            // placeholders. Each reachable row is reduced after masking.
+            let predictions = if self.defer_selection {
+                // Depend on the output so Fusion drains the entire graph on warmup.
+                logits
+                    .clone()
+                    .slice([0..1, 0..width, 0..1])
+                    .reshape([1, width])
+                    .equal_elem(0.)
+                    .int()
+            } else {
+                logits.clone().argmax(2).reshape([1, width])
+            };
             // Adaptive sessions already have the draft IDs. Fixed sessions
             // read them alongside the predictions in the same transfer.
             let ids = if self.policy.is_some() {

@@ -28,6 +28,20 @@ pub trait TokenConstraint {
         winner: Option<u32>,
         scores: impl FnOnce() -> Result<Vec<f32>>,
     ) -> Result<Option<u32>>;
+    /// Dense rows are consumed synchronously before the next verifier replay.
+    /// Opting in bypasses the unrestricted target argmax and draft fast path.
+    fn device_selection(&self) -> bool {
+        false
+    }
+    fn select_device(
+        &self,
+        _cursor: &mut Self::Cursor,
+        _bytes: &mut Vec<u8>,
+        _rejected: &mut usize,
+        _scores: Tensor<1>,
+    ) -> Result<Option<u32>> {
+        bail!("missing device constraint selector")
+    }
     fn screen<'a>(&'a self, _prefix: &[u8], _draft: &[u32]) -> Vec<&'a [u8]> {
         vec![]
     }

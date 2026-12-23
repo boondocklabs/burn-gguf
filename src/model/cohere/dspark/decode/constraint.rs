@@ -58,14 +58,28 @@ fn select<C: TokenConstraint>(
     row: usize,
     scores: Option<&Tensor<3>>,
 ) -> Result<Option<u32>> {
-    let selected = grammar.select(semantics, bytes, rejected, Some(id), || {
-        Ok(scores
-            .context("missing target scores")?
-            .clone()
-            .slice([0..1, row..row + 1, 0..V])
-            .try_to_data()?
-            .try_to_vec::<f32>()?)
-    })?;
+    let selected = if grammar.device_selection()
+        && let Some(logits) = scores
+    {
+        grammar.select_device(
+            semantics,
+            bytes,
+            rejected,
+            logits
+                .clone()
+                .slice([0..1, row..row + 1, 0..V])
+                .reshape([V]),
+        )?
+    } else {
+        grammar.select(semantics, bytes, rejected, Some(id), || {
+            Ok(scores
+                .context("missing target scores")?
+                .clone()
+                .slice([0..1, row..row + 1, 0..V])
+                .try_to_data()?
+                .try_to_vec::<f32>()?)
+        })?
+    };
     ensure!(
         selected.is_none_or(|candidate| (candidate as usize) < V),
         "adapter token outside vocabulary"
@@ -110,6 +124,7 @@ impl<'a, 'm, C: TokenConstraint> ConstrainedSession<'a, 'm, C> {
         let context = ContextCache::new(&model.device, capacity, width, model.draft_length);
         let mut inner = Session::new(model, target, context, capacity, verification)?;
         inner.keep_scores = true;
+        inner.defer_selection = grammar.device_selection();
         inner.bound = capacity;
         model.target.prepare_graph_cache(
             &mut inner.target,
@@ -313,7 +328,8 @@ impl<'a, 'm, C: TokenConstraint> ConstrainedSession<'a, 'm, C> {
                         // checks, but never reuse one after a target mismatch.
                         let index = offset;
                         offset += 1;
-                        if !semantics.enabled()
+                        if !self.grammar.device_selection()
+                            && !semantics.enabled()
                             && let Some((p, _)) = screened
                             && index < checked.len()
                             && p[index + 1] == id
