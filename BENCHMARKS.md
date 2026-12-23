@@ -339,6 +339,37 @@ profiles now live with the Rust adapter in the Infer workspace.
 
 ## Qwen4-35B-A3B on RTX 4090
 
+### DeltaNet prefill at 1K
+
+On `ryzen.local`, warm prefill throughput improved **14.5%** with the
+same FP8 dense and INT8 expert paths. These are fresh runs of the
+[1K fixture](#optimized-1k-run) with 512-token chunks. Each run excludes
+the first 1K trial for shape setup. Earlier tables include that trial.
+
+| Build | Warm trials | Median prefill ms | Median prefill tok/s | Median decode tok/s |
+| --- | ---: | ---: | ---: | ---: |
+| FP8/INT8 baseline (`e053aac`) | 3 | 235.4 | 4,350.04 | 149.00 |
+| Shared DeltaNet preparation | 3 | 207.3 | 4,940.77 | 148.67 |
+| Shared preparation and tiled convolution | 4 | 205.6 | 4,981.89 | 148.91 |
+
+The [DeltaNet kernels](src/model/qwen/qwen35/kernel.rs) normalize Q and K
+once per token and key head, then store the two value heads' decay and
+beta gates alongside them. All 128 output coordinates reuse these values.
+This path requires grouped 128-wide heads, two value heads per key head,
+32-lane planes and at least 32 tokens. Convolution runs independent
+32-token tiles. Only the last tile writes the next history.
+
+Separate Nsight Systems traces of the second 1K trial showed recurrence
+falling from 56.15 ms to 25.69 ms including 0.39 ms of preparation.
+Convolution fell from 4.81 ms to 0.63 ms. Dense FP8 projections took
+56.9 ms, routed INT8 projections 51.8 ms and attention 19.6 ms.
+
+All 104 full logit vectors after the 1K prompt matched the saved
+`e053aac` output byte for byte. Graph and eager decode also matched
+exactly at those positions and on 16 steps after a 2,041-token prompt
+crossing the sparse attention transition. The convolution and recurrence
+CUDA tests cover partial tiles and compare final cache state.
+
 ### llama.cpp comparison at 1K
 
 On `ryzen.local`, llama.cpp processed the prompt **1.74× faster** and
