@@ -22,7 +22,7 @@ impl Linear {
             return Ok(Self(loader.tensor_gpu_typed(
                 key,
                 device,
-                crate::packed::TensorCoreMode::Prefill,
+                w.dense_mode,
                 false,
             )?));
         }

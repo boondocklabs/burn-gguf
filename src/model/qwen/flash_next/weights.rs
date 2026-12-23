@@ -27,6 +27,7 @@ struct Entry {
 #[derive(Clone)]
 pub struct Weights {
     maps: Arc<[Mmap]>,
+    pub(super) dense_mode: crate::packed::TensorCoreMode,
     pub(super) gguf: Option<crate::GgufLoader>,
     index: Arc<HashMap<String, Entry>>,
     pub config: Value,
@@ -54,6 +55,7 @@ impl Weights {
             "expected Qwen4 MoE"
         );
         Ok(Self {
+            dense_mode: crate::packed::TensorCoreMode::Prefill,
             gguf: Some(loader.clone()),
             maps: Arc::default(),
             index: Arc::default(),
@@ -159,6 +161,7 @@ impl Weights {
             maps.push(map);
         }
         Ok(Self {
+            dense_mode: crate::packed::TensorCoreMode::Off,
             gguf: None,
             maps: maps.into(),
             index: Arc::new(index),

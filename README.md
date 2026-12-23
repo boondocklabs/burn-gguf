@@ -57,9 +57,12 @@ and uses Q8_0 for dense projections. The GPU holds about 19.68 GiB of weights.
 Another 20.27 GiB of n-gram tables stay memory-mapped on the host. A local SSD
 helps with random lookups. The KV cache grows with the prompt, so the full
 checkpoint context length can exceed a 24 GiB card's capacity. CUDA prefill
-uses chunks of up to 512 tokens and, on supported devices, groups tokens by
-expert for FP16 tensor-core projections with FP32 accumulation. Other
-backends retain 128-token chunks. Decode activations and KV state
+uses chunks of up to 512 tokens. On the RTX 4090, auto mode and
+`--prefill-precision fp8` cache E4M3 copies of eligible Q8_0 dense weights
+for batches of at least 64 tokens. Routed projections use INT8 tensor cores
+with block-scaled activations and unpack the existing Q4_0 experts on demand.
+Use `--prefill-precision default` for the FP16 path with lower memory use.
+Other backends retain 128-token chunks. Decode activations and KV state
 stay in F32. CUDA sessions warm up on two decode tokens and replay a graph
 through token 2,048. Longer contexts use eager decode with the same cache.
 Vision and multi-token prediction weights are omitted. See the

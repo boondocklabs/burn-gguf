@@ -541,7 +541,7 @@ impl PackedWeight {
         // Q4_0 has a grouped tensor-core path for routed prefill only.
         // Keep single-token dispatch on the dedicated SIMD32 kernel.
         let q4_prefill = tokens > 1
-            && self.tensor_cores == TensorCoreMode::Prefill
+            && self.tensor_cores.precision(tokens).uses_tensor_cores()
             && self.desc.format.id() == gguf_rs::GGMLType::Q4_0 as u32;
         if (self.typed_kernels || q4_prefill) && !self.q8_activations {
             return Tensor::from_dispatch(Dispatch::gguf_typed_routed_matmul(
@@ -1447,7 +1447,7 @@ fn launch_routed(
         && experts <= 256
         && typed
             .as_ref()
-            .is_some_and(|opts| opts.precision == PackedMatmulPrecision::F16)
+            .is_some_and(|opts| opts.precision.uses_tensor_cores())
         && crate::target::Target::cube(&lhs.device) == crate::target::Target::Cuda
         && typed::supports_tensor_core(&lhs.client);
     if !q8_activations

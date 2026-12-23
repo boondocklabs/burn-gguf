@@ -2370,13 +2370,25 @@ fn paired_q8_decode_matches_individual_cuda() {
 #[test]
 #[ignore = "requires CUDA"]
 fn q4_0_routed_decode_and_prefill_match_host_cuda() {
+    check_q4_routes(TensorCoreMode::Prefill);
+}
+
+#[cfg(feature = "cuda")]
+#[test]
+#[ignore = "requires CUDA INT8 tensor cores"]
+fn q4_0_routed_int8_matches_block_reference_cuda() {
+    check_q4_routes(TensorCoreMode::QuantizedPrefill);
+}
+
+#[cfg(feature = "cuda")]
+fn check_q4_routes(mode: TensorCoreMode) {
     let device = Device::cuda(0);
     let rows = 12;
     let experts = 4;
     for (cols, expanded) in [(2048usize, false), (512, true)] {
         let mut raw = vec![0u8; experts * rows * cols / 32 * 18];
         for (i, block) in raw.chunks_exact_mut(18).enumerate() {
-            let scale = (i % 13 + 1) as f32 / 256.;
+            let scale = (i % 13 + 1) as f32 / if i % 3 == 0 { -256. } else { 256. };
             block[..2].copy_from_slice(&half::f16::from_f32(scale).to_le_bytes());
             for (j, byte) in block[2..].iter_mut().enumerate() {
                 *byte = (i * 17 + j * 29) as u8;
@@ -2386,14 +2398,14 @@ fn q4_0_routed_decode_and_prefill_match_host_cuda() {
         let dense = floats(decode_tensor(&raw, shape.clone(), gguf_rs::GGMLType::Q4_0).unwrap());
         let weights = PackedWeight::from_gguf(&raw, shape, gguf_rs::GGMLType::Q4_0 as u32, &device)
             .unwrap()
-            .with_typed_kernels(TensorCoreMode::Prefill);
+            .with_typed_kernels(mode);
         // Multiple groups for expert 3, a partial group, repeated IDs
         // and invalid IDs exercise both input layouts and the scatter.
         let routes = [
             3i32, 0, 3, -1, 1, 3, 4, 3, 3, 0, 1, 3, 3, 3, 3, 3, 3, -2, 0, 0,
         ];
-        let routes = routes.repeat(5);
-        for tokens in [1, 2, 5, 25] {
+        let routes = routes.repeat(26);
+        for tokens in [1, 2, 5, 25, 129] {
             let routes = &routes[..tokens * 4];
             let n = if expanded { routes.len() } else { tokens };
             let values: Vec<_> = (0..n * cols)
@@ -2402,6 +2414,15 @@ fn q4_0_routed_decode_and_prefill_match_host_cuda() {
             let x = Tensor::from_data(TensorData::new(values.clone(), [n, cols]), &device);
             let ids = Tensor::from_data(TensorData::new(routes.to_vec(), [tokens, 4]), &device);
             let result = floats(weights.routed_matmul(x, ids, expanded).into_data());
+            let mut values = values;
+            if mode == TensorCoreMode::QuantizedPrefill && tokens > 1 {
+                for block in values.chunks_exact_mut(32) {
+                    let scale = block.iter().map(|v| v.abs()).fold(0f32, f32::max) / 127.;
+                    for v in block {
+                        *v = (*v / scale).round_ties_even() * scale;
+                    }
+                }
+            }
             for (r, &id) in routes.iter().enumerate() {
                 for row in 0..rows {
                     let y = result[r * rows + row];
@@ -2412,9 +2433,81 @@ fn q4_0_routed_decode_and_prefill_match_host_cuda() {
                     let w = (id as usize * rows + row) * cols;
                     let offset = if expanded { r * cols } else { r / 4 * cols };
                     let expected: f32 = (0..cols).map(|i| dense[w + i] * values[offset + i]).sum();
-                    assert_eq!(y, expected);
+                    if mode == TensorCoreMode::QuantizedPrefill && tokens > 1 {
+                        assert!(
+                            (y - expected).abs() < 0.0001,
+                            "{y} vs {expected} at {r},{row}"
+                        );
+                    } else {
+                        assert_eq!(y, expected);
+                    }
                 }
             }
+        }
+    }
+}
+
+#[cfg(feature = "cuda")]
+#[test]
+#[ignore = "requires FP8 tensor cores"]
+fn q8_0_fp8_dense_prefill_matches_exact_rows_cuda() {
+    let device = Device::cuda(0);
+    let DispatchDevice::Cube(cube) = device.as_dispatch() else {
+        unreachable!()
+    };
+    if !typed::fp8::supports(&cube.client(), 256) {
+        return;
+    }
+    // Use exact E4M3 ratios with varying signs and a zero weight row.
+    let mut raw = vec![0u8; 65 * 8 * 34];
+    for (i, block) in raw.chunks_exact_mut(34).enumerate() {
+        let row = i / 8;
+        let scale = if row == 0 {
+            0.
+        } else {
+            (row % 5 + 1) as f32 / 128.
+        };
+        block[..2].copy_from_slice(&half::f16::from_f32(scale).to_le_bytes());
+        for (j, v) in block[2..].iter_mut().enumerate() {
+            *v = ([0i8, 32, -64, 16, -8][(j + i) % 5]) as u8;
+        }
+    }
+    let load = |mode| {
+        PackedWeight::from_gguf(&raw, Shape::new([65, 256]), 8, &device)
+            .unwrap()
+            .with_typed_kernels(mode)
+    };
+    let fast = load(TensorCoreMode::Fp8Prefill);
+    let reference = load(TensorCoreMode::Prefill);
+    assert!(fast.prefill_fp8(65, &device).is_some());
+    // One-hot inputs isolate every cached weight, independently of
+    // accumulation rounding. Compare them directly with the GGUF decoder.
+    let dense =
+        floats(decode_tensor(&raw, Shape::new([65, 256]), gguf_rs::GGMLType::Q8_0).unwrap());
+    let identity = Tensor::<2>::eye(256, &device);
+    let recovered = floats(fast.matmul(identity, 0).transpose().into_data());
+    assert_eq!(recovered.len(), dense.len());
+    for (&a, &b) in recovered.iter().zip(&dense) {
+        assert!((a - b).abs() < 1e-6, "packed weight {a} vs {b}");
+    }
+    for n in [1, 63, 65] {
+        let values = (0..n * 256)
+            .map(|i| [0f32, 0.25, -1., 0.5, -0.125, 1., 0.][i % 7])
+            .collect::<Vec<_>>();
+        let x = Tensor::from_data(TensorData::new(values.clone(), [n, 256]), &device);
+        let actual = floats(fast.matmul(x.clone(), 0).into_data());
+        let expected = floats(reference.matmul(x, 0).into_data());
+        if n < 64 {
+            assert_eq!(actual, expected);
+            continue;
+        }
+        // Use the same magnitude-relative MMA error bound as the FP8
+        // kernel reference test, including cancellation near zero.
+        for (i, (a, b)) in actual.iter().zip(expected).enumerate() {
+            let magnitude: f32 = (0..256)
+                .map(|k| (values[(i / 65) * 256 + k] * dense[(i % 65) * 256 + k]).abs())
+                .sum();
+            assert!((a - b).abs() <= 1e-3 * magnitude + 1e-6, "{a} vs {b}");
         }
     }
 }

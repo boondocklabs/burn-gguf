@@ -118,7 +118,7 @@ pub trait TextModel {
 pub enum PrefillPrecision {
     #[default]
     Default,
-    /// Use cached E4M3 operands for North's dense prefill when available.
+    /// Use cached E4M3 operands for North and Qwen4 dense prefill when available.
     Fp8,
 }
 
@@ -156,15 +156,26 @@ fn load_text_model_with_policy(
         "TurnSense is a sequence classifier. Load it with model::turnsense::TurnSense"
     );
     anyhow::ensure!(
-        prefill != Some(PrefillPrecision::Fp8) || arch == NorthMiniCode::ARCHITECTURE,
-        "FP8 prefill is available for North Mini Code"
+        prefill != Some(PrefillPrecision::Fp8)
+            || matches!(arch, NorthMiniCode::ARCHITECTURE | Qwen4::ARCHITECTURE),
+        "FP8 prefill is available for North Mini Code and Qwen4"
     );
     let template = ChatTemplate::from_gguf(loader)?;
     match arch {
         Qwen3::ARCHITECTURE => load_chat::<Qwen3>(loader, options, device, template, &QWEN3),
         Llama::ARCHITECTURE => load_plain::<Llama>(loader, options, device, template),
         Qwen35::ARCHITECTURE => load_chat::<Qwen35>(loader, options, device, template, &QWEN35),
-        Qwen4::ARCHITECTURE => load_chat::<Qwen4>(loader, options, device, template, &QWEN35),
+        Qwen4::ARCHITECTURE => Ok(Box::new(ChatDecoder {
+            model: Qwen4::load_with_prefill(
+                loader,
+                options,
+                device,
+                prefill != Some(PrefillPrecision::Default),
+            )?,
+            template,
+            style: &QWEN35,
+            device: device.clone(),
+        })),
         NorthMiniCode::ARCHITECTURE => {
             let fp8 = match prefill {
                 Some(PrefillPrecision::Default) => false,

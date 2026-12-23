@@ -9,7 +9,7 @@ use super::{
 use crate::{
     kernel::int8_matmul::{self as kernels, Int8Staging},
     quantized_format::gguf::{
-        Q4_K, Q6_K, Q6_K_PAIR_ALIGNED_ID, Q6_KPairAligned, block_dot::Int8MmaFormat,
+        Q4_0, Q4_K, Q6_K, Q6_K_PAIR_ALIGNED_ID, Q6_KPairAligned, block_dot::Int8MmaFormat,
     },
 };
 
@@ -160,6 +160,7 @@ fn launch_selected(
     activations: Option<CubeTensor>,
 ) -> bool {
     let launch = match format {
+        2 => launch::<Q4_0>,
         12 => launch::<Q4_K>,
         14 => launch::<Q6_K>,
         Q6_K_PAIR_ALIGNED_ID => launch::<Q6_KPairAligned>,

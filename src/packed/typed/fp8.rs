@@ -10,7 +10,7 @@ use crate::{
     },
     quantized_format::{
         PackedTensor, QuantFormat,
-        gguf::{F32, Q4_K, Q6_K, Q6_K_PAIR_ALIGNED_ID, Q6_KPairAligned},
+        gguf::{F32, Q4_K, Q6_K, Q6_K_PAIR_ALIGNED_ID, Q6_KPairAligned, Q8_0},
     },
 };
 
@@ -48,6 +48,7 @@ pub(in crate::packed) fn prepare_weights(
     columns: usize,
 ) -> (CubeTensor, CubeTensor) {
     let pack = match format {
+        8 => operand::<Q8_0>,
         12 => operand::<Q4_K>,
         14 => operand::<Q6_K>,
         Q6_K_PAIR_ALIGNED_ID => operand::<Q6_KPairAligned>,

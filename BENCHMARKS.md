@@ -339,6 +339,41 @@ profiles now live with the Rust adapter in the Infer workspace.
 
 ## Qwen4-35B-A3B on RTX 4090
 
+### FP8 dense and INT8 expert prefill at 1K
+
+On Ryzen's RTX 4090 the Qwen4 Q4_0 checkpoint reached **4,193.90 prefill
+tok/s** with the same [1K benchmark](#optimized-1k-run) and two 512-token
+chunks. The median improved 2.26× over the FP16 build. Both versions use
+the original packed weights at decode time.
+
+| Prefill path | Seconds for 1,024 tokens | Prefill tok/s | Decode tok/s |
+| --- | ---: | ---: | ---: |
+| FP16 (`f8e6ae8`) | 0.551 | 1,858.05 | 149.45 |
+| FP8 dense and INT8 experts | 0.244 | 4,193.90 | 149.35 |
+
+The three prefill times were 1.448, 0.244 and 0.234 seconds. The first
+trial included setup for new shapes. Loading and packing the weights are
+outside the timed region. Peak total GPU memory sampled every 200 ms during
+these trials was 23,589 MiB. The separate verification run reached
+23,793 MiB including the extra cache branch. The reduced headroom matters
+for longer prompts. In chat, `--prefill-precision default` selects the earlier
+FP16 path and skips the FP8 weight cache.
+
+Nsight Systems traces of the second 1K prompt showed dense projection
+kernel time falling from 238.4 to 57.5 ms and routed projections from
+190.7 to 53.7 ms. Activation packing added 5.5 ms. DeltaNet recurrence
+took 56.2 ms and attention prefill took 19.7 ms. The dense kernels use
+row-scaled E4M3 operands. The routed kernels group tokens by expert,
+unpack Q4_0 codes and correct the INT8 dot products for each block's
+scale and zero point. Neither path requires a new GGUF file.
+
+Compared with saved FP16 logits on 104 fixed decode inputs, the top
+token matched at 103 positions and was in the top five at all 104.
+Mean logit cosine similarity was 0.9737 (minimum 0.8190). These are
+fixture checks and generation can differ. Using the new prefill for
+both branches, graph and eager logits matched exactly on all 104 steps
+and on 16 steps spanning the sparse attention transition.
+
 ### Grouped Q4_0 expert prefill at 1K
 
 On Ryzen's RTX 4090, grouping token routes by expert and using the existing

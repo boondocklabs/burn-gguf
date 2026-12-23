@@ -111,13 +111,63 @@ impl DecoderModel for Qwen4 {
     type Cache = FlashNextCache;
 
     fn load_decoder(loader: &GgufLoader, options: LoadOptions, device: &Device) -> Result<Self> {
+        Self::load_with_prefill(loader, options, device, true)
+    }
+
+    fn decoder_session(&self, device: Device, _: usize) -> Box<dyn crate::TextSession + '_> {
+        if graph::supported(&device) {
+            Box::new(self.session(self.new_cache()))
+        } else {
+            crate::model::decoder::cached_session(self, device)
+        }
+    }
+
+    fn new_cache(&self) -> Self::Cache {
+        self.core.new_cache()
+    }
+    fn cache_position(cache: &Self::Cache) -> usize {
+        cache.ids.len()
+    }
+    fn prefill_chunk_size(&self, _: usize) -> usize {
+        if graph::supported(&self.core.device) {
+            512
+        } else {
+            128
+        }
+    }
+
+    fn append(&self, ids: Tensor<2, Int>, cache: &mut Self::Cache) -> Result<Tensor<3>> {
+        let last = self.forward_chunk(ids, cache)?;
+        Ok(self.core.readout(last).reshape([1, 1, VOCAB]))
+    }
+
+    fn append_without_logits(&self, ids: Tensor<2, Int>, cache: &mut Self::Cache) -> Result<()> {
+        self.forward_chunk(ids, cache).map(drop)
+    }
+}
+
+impl Qwen4 {
+    /// Use FP8 dense and INT8 expert prefill where supported, or select
+    /// the previous FP16 path explicitly. Decode always uses the GGUF weights.
+    pub fn load_with_prefill(
+        loader: &GgufLoader,
+        options: LoadOptions,
+        device: &Device,
+        fp8: bool,
+    ) -> Result<Self> {
         ensure!(!options.q8_activations, "Qwen4 requires F32 activations");
         ensure!(
             crate::kernel::capabilities::row_plane(device).is_some()
                 && crate::kernel::attention::supports_gqa(device, 256),
             "Qwen4 requires CubeCL with fixed planes and 256-thread GQA"
         );
-        let w = Weights::from_gguf(loader)?;
+        let mut w = Weights::from_gguf(loader)?;
+        let expert_mode = if fp8 {
+            w.dense_mode = TensorCoreMode::Fp8Prefill;
+            TensorCoreMode::QuantizedPrefill
+        } else {
+            TensorCoreMode::Prefill
+        };
         let c = &w.config["text_config"];
         for (key, n) in [
             ("num_hidden_layers", LAYERS),
@@ -169,13 +219,13 @@ impl DecoderModel for Qwen4 {
             let gate_up = loader.tensor_gpu_typed(
                 &format!("{prefix}.gate_up_proj"),
                 device,
-                TensorCoreMode::Prefill,
+                expert_mode,
                 false,
             )?;
             let down = loader.tensor_gpu_typed(
                 &format!("{prefix}.down_proj"),
                 device,
-                TensorCoreMode::Prefill,
+                expert_mode,
                 false,
             )?;
             ensure!(
@@ -191,39 +241,6 @@ impl DecoderModel for Qwen4 {
         })
     }
 
-    fn decoder_session(&self, device: Device, _: usize) -> Box<dyn crate::TextSession + '_> {
-        if graph::supported(&device) {
-            Box::new(self.session(self.new_cache()))
-        } else {
-            crate::model::decoder::cached_session(self, device)
-        }
-    }
-
-    fn new_cache(&self) -> Self::Cache {
-        self.core.new_cache()
-    }
-    fn cache_position(cache: &Self::Cache) -> usize {
-        cache.ids.len()
-    }
-    fn prefill_chunk_size(&self, _: usize) -> usize {
-        if graph::supported(&self.core.device) {
-            512
-        } else {
-            128
-        }
-    }
-
-    fn append(&self, ids: Tensor<2, Int>, cache: &mut Self::Cache) -> Result<Tensor<3>> {
-        let last = self.forward_chunk(ids, cache)?;
-        Ok(self.core.readout(last).reshape([1, 1, VOCAB]))
-    }
-
-    fn append_without_logits(&self, ids: Tensor<2, Int>, cache: &mut Self::Cache) -> Result<()> {
-        self.forward_chunk(ids, cache).map(drop)
-    }
-}
-
-impl Qwen4 {
     fn forward_chunk(&self, ids: Tensor<2, Int>, cache: &mut FlashNextCache) -> Result<Tensor<2>> {
         crate::model::decoder::validate_chunk(&ids, cache.ids.len(), CONTEXT)?;
         let tokens = ids
