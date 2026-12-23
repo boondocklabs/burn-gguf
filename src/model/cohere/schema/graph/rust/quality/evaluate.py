@@ -7,7 +7,6 @@ import sys
 import tempfile
 
 SYSROOT = Path(os.environ["NORTH_SYSROOT"]).resolve()
-OBJECT = Path(os.environ["NORTH_OBJECT"]).resolve(strict=True)
 BASE = ["bwrap", "--die-with-parent", "--unshare-all", "--new-session",
         "--clearenv", "--setenv", "PATH", "/usr/bin", "--dev", "/dev",
         "--tmpfs", "/tmp", "--ro-bind", "/usr/lib", "/usr/lib",
@@ -15,14 +14,16 @@ BASE = ["bwrap", "--die-with-parent", "--unshare-all", "--new-session",
         "--symlink", "usr/lib", "/lib", "--symlink", "usr/lib64", "/lib64"]
 
 
-def compile_rs(work, source, *flags):
+def compile_rs(work, source, *flags, library=None):
+    alias, path = library or ("binary", os.environ["NORTH_OBJECT"])
+    lib = Path(path).resolve(strict=True)
     cmd = BASE + ["--ro-bind", "/usr/libexec/gcc", "/usr/libexec/gcc",
                   "--setenv", "LD_LIBRARY_PATH", "/rust/lib",
                   "--ro-bind", "/usr/bin", "/usr/bin", "--ro-bind", SYSROOT,
-                  "/rust", "--ro-bind", OBJECT.parent, "/deps",
+                  "/rust", "--ro-bind", lib.parent, "/deps",
                   "--bind", work, "/work", "--chdir", "/work",
                   "/rust/bin/rustc", "-Clinker=gcc", "--edition=2024", "--crate-name=candidate",
-                  "--extern", f"binary=/deps/{OBJECT.name}",
+                  "--extern", f"{alias}=/deps/{lib.name}",
                   "-L", "dependency=/deps", *flags, "-o", "candidate", "-"]
     r = subprocess.run(cmd, input=source, text=True, capture_output=True, timeout=20)
     if r.returncode:

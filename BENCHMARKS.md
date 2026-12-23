@@ -1313,3 +1313,66 @@ use fully qualified paths and module-level constants, missing the
 prompt's requested elf import and parser-local constants. This policy
 addresses incorrect test fixtures for this inventory format. A guide
 for implementation bugs should freeze tests and permit program edits.
+
+### Blind API generation on ryzen.local
+
+Use the Linux prerequisites for the quality runner, offline Cargo, rustdoc
+and the same North model, DSpark, tokenizer and NORTH_SYSROOT. Choose a
+fresh output directory. Each prepare creates three new local Cargo
+dependencies, their rustdoc HTML, metadata, and separately held answer
+keys. The benchmark only reads the metadata and declaration index during
+generation. No generated source, compiler feedback or test results enter
+subsequent prompts.
+
+```sh
+RUNNER=src/model/cohere/schema/graph/rust/quality/novel.py
+export NORTH_NOVEL_DIR="$PWD/blind"
+python3 "$RUNNER" prepare
+"$BIN" unseen_api --ignored --nocapture
+NORTH_NOVEL_LOCALS=1 "$BIN" unseen_api --ignored --nocapture
+python3 "$RUNNER" score
+```
+
+Repeat with a new directory and NORTH_NOVEL_NAMES=letters to replace
+16 random hex characters with 14 random lowercase letters after the
+common f_ prefix. Five symbols per library have no documentation in the
+prompt. The model gets the crate alias, required wrapper signature and
+task. The three-call prompts give the type sequence u32 → u16 → u64 → u8.
+The typed version explicitly requests three annotated let bindings.
+The open version leaves the expression form to the model. The last two
+tasks ask for wrapping double and triple, opaque functions sharing a
+u32 → u32 signature.
+
+The unconstrained control is generated once per prompt per batch and
+scored against all three dependencies because it has no dependency
+information. Each constrained sample sees a fresh grammar for its
+dependency. The 512-token budget, greedy decoding and inputs are held
+constant. Each completed source is compiled as a library. A separate
+consumer compares the result with direct calls on seven edge inputs and
+256 generated inputs. The score counts a wrapper only if all 263 match.
+
+Results across six libraries, three per naming scheme, on ryzen.local.
+Each entry counts wrappers passing every input. No retries were enabled.
+
+| Prompt | Unconstrained | Function names by result type | Also restrict local arguments |
+| --- | ---: | ---: | ---: |
+| Pipeline, open expression form | 0/6 | 0/6 | 0/6 |
+| Pipeline, annotated bindings | 0/6 | 3/6 | 6/6 |
+| Double or triple, same signature | 0/12 | 0/12 | 6/12 |
+
+The plain control guessed nonexistent names. The open prompt emitted
+method chains without annotated bindings and never activated projection.
+With explicit types, name projection produced all 18 hidden identifiers.
+Five wrappers compiled. Three passed (two hex, one letters). The other
+three used literals instead of forwarding arguments, including one
+out-of-range u16. All twelve same-signature attempts with name projection
+alone hit the 512-token limit.
+
+With local argument constraints, only one in-scope value matched at
+each stage of the pipeline. All six wrappers passed. All twelve
+same-signature wrappers compiled, but each library's double and triple
+prompts selected the same function. Names and types carry no information
+about which opaque function implements each behavior. Some generated
+wrappers included comments despite the formatting instruction. The
+score measures functional correctness, not exact formatting. Fresh
+random names can change the results.

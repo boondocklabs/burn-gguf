@@ -213,8 +213,11 @@ fn external_projection() -> Result<()> {
 }
 
 fn fixture_docs() -> Result<RustdocSymbols> {
-    let metadata: serde_json::Value =
-        serde_json::from_slice(&std::fs::read(std::env::var("NORTH_METADATA")?)?)?;
+    dependency_docs(std::path::Path::new(&std::env::var("NORTH_METADATA")?))
+}
+
+fn dependency_docs(path: &std::path::Path) -> Result<RustdocSymbols> {
+    let metadata: serde_json::Value = serde_json::from_slice(&std::fs::read(path)?)?;
     let docs = std::path::Path::new(
         metadata["target_directory"]
             .as_str()
@@ -629,6 +632,112 @@ fn rust_quality() -> Result<()> {
                     std::fs::write(root.join(format!("{mode}_{case}.rs")), out.source)?;
                 }
                 Err(e) => println!("{mode} {case} failed: {e}"),
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires CUDA, North and quality/novel.py fixtures"]
+fn unseen_api() -> Result<()> {
+    use crate::model::cohere::dspark::{DSpark, RustSession};
+    let device = Device::cuda(0);
+    let loader = GgufLoader::open(&std::env::var("NORTH_GGUF")?)?;
+    let tokenizer =
+        Tokenizer::from_file(std::env::var("NORTH_TOKENIZER")?).map_err(anyhow::Error::msg)?;
+    let mut cfg = NorthConfig::from_gguf(&loader)?;
+    cfg.execution.tensor_cores = NorthTensorCores::Fp8Prefill;
+    let mut model = NorthMiniCode::new(cfg, &device);
+    model.load_gguf(&loader, &device)?;
+    let draft = DSpark::load(&model, std::env::var("NORTH_DSPARK")?)?;
+    let template = ChatTemplate::from_gguf(&loader)?;
+    let root = std::path::PathBuf::from(std::env::var("NORTH_NOVEL_DIR")?);
+    let tasks = [
+        (
+            "open",
+            "Implement pub fn transform(x: u32) -> u8 by chaining the three unary functions in novel that take u32 to u16, then u16 to u64, then u64 to u8.",
+        ),
+        (
+            "typed",
+            "Implement pub fn transform(x: u32) -> u8 by chaining the three unary functions in novel that take u32 to u16, then u16 to u64, then u64 to u8. Use three explicit let bindings of types u16, u64 and u8, each initialized by a direct novel:: call. Return the final binding.",
+        ),
+        (
+            "double",
+            "Implement pub fn transform(x: u32) -> u32 by calling the novel library function that doubles its input with wrapping arithmetic. Use an explicit let binding of type u32 initialized by a direct novel:: call. Return the binding.",
+        ),
+        (
+            "triple",
+            "Implement pub fn transform(x: u32) -> u32 by calling the novel library function that triples its input with wrapping arithmetic. Use an explicit let binding of type u32 initialized by a direct novel:: call. Return the binding.",
+        ),
+    ];
+    let mut prompts = Vec::new();
+    for (case, desc) in tasks {
+        let text = format!(
+            "Write only one Rust 2024 function in one Rust code fence. The external crate novel is available. Fully qualify every call with novel:: and do not import anything. {desc} No comments or tests."
+        );
+        let prompt = template.render(
+            &[ChatMessage {
+                assistant: false,
+                reasoning: String::new(),
+                text,
+            }],
+            "",
+            GenerationOptions {
+                thinking: Some(false),
+                ..Default::default()
+            },
+        )?;
+        let input = tokenizer
+            .encode(format!("{prompt}```rust\n"), false)
+            .map_err(anyhow::Error::msg)?;
+        prompts.push((case, input));
+    }
+    let locals = std::env::var_os("NORTH_NOVEL_LOCALS").is_some();
+    for trial in ["plain", "api0", "api1", "api2"] {
+        if locals && trial == "plain" {
+            continue;
+        }
+        let dir = root.join(trial);
+        let grammar = RustGrammar::new(&tokenizer)?;
+        let g = if trial == "plain" {
+            grammar.with_semantics(RustSemantics::Unconstrained)
+        } else {
+            let mut docs = dependency_docs(&dir.join("metadata.json"))?;
+            ensure!(docs.index_module("novel")? == 5, "unexpected API");
+            let functions = docs.indexed_functions("novel")?;
+            let grammar = if locals {
+                grammar.with_local_calls("novel", &functions)?
+            } else {
+                grammar.with_module_functions("novel", &functions)?
+            };
+            grammar
+                .with_semantics(RustSemantics::Cuda)
+                .with_symbols(std::sync::Arc::new(docs))
+        };
+        let dir = if locals {
+            let local = dir.join("locals");
+            std::fs::create_dir(&local)?;
+            local
+        } else {
+            dir
+        };
+        let mut session = RustSession::new(&draft, &g, 1024)?;
+        for (case, input) in &prompts {
+            use std::io::Write;
+            match session.generate(input.get_ids(), 512) {
+                Ok((out, _)) => {
+                    println!(
+                        "{trial} {case} tokens={} positions={} rows={} rejects={}",
+                        out.ids.len(),
+                        session.projection.positions,
+                        session.projection.rows,
+                        out.rejected
+                    );
+                    std::fs::File::create_new(dir.join(format!("{case}.rs")))?
+                        .write_all(out.source.as_bytes())?;
+                }
+                Err(e) => println!("{trial} {case} failed: {e}"),
             }
         }
     }

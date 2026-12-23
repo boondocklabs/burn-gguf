@@ -14,6 +14,7 @@ pub struct RustdocSymbols {
     roots: HashMap<String, PathBuf>,
     catalog: Catalog,
     integers: HashMap<String, String>,
+    functions: HashMap<String, Vec<String>>,
     constants: HashMap<String, Vec<String>>,
 }
 
@@ -28,6 +29,7 @@ impl RustdocSymbols {
                 .collect(),
             catalog: Catalog::default(),
             integers: HashMap::new(),
+            functions: Default::default(),
             constants: Default::default(),
         }
     }
@@ -147,6 +149,13 @@ impl RustdocSymbols {
                         .or_default()
                         .push(name.into());
                 }
+                if matches!(&ty,Type::Function{result,..} if matches!(result.as_ref(), Type::Named(_)))
+                {
+                    self.functions
+                        .entry(namespace.into())
+                        .or_default()
+                        .push(name.into());
+                }
                 self.catalog.insert(Symbol::new(namespace, name), ty);
                 count += 1;
             }
@@ -158,6 +167,23 @@ impl RustdocSymbols {
     /// Expressions, hidden initializers and unsupported types remain unknown.
     pub fn integer_value(&self, path: &str) -> Option<&str> {
         self.integers.get(path).map(String::as_str)
+    }
+
+    /// Closed call vocabulary for free functions with primitive results.
+    pub fn indexed_functions(&self, namespace: &str) -> Result<Catalog> {
+        let mut closed = Catalog::closed();
+        for name in self
+            .functions
+            .get(namespace)
+            .context("no indexed functions with primitive results")?
+        {
+            let key = Symbol::new(namespace, name);
+            let Lookup::Found(ty @ Type::Function { .. }) = self.lookup(&key) else {
+                anyhow::bail!("stale function index")
+            };
+            closed.insert(key, ty);
+        }
+        Ok(closed)
     }
 
     /// Opt into exactly the documented primitive constants in this module.

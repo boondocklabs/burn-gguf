@@ -629,3 +629,33 @@ the toolchain and dependencies for compilation and runs executables in
 fresh namespaces with time and resource limits. The initial rustc metadata
 checks still run in the caller's environment. Isolate the entire process
 when handling untrusted sources.
+
+### Constraining calls to unfamiliar Rust functions
+
+After indexing a dependency module with RustdocSymbols, opt into a closed
+set of documented free functions returning primitive types.
+
+```rust
+docs.index_module("novel")?;
+let functions = docs.indexed_functions("novel")?;
+let grammar = RustGrammar::new(&tokenizer)?
+    .with_semantics(RustSemantics::Cuda)
+    .with_local_calls("novel", &functions)?
+    .with_symbols(std::sync::Arc::new(docs));
+```
+
+Use `with_module_functions` instead of `with_local_calls` to leave
+arguments open. Both restrict token choices after a recognized qualified
+path such as `let a: u16 = novel::`. The expected result type selects a
+set of function names through the opening parenthesis. Registering a
+policy replaces the previous policy for that module.
+
+The optional local argument policy handles a single straight-line
+function with simple parameters and explicitly typed let statements.
+For direct, fully qualified unary calls it restricts the argument to
+visible bindings matching the primitive parameter type, ending with
+`);`. This excludes literals and expressions. If scope analysis fails
+or no matching binding exists, arguments stay open. The CPU prepares
+the candidate list and the GPU projects only those rows. The caller must
+still validate behavior, especially when several functions have the same
+signature. Neither policy forces the model to introduce a typed binding.

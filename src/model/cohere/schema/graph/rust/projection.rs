@@ -1,7 +1,7 @@
-//! Closed, typed constant references embedded in otherwise open Rust.
+//! Closed, typed constant and function references embedded in otherwise open Rust.
 use super::*;
 use crate::model::cohere::schema::semantic::{Lookup, Symbol, SymbolProvider, Type as Ty};
-use std::collections::BTreeMap;
+use std::{borrow::Cow, collections::BTreeMap};
 
 #[derive(Default, Debug, Clone, Copy)]
 pub struct ProjectionStats {
@@ -26,8 +26,15 @@ pub(super) struct References {
     // Suffix after the module name, including any consumed colons.
     table: HashMap<Vec<u8>, HashMap<String, Choices>>,
     max: usize,
+    locals: Option<UnaryLocals>,
 }
 
+struct UnaryLocals {
+    inputs: HashMap<String, String>,
+    vocab: HashMap<Vec<u8>, u32>,
+}
+
+#[derive(Clone)]
 pub(in crate::model::cohere) struct Choices {
     all: Vec<u32>,
     legal: Vec<u32>,
@@ -50,9 +57,49 @@ impl RustGrammar {
     /// Register an explicit constant vocabulary. External modules activate
     /// after the full namespace and :: so a bare word is never forced.
     pub fn with_module_constants(
+        self,
+        namespace: &str,
+        provider: &dyn SymbolProvider,
+    ) -> Result<Self> {
+        self.with_references(namespace, provider, false)
+    }
+
+    /// Restrict a direct call after a qualified path in a typed expression.
+    /// Select by primitive return type through the opening parenthesis.
+    /// Arguments remain open. Replaces any prior policy for this module.
+    pub fn with_module_functions(
+        self,
+        namespace: &str,
+        provider: &dyn SymbolProvider,
+    ) -> Result<Self> {
+        self.with_references(namespace, provider, true)
+    }
+
+    /// Opt into unary calls with a single in-scope primitive argument.
+    /// Applies to simple typed let bindings inside straight-line functions.
+    /// Unsupported scopes fall back to ordinary function name projection.
+    pub fn with_local_calls(self, namespace: &str, provider: &dyn SymbolProvider) -> Result<Self> {
+        let mut g = self.with_module_functions(namespace, provider)?;
+        let mut inputs = HashMap::new();
+        for name in provider.names(namespace).context("missing names")? {
+            if let Lookup::Found(Ty::Function { params, .. }) =
+                provider.lookup(&Symbol::new(namespace, &name))
+                && let [Ty::Named(input)] = params.as_slice()
+                && semantics::primitive(input) != Ty::Unknown
+            {
+                inputs.insert(name, input.clone());
+            }
+        }
+        let vocab = g.bytes.iter().map(|(&id, b)| (b.clone(), id)).collect();
+        g.references.last_mut().unwrap().locals = Some(UnaryLocals { inputs, vocab });
+        Ok(g)
+    }
+
+    fn with_references(
         mut self,
         namespace: &str,
         provider: &dyn SymbolProvider,
+        functions: bool,
     ) -> Result<Self> {
         ensure!(
             namespace.split("::").all(semantics::ident),
@@ -60,8 +107,8 @@ impl RustGrammar {
         );
         let names = provider
             .names(namespace)
-            .context("expected exhaustive module constants")?;
-        ensure!(!names.is_empty(), "empty constant catalog");
+            .context("expected exhaustive module vocabulary")?;
+        ensure!(!names.is_empty(), "empty reference catalog");
         let vocab: HashMap<&[u8], u32> = self
             .bytes
             .iter()
@@ -71,21 +118,29 @@ impl RustGrammar {
         let mut types = HashSet::new();
         let mut max = 0;
         for name in names {
-            ensure!(
-                semantics::ident(&name),
-                "expected simple ASCII constant name"
-            );
+            ensure!(semantics::ident(&name), "expected simple ASCII item name");
             let ty = match provider.lookup(&Symbol::new(namespace, &name)) {
                 Lookup::Found(t) => t,
                 Lookup::Unknown => Ty::Unknown,
-                Lookup::Missing => bail!("inconsistent constant snapshot"),
+                Lookup::Missing => bail!("inconsistent reference snapshot"),
+            };
+            let (ty, delimiter) = match (functions, ty) {
+                (true, Ty::Function { result, .. }) => {
+                    ensure!(
+                        matches!(result.as_ref(), Ty::Named(n) if semantics::primitive(n)!=Ty::Unknown),
+                        "expected primitive return type"
+                    );
+                    (*result, '(')
+                }
+                (true, _) => bail!("expected function signature for {name}"),
+                (false, ty) => (ty, ';'),
             };
             types.insert(ty.clone());
-            let path = format!("::{name};");
+            let path = format!("::{name}{delimiter}");
             let path = path.as_bytes();
             max = max.max(path.len());
             // Byte fallback makes each surviving prefix completable. Include
-            // merged tokens ending with a semicolon and common line endings.
+            // merged tokens ending with the delimiter and common line endings.
             for i in 0..path.len() {
                 ensure!(vocab.contains_key(&path[i..i + 1]), "missing byte fallback");
                 let next = prefixes.entry(path[..i].to_vec()).or_default();
@@ -144,6 +199,7 @@ impl RustGrammar {
             namespace: namespace.into(),
             table,
             max,
+            locals: None,
         });
 
         Ok(self)
@@ -153,7 +209,101 @@ impl RustGrammar {
         !self.references.is_empty()
     }
 
-    pub(in crate::model::cohere) fn choices(&self, bytes: &[u8]) -> Option<&Choices> {
+    pub(in crate::model::cohere) fn choices(&self, bytes: &[u8]) -> Option<Cow<'_, Choices>> {
+        if let Some(c) = self.reference(bytes) {
+            return Some(Cow::Borrowed(c));
+        }
+        if !self.references.iter().any(|r| r.locals.is_some()) {
+            return None;
+        }
+        self.local_argument(bytes).map(Cow::Owned)
+    }
+
+    fn local_argument(&self, bytes: &[u8]) -> Option<Choices> {
+        let open = bytes.iter().rposition(|&b| b == b'(')?;
+        let arg = bytes[open + 1..].trim_ascii_start();
+        if !arg
+            .iter()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b')'))
+        {
+            return None;
+        }
+        let before = std::str::from_utf8(&bytes[..open]).ok()?;
+        let (path, name) = before.rsplit_once("::")?;
+        let r = self
+            .references
+            .iter()
+            .find(|r| path.ends_with(&r.namespace))?;
+        let policy = r.locals.as_ref()?;
+        let ty = policy.inputs.get(name)?;
+        // Confirm a typed direct call, not text inside a comment or macro.
+        let expected = self.reference(&bytes[..open])?;
+        let paren = policy.vocab.get(b"(".as_slice())?;
+        if expected.legal.binary_search(paren).is_err() {
+            return None;
+        }
+        let lex = LexedStr::new(EDITION, before);
+        let words: Vec<_> = (0..lex.len())
+            .filter(|&i| !lex.kind(i).is_trivia())
+            .map(|i| lex.text(i))
+            .collect();
+        let words = words.strip_prefix(&["pub"]).unwrap_or(&words);
+        let ["fn", _, "(", rest @ ..] = words else {
+            return None;
+        };
+        let end = rest.iter().position(|t| *t == ")")?;
+        let mut bindings = BTreeMap::new();
+        for param in rest[..end].split(|t| *t == ",").filter(|p| !p.is_empty()) {
+            let [key, ":", t] = param else { return None };
+            bindings.insert(*key, *t);
+        }
+        let body = &rest[rest.iter().position(|t| *t == "{")? + 1..];
+        if body.iter().any(|t| matches!(*t, "{" | "}" | "!")) {
+            return None;
+        }
+        let mut stmts = body.split(|t| *t == ";");
+        let ["let", _, ":", _, "=", callee @ ..] = stmts.next_back()? else {
+            return None;
+        };
+        if callee.join("") != format!("{}::{name}", r.namespace) {
+            return None;
+        }
+        for stmt in stmts {
+            let ["let", key, ":", t, "=", ..] = stmt else {
+                return None;
+            };
+            bindings.insert(*key, *t);
+        }
+        let mut legal = vec![];
+        for (key, t) in bindings {
+            if t != ty || !semantics::ident(key) || key == "_" {
+                continue;
+            }
+            let spelling = format!("{key});");
+            let Some(tail) = spelling.as_bytes().strip_prefix(arg) else {
+                continue;
+            };
+            for i in 1..=tail.len() {
+                if let Some(&id) = policy.vocab.get(&tail[..i]) {
+                    legal.push(id);
+                }
+            }
+        }
+        legal.sort_unstable();
+        legal.dedup();
+        if legal.is_empty() {
+            return None;
+        }
+        Some(Choices {
+            all: legal.clone(),
+            legal,
+            full: expected.full,
+            #[cfg(test)]
+            module: expected.module,
+        })
+    }
+
+    fn reference(&self, bytes: &[u8]) -> Option<&Choices> {
         // Resolve the written module only after finding a possible suffix.
         // Keep the common non-reference path independent of source length.
         let max = self.references.iter().map(|r| r.max).max()?;
@@ -276,8 +426,11 @@ impl RustGrammar {
         let mut rows = Vec::with_capacity(draft.len() + 1);
         for &id in draft {
             let choices = self.choices(&prefix);
+            let invalid = choices
+                .as_ref()
+                .is_some_and(|r| r.legal.binary_search(&id).is_err());
             rows.push(choices);
-            if choices.is_some_and(|r| r.legal.binary_search(&id).is_err()) {
+            if invalid {
                 return ReferencePlan(rows);
             }
             let Some(piece) = self.bytes.get(&id) else {
@@ -319,7 +472,7 @@ impl RustGrammar {
     }
 }
 
-pub(in crate::model::cohere) struct ReferencePlan<'a>(Vec<Option<&'a Choices>>);
+pub(in crate::model::cohere) struct ReferencePlan<'a>(Vec<Option<Cow<'a, Choices>>>);
 
 impl ReferencePlan<'_> {
     pub(in crate::model::cohere) fn proposals(&self) -> usize {
@@ -516,6 +669,58 @@ mod tests {
     }
 
     #[test]
+    fn calls_stop_constraining_at_arguments() -> Result<()> {
+        let mut api = Catalog::closed();
+        for (name, result) in [("get", "u16"), ("get_x", "u32"), ("got", "u16")] {
+            api.insert(
+                Symbol::new("hidden", name),
+                Ty::Function {
+                    params: vec![Ty::Named("u8".into())],
+                    result: Box::new(Ty::Named(result.into())),
+                },
+            );
+        }
+        let g = grammar().with_module_functions("hidden", &api)?;
+        let choices = |s: &str| g.choices(s.as_bytes()).map(|c| c.legal.clone());
+        assert_eq!(choices("fn f(){let v:u16=hidden::g"), Some(vec![101, 111]));
+        assert_eq!(choices("fn f(){let v:u16=hidden::get"), Some(vec![40]));
+        assert_eq!(
+            choices("use hidden as h; fn f(){let v:u32=h::get"),
+            Some(vec![95])
+        );
+        for text in [
+            "fn f(){let v:u16=hidden::get(",
+            "fn f(){let v=hidden::",
+            "fn f(){let v:bool=hidden::",
+        ] {
+            assert_eq!(choices(text), None);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn unary_local_scope() -> Result<()> {
+        let mut api = Catalog::closed();
+        api.insert(
+            Symbol::new("ext", "f"),
+            Ty::Function {
+                params: vec![Ty::Named("u16".into())],
+                result: Box::new(Ty::Named("u8".into())),
+            },
+        );
+        let g = grammar().with_local_calls("ext", &api)?;
+        let prefix = "pub fn go(x:u16,z:u16)->u8 {let x:u32=0;let y:u16=3;let w:u8=ext::f(";
+        assert_eq!(g.choices(prefix.as_bytes()).unwrap().legal, [121, 122]);
+        assert_eq!(
+            g.choices(format!("{prefix}y").as_bytes()).unwrap().legal,
+            [41]
+        );
+        assert!(g.choices(format!("{prefix}y);").as_bytes()).is_none());
+        assert!(g.choices(b"fn go(x:u32){let w:u8=ext::f(").is_none());
+        Ok(())
+    }
+
+    #[test]
     fn typed_paths_keep_shared_prefixes() -> Result<()> {
         let mut api = Catalog::closed();
         api.insert(Symbol::new("crate", "FOO"), Ty::Named("bool".into()));
@@ -539,7 +744,7 @@ mod tests {
         assert_eq!(plan.proposals(), 4);
         assert!(!plan.active(0, 2));
         assert!(plan.active(2, 3));
-        assert_eq!(plan.0[4].unwrap().legal, [70, 128]);
+        assert_eq!(plan.0[4].as_ref().unwrap().legal, [70, 128]);
         let plan = g.plan(b"fn f(){let b:bool=crate::", &[128, 32]);
         assert_eq!(plan.proposals(), 2);
         assert!(!plan.active(1, 2));
