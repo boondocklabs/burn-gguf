@@ -1,0 +1,18 @@
+Write a complete Rust 2024 command-line program in one Rust code fence. Build a section-size report for a textual inventory. Use std and the object crate (version 0.37, renamed binary in Cargo.toml). Import binary::elf as elf and std::collections::BTreeMap. In your parser define three local constants with explicit type u32 initialized from elf::SHT_PROGBITS, elf::SHT_NOBITS and elf::SHT_STRTAB. Use these values in the parsed records and report.
+
+Read UTF-8 lines from stdin. Each nonempty line has exactly three whitespace-separated fields: section name, uppercase kind (PROGBITS, NOBITS, STRTAB), and unsigned decimal byte count (u64). Ignore blank lines and lines whose first non-whitespace character is #. Reject extra fields, invalid numbers and unknown kinds. Repeated section names are allowed. Use a Section struct, a parser returning Result, and a BTreeMap to group by numeric kind. Use checked addition for group and overall totals. On error report the one-based physical line number on stderr, exit nonzero, and emit no partial report.
+
+Expose fn report(input: &str) -> Result<String, String> for testing. Output one line per present kind sorted by numeric code: code, record count, total bytes separated by single spaces. End with TOTAL, record count, total bytes in the same format. End every line with a newline. For empty input the only line is TOTAL 0 0.
+
+Include at least eight unit tests covering sorting and grouping, empty input, comments, malformed input, unknown kind, negative size, maximum u64, and overflow across kinds. Keep it concise and idiomatic. No unsafe code or additional dependencies.
+
+Compiler feedback from the previous attempt: E0433 unresolved crate 'object' (the ONLY available name is binary), E0601 missing main, E0277 can't compare String with &String. Generate the entire corrected program. Start the file with these exact lines:
+use binary::elf as elf;
+use std::collections::BTreeMap;
+use std::io::{self, Read};
+
+const PROGBITS: u32 = elf::SHT_PROGBITS;
+const NOBITS: u32 = elf::SHT_NOBITS;
+const STRTAB: u32 = elf::SHT_STRTAB;
+
+The real numeric codes in ascending order are PROGBITS 1, STRTAB 3, NOBITS 8. Use those values in test expectations. Include fn main() before the tests. Read all stdin, call report, print successful output with print! or use eprintln! and std::process::exit(1) on error. Compare owned strings in tests. Output only the Rust file. Do not include Cargo.toml.

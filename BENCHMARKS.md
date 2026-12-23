@@ -1114,3 +1114,77 @@ In the separate CPU traces, the indexed prefill window contained 699 leaf
 samples before and 41 after. Burn Fusion execution policy accounted for
 160 of the original leaf samples and none in the shorter post-change
 window. These are sample counts, not exact function timings.
+
+### Generating a section inventory CLI
+
+This workload asks North to write a Rust 2024 program from a specification.
+It reads text records, groups them by ELF section type using a BTreeMap,
+checks u64 totals for overflow, and reports errors with physical line
+numbers. The prompt requests eight tests. The benchmark uses the same
+Cargo alias fixture, model paths and rustdoc environment as
+`external_projection`. It indexes `binary::elf` and enables typed constant
+projection. Use a new output path for each run.
+
+```sh
+NORTH_RUST_SECTIONS=1 NORTH_SEMANTICS=cuda NORTH_RUNS=3 \
+  NORTH_RUST_OUTPUT=sections.rs "$BIN" long_rust_program --ignored --nocapture
+```
+
+The default prompt in `src/model/cohere/schema/graph/rust/sections.txt`
+includes feedback from the first attempt. To repeat the first attempt,
+set `NORTH_RUST_PROMPT` to the portion before “Compiler feedback” with
+trailing whitespace removed. The benchmark parses generated source and
+checks token parity. Review generated code before compiling or executing
+it separately.
+
+On ryzen.local, the initial 470-token prompt yielded 184 lines and 1,322
+output tokens. Median request time was 3.669 s (360.29 tok/s) after
+warmup. The output parsed, but used `object::elf` despite the Cargo rename,
+omitted main and compared String with &String in a test. The unknown path
+remained open and no projection subsets activated. The retry supplied the
+correct imports, three constant declarations, their documented numeric
+values and compiler feedback.
+
+The 679-token retry generated 189 lines and 1,306 tokens in 3.565 s
+(366.31 tok/s). It used the intended aliases. The head scored 384 rows
+at 22 typed positions. Rust rejected a Copy derive on a struct containing
+String (E0204). After removing that derive in a diagnostic copy only,
+six of eight generated tests passed. The failures involved comment
+handling and an extra newline in the expected output.
+
+For a third generation, append a blank line and the following feedback
+to the default prompt via `NORTH_RUST_PROMPT`.
+
+```text
+Additional feedback: do not derive Copy on Section (E0204 because String is not Copy). Use #[derive(Debug)] only. In report, continue early for trimmed empty and # lines BEFORE calling parse_line. Include the physical line number in EVERY overflow error. Use single-line Rust strings containing explicit backslash-n escapes in tests, never multiline strings. Check your test arithmetic, for example "# hi\none PROGBITS 100\n\ntwo NOBITS 200\n" must produce "1 1 100\n8 1 200\nTOTAL 2 300\n".
+```
+
+This attempt exhausted the 4,096-token limit. A fourth attempt with a
+shorter specification generated a 160-line CLI (1,245 tokens, 3.299 s,
+377.35 tok/s). The executable built but printed count before code. It
+passed 1/103 valid and 12/12 invalid independent cases. The generated
+unit tests failed to compile with E0277.
+
+The fifth prompt specified the exact formatting loop and requested
+literal expected strings in tests. To reproduce it, set
+`NORTH_RUST_PROMPT="$(cat src/model/cohere/schema/graph/rust/sections-guided.txt)"`
+alongside the sections benchmark settings.
+
+The fifth attempt generated 131 lines and 1,116 tokens from 629 prompt
+tokens. Three warm runs matched the initial token IDs. Median latency was
+2.988 s (373.48 tok/s), including prefill. DSpark accepted 839 of 1,064
+compared proposals. The semantic stack processed 82 batches and 38 checks.
+At 22 projected positions the head scored 384 rows and excluded 115
+spelling-compatible rows by type. The decoder recorded no post-selection
+rejections. Pruned logits are unobserved, so these exclusions do not
+establish that a wrong-type token would have won.
+
+The unedited CLI passed 103 valid and 12 invalid independent cases. The
+valid set included 100 seeded random inventories compared against a Python
+reference, repeated names, comment and blank lines, CRLF, zero bytes and
+u64::MAX. Invalid cases checked nonzero exit, empty stdout and the physical
+line number on stderr, including both group and cross-group overflow.
+Seven of eight model-written tests passed. For inputs of 5 and 7 bytes
+of type PROGBITS the grouping test expected one record totaling 5. Changing
+only its expected row to `1 2 12` made all eight pass. This was a guided
+retry with an explicit formatting example.

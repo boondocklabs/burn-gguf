@@ -21,7 +21,14 @@ fn long_rust_program() -> Result<()> {
     cfg.execution.tensor_cores = NorthTensorCores::Fp8Prefill;
     let mut model = NorthMiniCode::new(cfg, &device);
     model.load_gguf(&loader, &device)?;
-    let text = std::env::var("NORTH_RUST_PROMPT").unwrap_or_else(|_| TASK.into());
+    let sections = std::env::var_os("NORTH_RUST_SECTIONS").is_some();
+    let text = std::env::var("NORTH_RUST_PROMPT").unwrap_or_else(|_| {
+        if sections {
+            include_str!("sections.txt").trim_end().to_owned()
+        } else {
+            TASK.into()
+        }
+    });
     let prompt = ChatTemplate::from_gguf(&loader)?.render(
         &[ChatMessage {
             assistant: false,
@@ -46,6 +53,16 @@ fn long_rust_program() -> Result<()> {
         _ => bail!("unknown semantic mode"),
     };
     let grammar = RustGrammar::new(&tokenizer)?.with_semantics(mode);
+    let grammar = if sections {
+        let mut api = fixture_docs()?;
+        api.index_module("binary::elf")?;
+        let constants = api.indexed_constants("binary::elf")?;
+        grammar
+            .with_symbols(std::sync::Arc::new(api))
+            .with_module_constants("binary::elf", &constants)?
+    } else {
+        grammar
+    };
     let repetitions: usize = std::env::var("NORTH_RUNS")
         .unwrap_or_else(|_| "3".into())
         .parse()?;
@@ -79,6 +96,13 @@ fn long_rust_program() -> Result<()> {
             println!(
                 "semantics={mode:?} batches={} checks={}",
                 gpu.semantic_batches, gpu.semantic_checks
+            );
+            println!(
+                "prompt={} lines={} bytes={} projection={:?}",
+                prompt.len(),
+                output.source.lines().count(),
+                output.source.len(),
+                gpu.projection
             );
             syn::parse_file(&output.source)?;
             if i == 0 {
@@ -188,6 +212,22 @@ fn external_projection() -> Result<()> {
     projection_benchmark(true)
 }
 
+fn fixture_docs() -> Result<RustdocSymbols> {
+    let metadata: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(std::env::var("NORTH_METADATA")?)?)?;
+    let docs = std::path::Path::new(
+        metadata["target_directory"]
+            .as_str()
+            .context("missing target directory")?,
+    )
+    .join("doc");
+    RustdocSymbols::new(std::path::Path::new(&std::env::var("NORTH_SYSROOT")?)).with_dependencies(
+        &metadata,
+        "alias-example",
+        &docs,
+    )
+}
+
 fn projection_benchmark(external: bool) -> Result<()> {
     use crate::model::cohere::{
         dspark::{DSpark, RustSession},
@@ -232,15 +272,13 @@ fn projection_benchmark(external: bool) -> Result<()> {
     ] {
         api.insert(Symbol::new("crate", key), Ty::Named(ty.into()));
     }
-    let mut api_docs = RustdocSymbols::new(std::path::Path::new(
-        &std::env::var("NORTH_SYSROOT").unwrap_or_default(),
-    ));
+    let mut api_docs = if external {
+        fixture_docs()?
+    } else {
+        RustdocSymbols::new(std::path::Path::new(""))
+    };
     let modules = ["std::f32", "binary::elf"];
     if external {
-        let metadata: serde_json::Value =
-            serde_json::from_slice(&std::fs::read(std::env::var("NORTH_METADATA")?)?)?;
-        let docs = std::path::Path::new(metadata["target_directory"].as_str().unwrap()).join("doc");
-        api_docs = api_docs.with_dependencies(&metadata, "alias-example", &docs)?;
         use crate::model::cohere::schema::semantic::SymbolProvider;
         for ns in modules {
             api_docs.index_module(ns)?;

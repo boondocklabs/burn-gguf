@@ -1,0 +1,12 @@
+Generate a complete Rust 2024 program with 8 unit tests in a single Rust code block. No explanations. Start with:
+use binary::elf as elf;
+use std::collections::BTreeMap;
+use std::io::{self, Read};
+const PROGBITS: u32 = elf::SHT_PROGBITS;
+const NOBITS: u32 = elf::SHT_NOBITS;
+const STRTAB: u32 = elf::SHT_STRTAB;
+
+Implement fn report(input: &str) -> Result<String, String>. Loop over input.lines().enumerate(). Trim each line, continue if empty or starts with #. Parse each remaining line into a Section struct (kind: u32, size: u64) via a helper. Require exactly 3 whitespace separated fields: ignored section name, kind (PROGBITS=1, NOBITS=8, STRTAB=3, uppercase only), decimal u64 byte size. Allow duplicate names. Use BTreeMap<u32,(usize,u64)> and checked_add for both group and overall byte totals. Reject malformed lines, extra fields, unknown kinds, negative sizes or overflow with the one-based physical line number in every error.
+Output one line per present kind sorted by numeric kind: code count bytes. Use exactly `for (code, (count, bytes)) in map { output.push_str(&format!("{code} {count} {bytes}\n")); }` to format these lines. Then TOTAL count bytes. Single spaces, newline at end of each line. Example "a NOBITS 10\nb PROGBITS 5\nc NOBITS 7\n" gives "1 1 5\n8 2 17\nTOTAL 3 22\n". Empty gives "TOTAL 0 0\n".
+Include fn main() which reads stdin into a String, calls report, prints successful output with print! or emits the error to stderr and exits 1 without printing partial output.
+End with #[cfg(test)] mod tests using super::* and eight short tests for grouping, empty input, comments, extra fields, unknown kind, negative size, u64::MAX, overflow across kinds. Use single-line string literals with \n escapes. Use assert_eq!(report(input).unwrap(), "literal") in successful tests. Do not use format! inside tests. Write out 18446744073709551615 as digits in the maximum test. Check the example above exactly. Avoid deriving Copy or using references to String in assert_eq!. No unsafe code.
