@@ -107,14 +107,16 @@ impl Mixer {
             rms_decode(h, &self.gamma)
         }
         .reshape([1, 4 * width]);
-        let gate = activation::sigmoid(
-            self.up
-                .apply(activation::silu(self.down.apply(xn.clone()) * 0.25)),
-        );
-        let inject = self
-            .inject
-            .as_ref()
-            .map(|p| activation::sigmoid(p.apply(xn.clone()) * 0.25).reshape([4, 1]) * 2.0);
+        let (down, inject) = if let Some(p) = &self.inject {
+            let (down, raw) = self.down.0.decode_pair(&p.0, xn.clone());
+            (
+                down,
+                Some(activation::sigmoid(raw * 0.25).reshape([4, 1]) * 2.0),
+            )
+        } else {
+            (self.down.apply(xn.clone()), None)
+        };
+        let gate = activation::sigmoid(self.up.apply(activation::silu(down * 0.25)));
         ((xn * gate).reshape([4, width]).mean_dim(0), inject)
     }
     fn mix_batch(&self, hidden: Tensor<3>) -> (Tensor<2>, Tensor<3>) {
@@ -377,10 +379,11 @@ impl Attention {
                     m.conv.clone(),
                     hist,
                 );
+                let (alpha, beta) = m.alpha.0.decode_pair(&m.beta.0, x.clone());
                 let (y, state) = gdn::delta_grouped(
                     qkv,
-                    m.alpha.apply(x.clone()).reshape([1, seq, values]),
-                    m.beta.apply(x.clone()).reshape([1, seq, values]),
+                    alpha.reshape([1, seq, values]),
+                    beta.reshape([1, seq, values]),
                     m.a.clone(),
                     m.bias.clone(),
                     state,
@@ -492,6 +495,14 @@ impl Block {
     }
 
     fn router_shared(&self, x: Tensor<2>) -> (Tensor<2>, Tensor<2>) {
+        if x.dims()[0] == 1 && self.router.0.is_q8() {
+            let (router, weight) = self.router.0.decode_pair(&self.sw.0, x.clone());
+            let (gate, up) = self.sg.0.decode_pair(&self.su.0, x);
+            return (
+                router,
+                self.sd.apply(activation::silu(gate) * up) * activation::sigmoid(weight),
+            );
+        }
         (self.router.apply(x.clone()), self.shared(x))
     }
 

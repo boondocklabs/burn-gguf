@@ -1358,7 +1358,20 @@ fn gqa_impl(
     let vector_decode = vectorized_values && vectorized && dim == plane * 4;
     // Keep decode tiles small enough to retain the vectorized value pass
     // where its geometry allows it.
-    let part_keys = if decode && (vector_decode || keys <= 4 * PARTITION) {
+    // Qwen4 has only 16 query heads. Using 256 keys per block leaves
+    // half the SMs idle at 1K even though every block has 256 workers.
+    let qwen4_decode = decode
+        && seq == 1
+        && heads == 16
+        && kv == 2
+        && dim == 256
+        && keys <= 2048
+        && keys > 4 * PARTITION
+        && plane == 32
+        && crate::target::Target::cube(&q.device) == crate::target::Target::Cuda;
+    let part_keys = if qwen4_decode {
+        64
+    } else if decode && (vector_decode || keys <= 4 * PARTITION) {
         let sms = q
             .client
             .properties()

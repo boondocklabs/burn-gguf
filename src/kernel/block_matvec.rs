@@ -668,9 +668,81 @@ pub(crate) fn matvec_q8(
     #[comptime] rows: usize,
     #[comptime] columns: usize,
     #[comptime] tokens: usize,
+    #[comptime] unroll_decode: bool,
     #[comptime] vectorized_input: bool,
 ) {
     let row = CUBE_POS * (CUBE_DIM as usize / 32) + PLANE_POS as usize;
+    q8_row(
+        input,
+        words,
+        output,
+        row,
+        first_row,
+        rows,
+        columns,
+        tokens,
+        unroll_decode,
+        vectorized_input,
+    );
+}
+
+/// Schedule two projections together so narrow gates can run alongside
+/// larger matrices without a separate launch.
+#[cube(launch_unchecked)]
+pub(crate) fn matvec_q8_pair(
+    input: &Tensor<f32>,
+    left: &Tensor<u16>,
+    right: &Tensor<u16>,
+    a: &mut Tensor<f32>,
+    b: &mut Tensor<f32>,
+    #[comptime] left_rows: usize,
+    #[comptime] right_rows: usize,
+    #[comptime] columns: usize,
+    #[comptime] vectorized_input: bool,
+) {
+    let row = CUBE_POS * (CUBE_DIM as usize / 32) + PLANE_POS as usize;
+    if row < left_rows {
+        q8_row(
+            input,
+            left,
+            a,
+            row,
+            0,
+            left_rows,
+            columns,
+            1usize,
+            true,
+            vectorized_input,
+        );
+    } else {
+        q8_row(
+            input,
+            right,
+            b,
+            row - left_rows,
+            0,
+            right_rows,
+            columns,
+            1usize,
+            true,
+            vectorized_input,
+        );
+    }
+}
+
+#[cube]
+fn q8_row(
+    input: &Tensor<f32>,
+    words: &Tensor<u16>,
+    output: &mut Tensor<f32>,
+    row: usize,
+    first_row: usize,
+    #[comptime] rows: usize,
+    #[comptime] columns: usize,
+    #[comptime] tokens: usize,
+    #[comptime] unroll_decode: bool,
+    #[comptime] vectorized_input: bool,
+) {
     if row >= rows {
         terminate!();
     }
@@ -682,25 +754,38 @@ pub(crate) fn matvec_q8(
     for t in 0..tokens {
         sums[t] = 0.0f32;
     }
-    for i in 0..columns / 128 {
-        let block = (first_row + row) * (columns / 32) + i * 4 + lane / 8;
-        let scale = f32::cast_from(half::f16::reinterpret(words[block * 17]));
-        let pair = block * 17 + 1 + (lane % 8) * 2;
-        let mut weights = Array::<f32>::new(4usize);
-        #[unroll]
-        for j in 0usize..2 {
-            let bits = u32::cast_from(words[pair + j]);
-            let lo = (i32::cast_from(bits & 255) ^ 128) - 128;
-            let hi = (i32::cast_from(bits >> 8) ^ 128) - 128;
-            weights[j * 2] = scale * f32::cast_from(lo);
-            weights[j * 2 + 1] = scale * f32::cast_from(hi);
+    // Expose independent loads from several blocks while retaining the
+    // original accumulation order. Keep register use bounded for drafts.
+    let tiles = comptime!(
+        if unroll_decode && tokens == 1 && columns.is_multiple_of(1024) {
+            8usize
+        } else {
+            1usize
         }
+    );
+    for group in 0..columns / 128 / tiles {
         #[unroll]
-        for t in 0..tokens {
-            let x = load_quartet(input, t * columns + i * 128 + lane * 4, vectorized_input);
+        for tile in 0..tiles {
+            let i = group * tiles + tile;
+            let block = (first_row + row) * (columns / 32) + i * 4 + lane / 8;
+            let scale = f32::cast_from(half::f16::reinterpret(words[block * 17]));
+            let pair = block * 17 + 1 + (lane % 8) * 2;
+            let mut weights = Array::<f32>::new(4usize);
             #[unroll]
-            for j in 0usize..4 {
-                sums[t] += x.extract(j) * weights[j];
+            for j in 0usize..2 {
+                let bits = u32::cast_from(words[pair + j]);
+                let lo = (i32::cast_from(bits & 255) ^ 128) - 128;
+                let hi = (i32::cast_from(bits >> 8) ^ 128) - 128;
+                weights[j * 2] = scale * f32::cast_from(lo);
+                weights[j * 2 + 1] = scale * f32::cast_from(hi);
+            }
+            #[unroll]
+            for t in 0..tokens {
+                let x = load_quartet(input, t * columns + i * 128 + lane * 4, vectorized_input);
+                #[unroll]
+                for j in 0usize..4 {
+                    sums[t] += x.extract(j) * weights[j];
+                }
             }
         }
     }

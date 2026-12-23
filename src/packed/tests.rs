@@ -2325,3 +2325,43 @@ fn q4_decode_and_mixer_match_host() {
         assert_eq!(floats(w.matmul(x, 0).into_data()), expected);
     }
 }
+
+#[cfg(feature = "cuda")]
+#[test]
+#[ignore = "requires CUDA"]
+fn paired_q8_decode_matches_individual_cuda() {
+    let device = Device::cuda(0);
+    for (cols, rows, other) in [(8192usize, 256usize, 4usize), (2048, 256, 1), (384, 7, 3)] {
+        let make = |n: usize, seed: usize| {
+            let mut raw = vec![0u8; n * cols / 32 * 34];
+            for (i, block) in raw.chunks_exact_mut(34).enumerate() {
+                block[..2]
+                    .copy_from_slice(&half::f16::from_f32((i % 7 + 1) as f32 / 256.).to_le_bytes());
+                for (j, q) in block[2..].iter_mut().enumerate() {
+                    *q = (seed + i * 23 + j * 47) as u8;
+                }
+            }
+            PackedWeight::from_gguf(&raw, Shape::new([n, cols]), 8, &device)
+                .unwrap()
+                .with_typed_kernels(TensorCoreMode::Prefill)
+        };
+        let left = make(rows, 17);
+        let right = make(other, 123);
+        let input = Tensor::<2>::from_data(
+            TensorData::new(
+                (0..cols)
+                    .map(|i| (i % 31) as f32 / 16. - 1.)
+                    .collect::<Vec<_>>(),
+                [1, cols],
+            ),
+            &device,
+        );
+        let (a, b) = left.decode_pair(&right, input.clone());
+        for (actual, weight) in [(a, left), (b, right)] {
+            assert_eq!(
+                floats(actual.into_data()),
+                floats(weight.matmul(input.clone(), 0).into_data())
+            );
+        }
+    }
+}

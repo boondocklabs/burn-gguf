@@ -339,7 +339,36 @@ profiles now live with the Rust adapter in the Infer workspace.
 
 ## Qwen4-35B-A3B on RTX 4090
 
-### CUDA graph decode at 1K
+### Tuned CUDA graph decode at 1K
+
+With the same RTX 4090, Q4_0 checkpoint, prompt and 96 timed steps as
+the initial graph benchmark, median steady decode reached **133.82 tok/s**,
+up 24.4% from `4c437e4`. The three trials measured 134.05, 132.89 and
+133.82 tok/s. The first eight steps including setup took 1.161, 0.205
+and 0.220 seconds respectively.
+
+| CUDA graph version | Median prefill tok/s | Median decode tok/s |
+| --- | ---: | ---: |
+| Initial graph | 848.65 | 107.56 |
+| Unrolled Q8_0 loads | 847.72 | 111.07 |
+| Unrolled loads, paired projections, tuned RMS and attention | 849.52 | 133.82 |
+
+A separate Nsight Systems trace of the initial graph recorded 2,368 GPU
+kernels per replay. The 80 mixer injection projections took 0.53 ms/token,
+four-row RMS normalization took 0.50 ms/token and ten attention partition
+kernels took 0.82 ms/token. These are instrumented kernel timings.
+The tuned decoder schedules small projections alongside larger ones in
+the same grid, keeps four normalized input rows in registers during RMS
+reduction and uses 64-key attention tiles for 1,025–2,048 keys.
+
+With `QWEN4_BENCH_VERIFY=1`, the maximum absolute logit difference from
+the updated eager decoder was zero for all 104 steps at 1K and all 16
+steps spanning the sparse handoff. Compared with saved eager logits from
+`749def3`, all 104 top tokens matched and minimum cosine similarity
+exceeded 0.9999999999. See the reproduction command under
+[Optimized 1K run](#optimized-1k-run).
+
+### Initial CUDA graph decode at 1K
 
 On the same RTX 4090 with the same Q4_0 fixture and benchmark settings as
 the batched run below, CUDA graph replay increased median steady decode
