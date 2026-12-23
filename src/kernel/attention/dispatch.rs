@@ -679,8 +679,7 @@ impl AttentionBackend for CubeBackend {
         let ids = output(DType::I32);
         let plane = fixed_plane(&probabilities.client).unwrap_or(1);
         unsafe {
-            if !sigmoid
-                && (1..=8).contains(&tokens)
+            if (1..=8).contains(&tokens)
                 && experts == 128
                 && count == 8
                 && plane == 32
@@ -693,6 +692,7 @@ impl AttentionBackend for CubeBackend {
                     probabilities.clone().into_tensor_arg(),
                     weights.clone().into_tensor_arg(),
                     ids.clone().into_tensor_arg(),
+                    sigmoid,
                 );
                 return (weights, ids);
             }

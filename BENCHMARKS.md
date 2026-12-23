@@ -613,3 +613,55 @@ WHERE k.graphNodeId > 0
 GROUP BY k.shortName, k.gridX, k.gridY, k.blockX, k.blockY, k.registersPerThread
 ORDER BY total_ms DESC;
 ```
+
+### Expert weight loads and fused routing
+
+On the same RTX 4090, North Mini Code Q4_K_M used a single warp to
+compute sigmoid and select eight of 128 experts for one to eight tokens.
+The kernel ranks the rounded probabilities to preserve saturated ties
+and reconstructs winning weights from their keys. It avoids writing
+and rereading a 128-element probability tensor per token per layer.
+
+With the same `profile_dag` setup, the untraced 15-request median
+fell from 122.27 to 120.70 ms (1.3%). The token IDs matched. Nsight
+Systems traced 32,720 graph nodes versus 35,600 previously across
+one warmup and one repeat. The 2,880 removed launches correspond
+to 48 routed layers per token over 60 tokens. Summed graph kernel
+time fell from 198.68 to 194.81 ms.
+
+For aligned Q4_K expert down projections the single-token kernel now
+reads the 16-byte header in one vector load. Nsight Compute measured
+the following counters on one 2,048-block launch with 64 threads per
+block. The counters include all inputs to that kernel.
+
+| Q4_K routed down | Previous | Fused build |
+|---|---:|---:|
+| Global load instructions | 376,832 | 229,376 |
+| L1/TEX global load sectors | 2,023,424 | 1,875,968 |
+| L2 read sectors | 326,614 | 326,495 |
+| DRAM bytes read | 7,111,808 | 7,111,936 |
+| Mean graph node time across 1,440 launches | 9.90 µs | 9.71 µs |
+
+The reduction of 147,456 instructions is three loads per Q4_K block
+across eight experts, 2,048 rows and three blocks per row. L1/TEX
+load sectors dropped 7.3%. DRAM bytes were essentially unchanged.
+The baseline gate/up launch read 14,186,368 bytes from DRAM for
+14,155,776 bytes of selected weights. The model still evaluates every
+selected expert at the original precision.
+
+To repeat the counter collection, use the Nsight Compute command above
+with the Q4_K `routed_down` kernel name from the current Systems trace.
+Replace the section options with the following metrics.
+
+```sh
+--metrics dram__bytes_read.sum,l1tex__t_sectors_pipe_lsu_mem_global_op_ld.sum,lts__t_sectors_op_read.sum,gpu__time_duration.sum,smsp__sass_inst_executed_op_global_ld.sum
+```
+
+The separate seven-sample production DAG benchmark went from 121.76 to
+120.28 ms for minimum and 121.90 to 120.63 ms for maximum. The 51-token
+forced span went from 50.63 to 50.85 ms. All variants matched the
+reference IDs. In the open Rust benchmark the median of three warm
+requests was 7.975 s (213.68 output tokens/s). The generated 1,704
+tokens reproduced the original 177-line wordlab file byte for byte.
+The earlier open Rust measurement predates multiple kernel changes,
+so it does not isolate the effect of this fusion.

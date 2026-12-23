@@ -63,7 +63,7 @@ pub(in crate::packed) fn launch_routed_down(
             ids.into_tensor_arg(),
             weights.into_tensor_arg(),
             output.clone().into_tensor_arg(),
-            tokens > 1 && format == 12 && can_vectorize(&packed),
+            format == 12 && can_vectorize(&packed),
             tokens == 2 && rows.is_multiple_of(64) && format != 12,
             rows,
             columns,

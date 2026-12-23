@@ -316,7 +316,14 @@ mod tests {
     #[ignore = "requires CUDA"]
     fn prefill_sigmoid_topk_matches_burn_cuda() {
         let device = Device::cuda(0);
-        for (tokens, experts, count) in [(128, 128, 8), (1024, 128, 8), (33, 65, 5)] {
+        for (tokens, experts, count) in [
+            (1, 128, 8),
+            (2, 128, 8),
+            (8, 128, 8),
+            (128, 128, 8),
+            (1024, 128, 8),
+            (33, 65, 5),
+        ] {
             let values = (0..tokens * experts)
                 .map(|i| match i % 257 {
                     0 => f32::INFINITY,

@@ -352,7 +352,8 @@ impl NorthMoe {
         let autodiff = x.is_autodiff();
         let logits = self.router.forward(x);
         let experts = self.router.weight.as_ref().unwrap().desc.rows;
-        let (mut weights, ids) = if tokens >= 32
+        let (mut weights, ids) = if (tokens >= 32
+            || (tokens <= 8 && experts == 128 && self.top_k == 8))
             && !autodiff
             && experts <= 128
             && self.top_k <= 16

@@ -280,14 +280,31 @@ pub(super) fn update_positions(
 /// The high word of topk_key preserves FP32 order, mapping NaNs to
 /// zero. Resolve ties with the lowest ID, as in compact_topk.
 #[cube(launch_unchecked)]
-pub(super) fn top8(input: &Tensor<f32>, weights: &mut Tensor<f32>, ids: &mut Tensor<i32>) {
+pub(super) fn top8(
+    input: &Tensor<f32>,
+    weights: &mut Tensor<f32>,
+    ids: &mut Tensor<i32>,
+    #[comptime] sigmoid: bool,
+) {
     let row = CUBE_POS_X as usize;
     let lane = UNIT_POS_X as usize;
     let mut keys = Array::<u32>::new(4usize);
     #[unroll]
     for i in 0usize..4 {
         let id = i * 32 + lane;
-        keys[i] = u32::cast_from(topk_key(input[row * 128 + id], id) >> 32);
+        let value = input[row * 128 + id];
+        keys[i] = if comptime!(sigmoid) {
+            // Rank after rounding, including ties in the saturated tails.
+            // Nonnegative sigmoid scores are ordered by their raw bits.
+            let score = (-((-value).exp() + 1.0f32).ln()).exp();
+            select(
+                score == score,
+                u32::reinterpret(score) | 0x80000000u32,
+                0u32,
+            )
+        } else {
+            u32::cast_from(topk_key(value, id) >> 32)
+        };
     }
     #[unroll]
     for rank in 0usize..8 {
@@ -303,11 +320,12 @@ pub(super) fn top8(input: &Tensor<f32>, weights: &mut Tensor<f32>, ids: &mut Ten
         let winner = plane_min(id);
         if lane == 0 {
             ids[row * 8 + rank] = select(best == 0u32, -1i32, i32::cast_from(winner));
-            weights[row * 8 + rank] = select(
-                best == 0u32,
-                f32::NEG_INFINITY,
-                input[row * 128 + usize::cast_from(winner)],
-            );
+            let weight = if comptime!(sigmoid) {
+                f32::reinterpret(best & 0x7fffffffu32)
+            } else {
+                input[row * 128 + usize::cast_from(winner)]
+            };
+            weights[row * 8 + rank] = select(best == 0u32, f32::NEG_INFINITY, weight);
         }
         #[unroll]
         for i in 0usize..4 {
