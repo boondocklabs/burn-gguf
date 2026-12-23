@@ -81,11 +81,20 @@ pub(in crate::model::transcribe) async fn verify(
     // starts the first verification batch. Stale KV rows after pos are masked.
     const ROWS: usize = BATCH + 1;
     if !draft.is_empty() && prompt.len() == ROWS + 1 {
-        let (batch, predictions) = client
-            .capture(|| predict(ROWS))
-            .map_err(|e| anyhow::anyhow!("WebGPU verifier capture: {e:?}"))?;
-        // SAFETY: the same stream owns state, private KV and pinned outputs.
-        unsafe { batch.replay() }.map_err(|e| anyhow::anyhow!("WebGPU prefill: {e:?}"))?;
+        // The allocator cannot add a page inside a recording. Capture closes
+        // its window on error, so the identical dispatches can run eagerly.
+        let recorded = client.capture(|| predict(ROWS)).ok();
+        let batch = || -> Result<T<2, Int>> {
+            if let Some((graph, output)) = &recorded {
+                // SAFETY: this stream owns state, private KV and pinned outputs.
+                unsafe { graph.replay() }
+                    .map_err(|e| anyhow::anyhow!("WebGPU verifier replay: {e:?}"))?;
+                Ok(output.clone())
+            } else {
+                Ok(predict(ROWS))
+            }
+        };
+        let _ = batch()?;
         pos = ROWS;
         let mut current = prompt[pos];
         let mut rest = draft;
@@ -103,10 +112,9 @@ pub(in crate::model::transcribe) async fn verify(
                 (device, DType::I32),
             );
             let _ = Dispatch::nano_feed(state.clone().into_dispatch(), input.into_dispatch());
-            // SAFETY: feed and replay are ordered on one stream. Writes start
+            // Feed and replay are ordered on one stream. Writes start
             // at the first uncommitted KV row and cannot exceed LIMIT.
-            unsafe { batch.replay() }.map_err(|e| anyhow::anyhow!("WebGPU verify: {e:?}"))?;
-            let data = predictions.clone().into_data_async().await?;
+            let data = batch()?.into_data_async().await?;
             result.passes += 1;
             result.graph_passes += 1;
             result.proposed += n;
@@ -130,16 +138,15 @@ pub(in crate::model::transcribe) async fn verify(
         );
         let _ = Dispatch::nano_feed(state.clone().into_dispatch(), input.into_dispatch());
     }
-    let (graph, output) = client
-        .capture(|| {
-            let next = predict(1);
-            T::<1, Int>::from_dispatch(Dispatch::nano_feedback(
-                state.clone().into_dispatch(),
-                next.into_dispatch(),
-                prompt.len(),
-            ))
-        })
-        .map_err(|e| anyhow::anyhow!("WebGPU graph capture: {e:?}"))?;
+    let advance_one = || {
+        let next = predict(1);
+        T::<1, Int>::from_dispatch(Dispatch::nano_feedback(
+            state.clone().into_dispatch(),
+            next.into_dispatch(),
+            prompt.len(),
+        ))
+    };
+    let recorded = client.capture(advance_one).ok();
     // Planning can run the step once. Reset the cursor before the first
     // replay. The prompt is immutable and each step overwrites its KV slot.
     let _ = Dispatch::nano_reset(state.clone().into_dispatch(), pos);
@@ -151,11 +158,16 @@ pub(in crate::model::transcribe) async fn verify(
             // SAFETY: all inputs, mutable caches and outputs are private to
             // this clip or immutable model tensors. Replays and reads use
             // the same stream and the graph pins intermediate allocations.
-            if let Err(error) = unsafe { graph.replay() } {
-                let _ = client.sync().await;
-                anyhow::bail!("WebGPU graph replay: {error:?}");
+            if let Some((graph, _)) = &recorded {
+                if let Err(error) = unsafe { graph.replay() } {
+                    let _ = client.sync().await;
+                    anyhow::bail!("WebGPU graph replay: {error:?}");
+                }
+            } else {
+                let _ = advance_one();
             }
         }
+        let output = recorded.as_ref().map_or(&state, |(_, out)| out);
         let data = output.clone().into_data_async().await?;
         let ids = data.as_slice::<i32>()?;
         ensure!(
