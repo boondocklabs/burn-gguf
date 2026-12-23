@@ -339,6 +339,38 @@ profiles now live with the Rust adapter in the Infer workspace.
 
 ## Qwen4-35B-A3B on RTX 4090
 
+### F16 KV cache at 1K
+
+The Qwen4 decoder honors `LoadOptions::kv_f16` and defaults to F16.
+On `ryzen.local`, F16 increased warm prefill throughput by **11.1%**.
+The same binary ran both cache types with FP8 dense and INT8 expert
+prefill, 512-token chunks, and CUDA graph decode. Each row is the median
+of five warm trials after one setup trial. Peak total GPU memory was
+sampled every 200 ms during each six-trial run.
+
+| KV storage | Prefill ms | Prefill tok/s | Decode tok/s | Peak MiB |
+| --- | ---: | ---: | ---: | ---: |
+| F32 | 181.47 | 5,642.73 | 148.56 | 23,657 |
+| F16 | 163.35 | 6,268.86 | 149.94 | 23,507 |
+
+The ten full-attention layers each store two KV heads of width 256.
+At the initial capacity of 2,048 positions, one cache uses 40 MiB in
+F16 or 80 MiB in F32. Total GPU usage also includes the forked decode
+session, weights, temporary buffers and allocator reservations.
+The DeltaNet state and sparse attention index stay in F32.
+
+F16 and F32 agreed on the top token for 102 of 104 fixed decode inputs.
+The F32 winner was in the F16 top five at every step. Mean full-logit
+cosine similarity was 0.9844 (minimum 0.8452). This fixture does not
+measure general generation quality. F32 reproduced the previous build's
+logits byte for byte. F16 graph and eager logits matched exactly at 1K
+and for 16 steps crossing the sparse attention transition.
+
+To repeat the comparison, use the [1K fixture](#optimized-1k-run) and
+run the example twice with `QWEN4_BENCH_TRIALS=6` and
+`QWEN4_BENCH_KV=f32` or `QWEN4_BENCH_KV=f16`. Earlier Qwen4 results
+used F32 KV unless otherwise indicated.
+
 ### FP8 and INT8 projection tuning at 1K
 
 On `ryzen.local`, warm prefill throughput increased **13.2%**. Both builds
@@ -620,7 +652,7 @@ The optimized decoder batches prompt projections, n-gram convolution,
 attention and expert execution. It skips the output head for prompt chunks
 whose logits are discarded. Dense prefill uses FP16 tensor-core operands
 where supported. The 256-expert router and weighted reduction share kernels
-with North. The KV cache remains F32.
+with North. This run used F32 KV.
 
 The comparison between the baseline and batched eager decoder also replayed the same 104 fixed decode inputs outside the
 timed section. The highest-scoring token matched at all 104 positions. Mean
@@ -629,7 +661,7 @@ fixture and does not establish general model quality.
 
 ```sh
 git show b5d3945:README.md > /tmp/qwen4-fixture.txt
-QWEN4_BENCH_MAX_PROMPT=1024 QWEN4_BENCH_TRIALS=3 \
+QWEN4_BENCH_MAX_PROMPT=1024 QWEN4_BENCH_TRIALS=3 QWEN4_BENCH_KV=f32 \
   cargo run --locked --release --features chat-tui --example qwen4_bench -- \
   Qwen4-35B-A3B-Q4_0.gguf tokenizer.json /tmp/qwen4-fixture.txt
 ```

@@ -4,7 +4,7 @@ use super::{FlashNext, FlashNextCache, Ple, Weights, decode};
 use crate::packed::TensorCoreMode;
 use crate::{DecoderModel, GgufLoader, LoadOptions, Model, ModelInfo, PackedWeight};
 use anyhow::{Result, ensure};
-use burn::tensor::{Device, Int, IntDType, Tensor, TensorData, activation};
+use burn::tensor::{DType, Device, Int, IntDType, Tensor, TensorData, activation};
 
 mod graph;
 pub(super) mod mixer;
@@ -212,7 +212,12 @@ impl Qwen4 {
             embedding.shape() == [1, VOCAB, WIDTH],
             "invalid Qwen4 embedding"
         );
-        let core = FlashNext::from_weights(w, device, CONTEXT, None, true)?;
+        let kv_dtype = if options.kv_f16 {
+            DType::F16
+        } else {
+            DType::F32
+        };
+        let core = FlashNext::from_weights(w, device, CONTEXT, None, true, kv_dtype)?;
         let mut experts = Vec::with_capacity(LAYERS);
         for layer in 0..LAYERS {
             let prefix = format!("model.language_model.layers.{layer}.mlp.experts");

@@ -41,16 +41,24 @@ fn main() -> Result<()> {
         .map(|&t| t as i32)
         .collect();
     let device = Device::cuda(0);
+    let kv = std::env::var("QWEN4_BENCH_KV").unwrap_or_else(|_| "f16".into());
+    ensure!(
+        matches!(kv.as_str(), "f16" | "f32"),
+        "expected f16 or f32 KV"
+    );
     let model = Qwen4::load_decoder(
         &GgufLoader::open(&gguf)?,
         LoadOptions {
             q8_activations: false,
-            kv_f16: false,
+            kv_f16: kv == "f16",
         },
         &device,
     )?;
     let chunk = model.prefill_chunk_size(max_prompt);
-    eprintln!("loaded, chunk={chunk}, fixture tokens={}", encoded.len());
+    eprintln!(
+        "loaded, kv={kv}, chunk={chunk}, fixture tokens={}",
+        encoded.len()
+    );
     {
         let mut cold = model.new_cache();
         for part in tokens[..128].chunks(chunk) {

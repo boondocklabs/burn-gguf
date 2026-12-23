@@ -72,6 +72,7 @@ impl Qwen4Session<'_> {
 
     fn prepare(&mut self) {
         let d = &self.model.core.device;
+        let position = self.cache.ids.len();
         for state in self.cache.states.iter_mut().flatten() {
             match state {
                 State::Recurrent(h, s) => {
@@ -79,8 +80,9 @@ impl Qwen4Session<'_> {
                     *s = snapshot(s.clone());
                 }
                 State::Full(k, v, _) => {
-                    *k = snapshot(k.clone());
-                    *v = snapshot(v.clone());
+                    // Graph replay writes in place. Detach both caches from
+                    // the prompt snapshot while preserving their storage type.
+                    (*k, *v) = attn::cache_resize(k.clone(), v.clone(), k.dims()[2], position);
                 }
             }
         }

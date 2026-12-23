@@ -9,7 +9,7 @@ mod select_device;
 pub mod weights;
 use crate::packed::PackedWeight;
 use anyhow::{Context, Result, ensure};
-use burn::tensor::{Device, Shape, Tensor, TensorData, Transaction, activation};
+use burn::tensor::{DType, Device, Shape, Tensor, TensorData, Transaction, activation};
 use gguf_rs::GGMLType;
 use safetensors::Dtype;
 use std::sync::Arc;
@@ -277,6 +277,7 @@ struct Recurrent {
     bias: Tensor<1>,
 }
 struct Full {
+    kv_dtype: DType,
     q: Linear,
     k: Linear,
     v: Linear,
@@ -328,12 +329,20 @@ enum State {
     Full(Tensor<4>, Tensor<4>, qsa::Cache),
 }
 impl Attention {
-    fn load(w: &Weights, p: &str, d: &Device, full: bool, sparse: bool) -> Result<Self> {
+    fn load(
+        w: &Weights,
+        p: &str,
+        d: &Device,
+        full: bool,
+        sparse: bool,
+        kv_dtype: DType,
+    ) -> Result<Self> {
         let base = format!("{p}.{}", if full { "self_attn" } else { "linear_attn" });
         let proj = |n: &str| Linear::load(w, &format!("{base}.{n}.weight"), d);
         let vec = |n: &str| -> Result<Tensor<2>> { Ok(row(w.values(&format!("{base}.{n}"))?, d)) };
         Ok(if full {
             Self::Full(Full {
+                kv_dtype,
                 q: proj("q_proj")?,
                 k: proj("k_proj")?,
                 v: proj("v_proj")?,
@@ -428,8 +437,8 @@ impl Attention {
                         (k, v, index_cache)
                     }
                     None => (
-                        Tensor::zeros([1, 2, kv_capacity, 256], &d),
-                        Tensor::zeros([1, 2, kv_capacity, 256], &d),
+                        Tensor::zeros([1, 2, kv_capacity, 256], (&d, m.kv_dtype)),
+                        Tensor::zeros([1, 2, kv_capacity, 256], (&d, m.kv_dtype)),
                         qsa::Cache::default(),
                     ),
                     _ => unreachable!(),
@@ -815,7 +824,7 @@ impl FlashNext {
             context > 0 && context as u64 <= max_context,
             "Flash-Next context must be in 1..={max_context}"
         );
-        Self::from_weights(w, device, context, ngram_server, local_head)
+        Self::from_weights(w, device, context, ngram_server, local_head, DType::F32)
     }
 
     fn from_weights(
@@ -824,6 +833,7 @@ impl FlashNext {
         context: usize,
         ngram_server: Option<std::net::SocketAddr>,
         local_head: bool,
+        kv_dtype: DType,
     ) -> Result<Self> {
         let c = &w.config["text_config"];
         let mut blocks = Vec::new();
@@ -847,7 +857,14 @@ impl FlashNext {
             blocks.push(Block {
                 am: mix("attn")?,
                 fm: mix("mlp")?,
-                attention: Attention::load(&w, &p, device, full, context > qsa::DENSE_PREFIX)?,
+                attention: Attention::load(
+                    &w,
+                    &p,
+                    device,
+                    full,
+                    context > qsa::DENSE_PREFIX,
+                    kv_dtype,
+                )?,
                 router: lin("gate")?,
                 sg: lin("shared_expert.gate_proj")?,
                 su: lin("shared_expert.up_proj")?,

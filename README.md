@@ -62,9 +62,11 @@ uses chunks of up to 512 tokens. On the RTX 4090, auto mode and
 for batches of at least 64 tokens. Routed projections use INT8 tensor cores
 with block-scaled activations and unpack the existing Q4_0 experts on demand.
 Use `--prefill-precision default` for the FP16 path with lower memory use.
-Other backends retain 128-token chunks. Decode activations and KV state
-stay in F32. CUDA sessions warm up on two decode tokens and replay a graph
-through token 2,048. Longer contexts use eager decode with the same cache.
+Other backends retain 128-token chunks. Full attention stores keys and values
+in F16 by default. Use `--kv-cache-type f32` for full precision. Decode
+activations and DeltaNet state remain F32. CUDA sessions warm up on two
+decode tokens and replay a graph through token 2,048. Longer contexts
+use eager decode with the same cache.
 Vision and multi-token prediction weights are omitted. See the
 [RTX 4090 results](BENCHMARKS.md#qwen4-35b-a3b-on-rtx-4090).
 
