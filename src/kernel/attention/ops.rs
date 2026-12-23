@@ -342,11 +342,11 @@ pub(super) fn compact_topk(
     experts: usize,
     count: usize,
     #[comptime] plane: usize,
+    #[comptime] columns: usize,
     #[comptime] sigmoid: bool,
 ) {
     let row = CUBE_POS_X as usize;
     let lane = UNIT_POS_X as usize;
-    let columns = comptime!(128usize.div_ceil(plane));
     let mut used = Array::<bool>::new(columns);
     let mut scores = Array::<f32>::new(columns);
     #[unroll]

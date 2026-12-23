@@ -1,9 +1,9 @@
 //! Qwen4-35B-A3B text decoder. Dense projections and fused expert stacks
 //! stay packed on device. Only the n-gram lookup table stays on the host.
-use super::{FlashNext, FlashNextCache, Weights};
+use super::{FlashNext, FlashNextCache, Ple, Weights, decode};
 use crate::{DecoderModel, GgufLoader, LoadOptions, Model, ModelInfo, PackedWeight};
 use anyhow::{Result, ensure};
-use burn::tensor::{Device, Int, IntDType, Tensor, activation};
+use burn::tensor::{Device, Int, IntDType, Tensor, TensorData, activation};
 
 const VOCAB: usize = 248320;
 const WIDTH: usize = 2048;
@@ -18,18 +18,70 @@ struct Experts {
 
 impl Experts {
     fn apply(&self, x: Tensor<2>, logits: Tensor<2>) -> Tensor<2> {
-        let (scores, ids) = logits.topk_with_indices(TOP_K, 1);
+        let tokens = x.dims()[0];
+        let rows = tokens * TOP_K;
+        let (scores, ids) = crate::kernel::attention::topk(logits, TOP_K);
         let weights = activation::softmax(scores, 1);
         let gu = self
             .gate_up
             .routed_matmul(x, ids.clone(), false)
-            .reshape([TOP_K, 1024]);
-        let hidden = activation::silu(gu.clone().slice([0..TOP_K, 0..512]))
-            * gu.slice([0..TOP_K, 512..1024]);
+            .reshape([rows, 1024]);
+        let hidden =
+            activation::silu(gu.clone().slice([0..rows, 0..512])) * gu.slice([0..rows, 512..1024]);
         let out = self.down.routed_matmul(hidden, ids, true);
-        (out * weights.reshape([1, TOP_K, 1]))
-            .sum_dim(1)
-            .reshape([1, WIDTH])
+        crate::kernel::combine_expert_outputs(out, weights, tokens == 1).reshape([tokens, WIDTH])
+    }
+}
+
+impl Ple {
+    // Apply the four-tap, dilation-three convolution to an entire prompt
+    // chunk. Keep the last nine normalized rows in the decode cache layout.
+    fn qwen4_batch(
+        &self,
+        embedding: &[u8],
+        h: Tensor<3>,
+        hist: &mut std::collections::VecDeque<Tensor<2>>,
+    ) -> Tensor<3> {
+        let seq = h.dims()[0];
+        let d = h.device();
+        let e = Tensor::<2>::from_data(TensorData::new(decode(embedding), [seq, WIDTH]), &d);
+        let norm = |x: Tensor<3>, gamma: &Tensor<2>| {
+            let scale = (x.clone().square().mean_dim(2) + 1e-6).sqrt().recip();
+            x * scale * gamma.clone().unsqueeze_dim::<3>(0)
+        };
+        let key = norm(
+            self.key.apply(e.clone()).reshape([seq, 4, WIDTH]),
+            &self.gamma_key,
+        );
+        let query = norm(h.clone(), &self.gamma_query);
+        let dot = (query * key).sum_dim(2) / (WIDTH as f32).sqrt();
+        let gate = activation::sigmoid(dot.clone().sign() * dot.abs().clamp_min(1e-6).sqrt());
+        let gated = self.value.apply(e).reshape([seq, 1, WIDTH]) * gate;
+        let normalized = norm(gated.clone(), &self.gamma_conv).reshape([seq, 4 * WIDTH]);
+        let mut history = Vec::new();
+        if hist.len() < 9 {
+            history.push(Tensor::zeros([9 - hist.len(), 4 * WIDTH], &d));
+        }
+        history.extend(hist.drain(..).map(|t| t.reshape([1, 4 * WIDTH])));
+        history.push(normalized);
+        let all = Tensor::cat(history, 0);
+        let mut conv = Tensor::zeros([seq, 4 * WIDTH], &d);
+        for k in 0..4 {
+            let tap = self
+                .kernel
+                .clone()
+                .slice([0..4 * WIDTH, k..k + 1])
+                .reshape([1, 4 * WIDTH]);
+            conv = conv + all.clone().slice([3 * k..3 * k + seq, 0..4 * WIDTH]) * tap;
+        }
+        for i in seq..seq + 9 {
+            hist.push_back(
+                all.clone()
+                    .slice([i..i + 1, 0..4 * WIDTH])
+                    .reshape([4 * WIDTH, 1]),
+            );
+        }
+        h + gated + activation::silu(conv).reshape([seq, 4, WIDTH])
     }
 }
 
@@ -130,7 +182,22 @@ impl DecoderModel for Qwen4 {
     fn cache_position(cache: &Self::Cache) -> usize {
         cache.ids.len()
     }
+    fn prefill_chunk_size(&self, _: usize) -> usize {
+        128
+    }
+
     fn append(&self, ids: Tensor<2, Int>, cache: &mut Self::Cache) -> Result<Tensor<3>> {
+        let last = self.forward_chunk(ids, cache)?;
+        Ok(self.core.readout(last).reshape([1, 1, VOCAB]))
+    }
+
+    fn append_without_logits(&self, ids: Tensor<2, Int>, cache: &mut Self::Cache) -> Result<()> {
+        self.forward_chunk(ids, cache).map(drop)
+    }
+}
+
+impl Qwen4 {
+    fn forward_chunk(&self, ids: Tensor<2, Int>, cache: &mut FlashNextCache) -> Result<Tensor<2>> {
         crate::model::decoder::validate_chunk(&ids, cache.ids.len(), CONTEXT)?;
         let tokens = ids
             .clone()
@@ -142,21 +209,38 @@ impl DecoderModel for Qwen4 {
             "invalid Qwen4 token"
         );
         let embeddings = self.embedding.embedding(ids).reshape([tokens.len(), WIDTH]);
-        let mut last = None;
-        for (i, token) in tokens.into_iter().enumerate() {
-            let mut h = embeddings
-                .clone()
-                .slice([i..i + 1, 0..WIDTH])
-                .expand([4, WIDTH]);
-            let pos = cache.ids.len();
-            cache.ids.push(token as u32);
+        let seq = tokens.len();
+        let start = cache.ids.len();
+        cache.ids.extend(tokens.into_iter().map(|i| i as u32));
+        if seq == 1 {
+            let mut h = embeddings.expand([4, WIDTH]);
             for (l, b) in self.core.blocks.iter().enumerate() {
-                let (residual, x, inject) = self.core.before_experts(l, pos, h, cache)?;
+                let (residual, x, inject) = self.core.before_experts(l, start, h, cache)?;
                 let (logits, shared) = b.router_shared(x.clone());
                 h = residual + (shared + self.experts[l].apply(x, logits)) * inject;
             }
-            last = Some(h);
+            return Ok(h);
         }
-        Ok(self.core.readout(last.unwrap()).reshape([1, 1, VOCAB]))
+        let mut h = embeddings.reshape([seq, 1, WIDTH]).expand([seq, 4, WIDTH]);
+        let capacity = cache.kv_capacity(start + seq, CONTEXT);
+        for (l, b) in self.core.blocks.iter().enumerate() {
+            if l == self.core.ple_layer {
+                let e = self.core.ple.ngrams(
+                    &self.core.weights,
+                    &cache.ids[..start],
+                    &cache.ids[start..],
+                )?;
+                h = self.core.ple.qwen4_batch(&e, h, &mut cache.ple);
+            }
+            let (mixed, inject) = b.am.mix_batch(h.clone());
+            let attn = b
+                .attention
+                .apply(mixed, &mut cache.states[l], start, capacity)?;
+            h = h + attn.reshape([seq, 1, WIDTH]) * inject;
+            let (x, inject) = b.fm.mix_batch(h.clone());
+            let (logits, shared) = b.router_shared(x.clone());
+            h = h + (shared + self.experts[l].apply(x, logits)).reshape([seq, 1, WIDTH]) * inject;
+        }
+        Ok(h.slice([seq - 1..seq, 0..4, 0..WIDTH]).reshape([4, WIDTH]))
     }
 }

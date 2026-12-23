@@ -19,7 +19,12 @@ struct Linear(PackedWeight);
 impl Linear {
     fn load(w: &Weights, key: &str, device: &Device) -> Result<Self> {
         if let Some(loader) = &w.gguf {
-            return Ok(Self(loader.tensor_gpu(key, device)?));
+            return Ok(Self(loader.tensor_gpu_typed(
+                key,
+                device,
+                crate::packed::TensorCoreMode::Prefill,
+                false,
+            )?));
         }
         let [rows, cols] = *w.shape(key)? else {
             anyhow::bail!("invalid matrix {key}")
@@ -64,7 +69,7 @@ fn rms_decode(x: Tensor<2>, gamma: &Tensor<2>) -> Tensor<2> {
     rms(x, gamma)
 }
 
-fn rms_delta_prefill(x: Tensor<2>, gamma: &Tensor<2>) -> Tensor<2> {
+fn rms_fused(x: Tensor<2>, gamma: &Tensor<2>) -> Tensor<2> {
     if crate::kernel::capabilities::row_plane(&x.device()).is_some() {
         // Use a fixed row reduction for DeltaNet prefill. The generic fused
         // reduction can produce different results on its first and later runs.
@@ -73,6 +78,7 @@ fn rms_delta_prefill(x: Tensor<2>, gamma: &Tensor<2>) -> Tensor<2> {
     rms(x, gamma)
 }
 struct Mixer {
+    fused_rms: bool,
     gamma: Tensor<2>,
     down: Linear,
     up: Linear,
@@ -82,6 +88,7 @@ impl Mixer {
     fn load(w: &Weights, prefix: &str, device: &Device, head: bool) -> Result<Self> {
         let key = |name: &str| format!("{prefix}.{name}.weight");
         Ok(Self {
+            fused_rms: w.gguf.is_some(),
             gamma: row(w.values(&key("hc_norm"))?, device).reshape([4, w.hidden()]) + 1.0,
             down: Linear::load(w, &key("input_mix_weight_down"), device)?,
             up: Linear::load(w, &key("input_mix_weight_up"), device)?,
@@ -94,7 +101,12 @@ impl Mixer {
     }
     fn mix(&self, h: Tensor<2>) -> (Tensor<2>, Option<Tensor<2>>) {
         let width = self.gamma.dims()[1];
-        let xn = rms_decode(h, &self.gamma).reshape([1, 4 * width]);
+        let xn = if self.fused_rms {
+            rms_fused(h, &self.gamma)
+        } else {
+            rms_decode(h, &self.gamma)
+        }
+        .reshape([1, 4 * width]);
         let gate = activation::sigmoid(
             self.up
                 .apply(activation::silu(self.down.apply(xn.clone()) * 0.25)),
@@ -240,6 +252,7 @@ impl Ngrams {
 }
 
 struct Recurrent {
+    fused_rms: bool,
     qkv: Linear,
     z: Linear,
     alpha: Linear,
@@ -323,6 +336,7 @@ impl Attention {
                 .as_u64()
                 .context("missing value head count")? as usize;
             Self::Recurrent(Recurrent {
+                fused_rms: w.gguf.is_some(),
                 qkv: proj("in_proj_qkv")?,
                 z: proj("in_proj_z")?,
                 alpha: proj("in_proj_a")?,
@@ -375,10 +389,10 @@ impl Attention {
                 );
                 *past = Some(State::Recurrent(hist, state));
                 let y = y.reshape([seq * values, 128]);
-                let normalized = if seq == 1 {
+                let normalized = if seq == 1 && !m.fused_rms {
                     rms_decode(y, &m.norm)
                 } else {
-                    rms_delta_prefill(y, &m.norm)
+                    rms_fused(y, &m.norm)
                 };
                 m.out.apply(
                     normalized.reshape([seq, values * 128]) * activation::sigmoid(m.z.apply(x)),

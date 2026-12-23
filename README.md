@@ -57,8 +57,10 @@ and uses Q8_0 for dense projections. The GPU holds about 19.68 GiB of weights.
 Another 20.27 GiB of n-gram tables stay memory-mapped on the host. A local SSD
 helps with random lookups. The KV cache grows with the prompt, so the full
 checkpoint context length can exceed a 24 GiB card's capacity. The decoder
-processes one token at a time with F32 activations and KV state. Vision and
-multi-token prediction weights are omitted.
+prefills up to 128 tokens per chunk and uses FP16 tensor-core operands for
+batched dense projections on supported GPUs. Decode activations and KV state
+stay in F32. Vision and multi-token prediction weights are omitted. See the
+[RTX 4090 results](BENCHMARKS.md#qwen4-35b-a3b-on-rtx-4090).
 
 ### Speculative decoding with North Mini Code
 

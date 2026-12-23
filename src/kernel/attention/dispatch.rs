@@ -455,7 +455,7 @@ pub fn refresh_inputs(
 }
 
 pub fn topk(probabilities: Tensor<2>, count: usize) -> (Tensor<2>, Tensor<2, Int>) {
-    if probabilities.dims()[1] > 128 || count > 16 {
+    if probabilities.dims()[1] > 256 || count > 16 {
         return probabilities.topk_with_indices(count, 1);
     }
     select_topk(probabilities, count, false)
@@ -664,7 +664,7 @@ impl AttentionBackend for CubeBackend {
         let tokens = shape[0];
         let experts = shape[1];
         assert_eq!(probabilities.dtype, DType::F32);
-        assert!(experts > 0 && experts <= 128 && count > 0 && count <= experts && count <= 16);
+        assert!(experts > 0 && experts <= 256 && count > 0 && count <= experts && count <= 16);
         let shape = burn::tensor::Shape::new([tokens, count]);
         let output = |dtype| {
             CubeTensor::new_contiguous(
@@ -697,6 +697,7 @@ impl AttentionBackend for CubeBackend {
                 return (weights, ids);
             }
             if !sigmoid
+                && experts <= 128
                 && tokens == 1
                 && plane == 32
                 && probabilities.client.features().supports_type(UIntKind::U64)
@@ -723,6 +724,7 @@ impl AttentionBackend for CubeBackend {
                 experts,
                 count,
                 plane,
+                experts.next_power_of_two().max(128).div_ceil(plane),
                 sigmoid,
             );
         }
@@ -1711,7 +1713,7 @@ mod tests {
     }
 
     fn warp_topk_matches_reference_values_indices_and_ties(device: Device) {
-        for experts in [4usize, 32, 33, 127, 128] {
+        for experts in [4usize, 32, 33, 127, 128, 129, 256] {
             for tokens in [1usize, 3] {
                 for ties in [false, true] {
                     let values: Vec<f32> = (0..experts * tokens)

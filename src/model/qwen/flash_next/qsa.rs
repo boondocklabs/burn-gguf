@@ -131,7 +131,8 @@ impl Indexer {
             .reshape([seq, HEADS, blocks])
             .sum_dim(1)
             .reshape([seq, blocks]);
-        if seq > 1 && crate::kernel::attention::supports_gqa(&device, 256) {
+        // The optional indexed kernel specializes Flash-Next’s 24 query heads.
+        if width == 24 * 256 && seq > 1 && crate::kernel::attention::supports_gqa(&device, 256) {
             static INDEXED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
             if *INDEXED
                 .get_or_init(|| std::env::var("BURN_GGUF_FLASH_INDEXED_QSA").as_deref() == Ok("1"))
