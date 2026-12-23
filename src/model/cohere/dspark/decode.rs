@@ -165,7 +165,7 @@ struct Replay {
     output: Prediction,
 }
 pub(super) struct Session<'a, 'm> {
-    keep_scores: bool,
+    pub(super) keep_scores: bool,
     draft: Option<Replay>,
     verifiers: [Option<Replay>; 4],
     policy: Option<policy::Policy>,
@@ -399,6 +399,7 @@ impl<'a, 'm> Session<'a, 'm> {
         stats: &mut Generation,
         limit: usize,
         stop: &[u32],
+        filter: &mut Option<&mut dyn TokenFilter>,
     ) -> Result<bool> {
         self.verify_with(
             block,
@@ -407,7 +408,7 @@ impl<'a, 'm> Session<'a, 'm> {
             limit,
             None,
             |_, _, _, _| Ok(None),
-            |id, _, _| Ok((!stop.contains(&id)).then_some(id)),
+            |id, row, scores| Ok(filtered(filter,id,scores,row)?.filter(|id| !stop.contains(id))),
         )
     }
 

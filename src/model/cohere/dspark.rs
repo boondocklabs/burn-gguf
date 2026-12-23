@@ -25,6 +25,49 @@ const KV: usize = 8;
 const DIM: usize = 128;
 const MASK: u32 = 1;
 
+/// Stateful selection on committed target rows only. Return None to finish.
+/// The projector gathers the supplied vocabulary IDs and takes their argmax
+/// on the model device. A legal greedy winner needs no extra device work.
+pub trait TokenFilter {
+    fn select(
+        &mut self,
+        winner: u32,
+        project: &mut dyn FnMut(&[u32]) -> Result<u32>,
+    ) -> Result<Option<u32>>;
+}
+
+fn filtered(
+    filter: &mut Option<&mut dyn TokenFilter>,
+    winner: u32,
+    scores: Option<&Tensor<3>>,
+    row: usize,
+) -> Result<Option<u32>> {
+    let Some(f) = filter else {
+        return Ok(Some(winner));
+    };
+    let selected = f.select(winner, &mut |legal| {
+        ensure!(
+            !legal.is_empty() && legal.iter().all(|&id| (id as usize) < V),
+            "invalid candidate set"
+        );
+        let scores = scores.context("missing verifier logits")?;
+        let indices = tokens(legal, &scores.device())?.reshape([legal.len()]);
+        let best = scores
+            .clone()
+            .slice([0..1, row..row + 1, 0..V])
+            .reshape([V])
+            .select(0, indices)
+            .argmax(0)
+            .try_into_scalar::<i64>()?;
+        Ok(legal[best as usize])
+    })?;
+    ensure!(
+        selected.is_none_or(|id| (id as usize) < V),
+        "invalid selected token"
+    );
+    Ok(selected)
+}
+
 fn validate_config(config: &serde_json::Value) -> Result<()> {
     // Only the published North checkpoint layout is supported.
     let expected = serde_json::json!({
@@ -471,6 +514,18 @@ impl DSpark<'_> {
         prompt: &[u32],
         limit: usize,
         stop: &[u32],
+        progress: impl FnMut(&Generation) -> Result<bool>,
+    ) -> Result<Generation> {
+        self.generate_with_filter(prompt, limit, stop, None, progress)
+    }
+
+    /// Filter target predictions before comparing them to the draft.
+    pub fn generate_with_filter(
+        &self,
+        prompt: &[u32],
+        limit: usize,
+        stop: &[u32],
+        mut filter: Option<&mut dyn TokenFilter>,
         mut progress: impl FnMut(&Generation) -> Result<bool>,
     ) -> Result<Generation> {
         ensure!(
@@ -505,11 +560,12 @@ impl DSpark<'_> {
                 self.target_forward(self.target, tokens(chunk, &self.device)?, &mut target);
             context.append(self, taps, pos);
             if target.position == prompt.len() {
-                anchor = self
-                    .target
-                    .last_logits(x)
-                    .argmax(2)
-                    .try_into_scalar::<i64>()? as u32;
+                let scores = self.target.last_logits(x);
+                let winner = scores.clone().argmax(2).try_into_scalar::<i64>()? as u32;
+                let Some(id) = filtered(&mut filter, winner, Some(&scores), 0)? else {
+                    return Ok(result);
+                };
+                anchor = id;
             }
         }
         if stop.contains(&anchor) {
@@ -521,11 +577,13 @@ impl DSpark<'_> {
         }
         let mut session =
             decode::Session::new(self, target, context, prompt.len() + limit, verification)?;
+        session.keep_scores = filter.is_some();
         result.verification_width = session.width();
         while result.tokens.len() < limit {
             let draft = session.propose(anchor, &mut result)?;
             result.blocks += 1;
-            let more = session.verify(&draft, &mut anchor, &mut result, limit, stop)?;
+            let more =
+                session.verify(&draft, &mut anchor, &mut result, limit, stop, &mut filter)?;
             if !progress(&result)? || !more {
                 break;
             }
