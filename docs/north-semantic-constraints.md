@@ -38,10 +38,16 @@ Distinct histories can expand exponentially. `Budget` defaults to 65,536
 states and 1,000,000 edge trials. A build exceeding either bound returns an
 error. These bounds do not cap total bytes or provider cost.
 
+The [CUDA interpreter](../src/model/cohere/schema/semantic/device.rs)
+also executes individual transactions on live stacks. The
+[incremental Rust adapter](../src/model/cohere/schema/graph/rust/semantics.rs)
+feeds the same instructions to either the CPU or CUDA interpreter for
+selected Rust constructs. See [usage and limits](../INTEGRATION.md#incremental-rust-semantics).
+
 ## Design and extensions
 
-The remainder describes the design, including future work on incremental
-interpretation, grammar frontends, richer typing and open Rust. The API
+The remainder describes the design, including future work on
+grammar frontends, richer typing and broader Rust coverage. The API
 sketches and instruction names below are illustrative.
 
 ## The central invariant

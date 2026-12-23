@@ -1,6 +1,6 @@
 //! Reusable CUDA draft and target graphs for parser-constrained Rust.
 use super::*;
-use crate::model::cohere::schema::{RustGrammar, RustOutput};
+use crate::model::cohere::schema::{RustCursor, RustGrammar, RustOutput};
 
 pub struct RustSession<'a, 'm> {
     inner: Session<'a, 'm>,
@@ -8,17 +8,20 @@ pub struct RustSession<'a, 'm> {
     chunk: usize,
     screen: bool,
     shortened: usize,
+    pub semantic_batches: usize,
+    pub semantic_checks: usize,
 }
 
 fn select(
     grammar: &RustGrammar,
+    semantics: &mut RustCursor,
     bytes: &mut Vec<u8>,
     rejected: &mut usize,
     id: u32,
     row: usize,
     scores: Option<&Tensor<3>>,
 ) -> Result<Option<u32>> {
-    grammar.select(bytes, rejected, Some(id), || {
+    grammar.select(semantics, bytes, rejected, Some(id), || {
         Ok(scores
             .context("missing target scores")?
             .clone()
@@ -71,6 +74,8 @@ impl<'a, 'm> RustSession<'a, 'm> {
             chunk,
             screen: false,
             shortened: 0,
+            semantic_batches: 0,
+            semantic_checks: 0,
         })
     }
 
@@ -137,6 +142,7 @@ impl<'a, 'm> RustSession<'a, 'm> {
         };
         let mut bytes = vec![];
         let mut rejected = 0;
+        let mut semantics = self.grammar.cursor(&s.model.device)?;
         self.shortened = 0;
         while stats.tokens.len() < limit {
             if stats.tokens.is_empty() || !draft {
@@ -146,6 +152,7 @@ impl<'a, 'm> RustSession<'a, 'm> {
                 stats.verification_counts[0] += 1;
                 let Some(id) = select(
                     self.grammar,
+                    &mut semantics,
                     &mut bytes,
                     &mut rejected,
                     id,
@@ -185,14 +192,23 @@ impl<'a, 'm> RustSession<'a, 'm> {
                         // checks, but never reuse one after a target mismatch.
                         let index = offset;
                         offset += 1;
-                        if let Some((p, _)) = screened
+                        if !semantics.enabled()
+                            && let Some((p, _)) = screened
                             && index < checked.len()
                             && p[index + 1] == id
                         {
                             bytes.extend_from_slice(checked[index]);
                             return Ok(Some(id));
                         }
-                        select(self.grammar, &mut bytes, &mut rejected, id, row, scores)
+                        select(
+                            self.grammar,
+                            &mut semantics,
+                            &mut bytes,
+                            &mut rejected,
+                            id,
+                            row,
+                            scores,
+                        )
                     },
                 )? {
                     break;
@@ -203,6 +219,8 @@ impl<'a, 'm> RustSession<'a, 'm> {
             stats.tokens.len() < limit,
             "no complete Rust file before limit"
         );
+        self.semantic_batches = semantics.batches;
+        self.semantic_checks = semantics.checks;
         Ok((
             RustOutput {
                 ids: stats.tokens.clone(),

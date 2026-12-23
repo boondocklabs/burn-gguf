@@ -360,3 +360,76 @@ fn provider_benchmark() -> Result<()> {
     }
     Ok(())
 }
+
+#[cfg(feature = "cuda")]
+#[test]
+#[ignore = "requires CUDA"]
+fn device_stack_parity() -> Result<()> {
+    let device = Device::cuda(0);
+    let mut api = Catalog::closed();
+    api.insert(name("x"), int());
+    api.insert(
+        Symbol::member("Int", "test"),
+        Type::Function {
+            params: vec![int()],
+            result: Box::new(boolean()),
+        },
+    );
+    let mut gpu = DeviceStack::new(&device, 4)?;
+    let mut cpu = Env::default();
+    for (ops, ok) in [
+        (vec![EnterScope, Resolve(name("x")), Bind(name("y"))], true),
+        (vec![EnterScope, Push(boolean()), Bind(name("x"))], true),
+        (
+            vec![
+                LeaveScope,
+                Resolve(name("x")),
+                Expect(boolean()),
+                Check,
+                EndExpect,
+            ],
+            false,
+        ),
+        (
+            vec![
+                Resolve(name("x")),
+                Expect(boolean()),
+                Check,
+                EndExpect,
+                LeaveScope,
+            ],
+            true,
+        ),
+        (
+            vec![Resolve(name("y")), Member("test".into()), BeginCall],
+            true,
+        ),
+        (vec![EndCall], false),
+        (vec![Push(boolean()), Argument], false),
+        (
+            vec![
+                Push(int()),
+                Argument,
+                EndCall,
+                Expect(boolean()),
+                Check,
+                EndExpect,
+            ],
+            true,
+        ),
+        (vec![Resolve(name("absent"))], false),
+        (vec![LeaveScope], true),
+    ] {
+        let mut trial = cpu.clone();
+        assert_eq!(trial.apply_all(&ops, &api), ok);
+        assert_eq!(gpu.apply(&ops, &api)?, ok, "{ops:?}");
+        if ok {
+            cpu = trial;
+        }
+    }
+    assert!(gpu.balanced());
+    assert!(gpu.apply(&vec![EnterScope; 5], &api).is_err());
+    assert!(gpu.balanced());
+    assert!(gpu.apply(&[LeaveScope], &api).is_err());
+    Ok(())
+}

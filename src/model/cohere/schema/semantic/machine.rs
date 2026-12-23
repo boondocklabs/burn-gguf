@@ -36,7 +36,7 @@ pub enum Type {
 }
 
 impl Type {
-    fn accepts(&self, other: &Self) -> bool {
+    pub(super) fn accepts(&self, other: &Self) -> bool {
         match (self, other) {
             (Self::Unknown, _) | (_, Self::Unknown) => true,
             (
@@ -214,7 +214,7 @@ impl Shape {
 // stacks touched by an instruction need a private version.
 type Scope = Arc<BTreeMap<Symbol, Type>>;
 #[derive(Clone, Default, PartialEq, Eq, Hash)]
-pub(super) struct Env {
+pub(in crate::model::cohere::schema) struct Env {
     scopes: Arc<Vec<Scope>>,
     values: Arc<Vec<Type>>,
     expected: Arc<Vec<Type>>,

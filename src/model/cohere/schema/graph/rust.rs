@@ -4,6 +4,10 @@
 use super::*;
 use ra_ap_parser::{Edition, LexedStr, Step, SyntaxKind::*, TopEntryPoint};
 
+mod semantics;
+pub(in crate::model::cohere) use semantics::Cursor as RustCursor;
+pub use semantics::RustSemantics;
+
 const EDITION: Edition = Edition::Edition2024;
 
 fn accepts(bytes: &[u8], end: bool) -> bool {
@@ -73,6 +77,10 @@ fn closing_fence(source: &[u8], piece: &[u8]) -> bool {
 }
 
 pub struct RustGrammar {
+    mode: RustSemantics,
+    provider: Option<
+        std::sync::Arc<dyn crate::model::cohere::schema::semantic::SymbolProvider + Send + Sync>,
+    >,
     bytes: HashMap<u32, Vec<u8>>,
     stops: HashSet<u32>,
 }
@@ -107,6 +115,7 @@ impl RustGrammar {
     // None means a valid stop. Never mutate the prefix on rejection.
     pub(in crate::model::cohere) fn select(
         &self,
+        cursor: &mut RustCursor,
         bytes: &mut Vec<u8>,
         rejected: &mut usize,
         mut winner: Option<u32>,
@@ -141,7 +150,7 @@ impl RustGrammar {
             } else if let Some(piece) = piece {
                 let len = bytes.len();
                 bytes.extend_from_slice(piece);
-                if accepts(bytes, false) {
+                if accepts(bytes, false) && cursor.advance(bytes, piece)? {
                     return Ok(Some(id));
                 }
                 bytes.truncate(len);
@@ -193,7 +202,12 @@ impl RustGrammar {
                 .context("invalid ByteLevel vocabulary")?;
             bytes.insert(id, piece);
         }
-        Ok(Self { bytes, stops })
+        Ok(Self {
+            bytes,
+            stops,
+            mode: RustSemantics::Off,
+            provider: None,
+        })
     }
 }
 
@@ -226,6 +240,7 @@ impl<'a> NorthSchemaSession<'a, RustGrammar> {
                 && prompt.iter().all(|&id| (id as usize) < self.model.vocab),
             "invalid prompt"
         );
+        let mut semantics = self.schema.cursor(&self.device)?;
         let mut cursor = 0;
         let mut ids = Vec::new();
         let mut bytes = Vec::new();
@@ -259,8 +274,9 @@ impl<'a> NorthSchemaSession<'a, RustGrammar> {
                 .try_to_vec::<f32>()?;
             match self
                 .schema
-                .select(&mut bytes, &mut rejected, None, || Ok(scores))?
-            {
+                .select(&mut semantics, &mut bytes, &mut rejected, None, || {
+                    Ok(scores)
+                })? {
                 Some(id) => ids.push(id),
                 None => {
                     return Ok(RustOutput {
@@ -302,7 +318,10 @@ mod tests {
 
     #[test]
     fn lazy_candidate_fallback() -> Result<()> {
+        let mut semantics = RustCursor::default();
         let grammar = RustGrammar {
+            mode: RustSemantics::Off,
+            provider: None,
             bytes: HashMap::from([(0, b"]".to_vec()), (1, b"}".to_vec()), (2, b"42".to_vec())]),
             stops: HashSet::from([3]),
         };
@@ -310,16 +329,20 @@ mod tests {
         let mut rejected = 0;
         assert_eq!(grammar.screen(&bytes, &[2, 0, 1]), [b"42".as_slice()]);
         assert_eq!(grammar.screen(&bytes, &[1, 3, 2]), [b"}".as_slice()]);
-        let id = grammar.select(&mut bytes, &mut rejected, Some(0), || {
+        let id = grammar.select(&mut semantics, &mut bytes, &mut rejected, Some(0), || {
             Ok(vec![5., 3., 2., 4.])
         })?;
         assert_eq!(id, Some(1));
         assert_eq!(rejected, 2);
         assert_eq!(bytes, b"fn f() {}");
         assert_eq!(
-            grammar.select(&mut bytes, &mut rejected, Some(3), || panic!(
-                "accepted stop should skip readback"
-            ))?,
+            grammar.select(
+                &mut semantics,
+                &mut bytes,
+                &mut rejected,
+                Some(3),
+                || panic!("accepted stop should skip readback")
+            )?,
             None
         );
         Ok(())

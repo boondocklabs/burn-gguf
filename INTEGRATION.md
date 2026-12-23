@@ -352,3 +352,65 @@ lookup preserves existing edges only. The engine cannot introduce tokens
 absent from the original graph. Keep providers stable during construction
 and binding. Rebind after type or visibility changes and rebuild enumerated
 slots after names change. The caller supplies annotations explicitly.
+
+### Incremental Rust semantics
+
+Enable `north-rust` and CUDA. Configure the grammar before creating either
+`NorthSchemaSession::for_rust` or `dspark::RustSession`. Each generation starts
+with fresh semantic state. The syntax-only default is `RustSemantics::Off`.
+Choose `Cpu` for the reference interpreter or `Cuda` for the device stack.
+
+```rust,ignore
+use burn_gguf::model::cohere::schema::{
+    RustGrammar, RustSemantics,
+    semantic::{Catalog, Symbol, Type},
+};
+use std::sync::Arc;
+
+let mut api = Catalog::default();
+api.insert(Symbol::new("value", "options"), Type::Named("Options".into()));
+api.insert(Symbol::member("Options", "enabled"), Type::Named("bool".into()));
+let grammar = RustGrammar::new(&tokenizer)?
+    .with_symbols(Arc::new(api))
+    .with_semantics(RustSemantics::Cuda);
+```
+
+For example, the snapshot above lets the checker reject a completed
+`let n: u32 = options.enabled;` and accept `let ok: bool = options.enabled;`.
+Use an open catalog for partial workspace information. In particular, a
+missing name can refer to a later declaration.
+
+The incremental adapter processes completed statements and braces, using
+the Rust lexer on the unfinished suffix. Existing syntax checks still
+re-lex the candidate prefix. Supported cases include simple lexical
+bindings, explicit primitive annotations, boolean and suffixed integer
+literals, direct calls with atomic arguments, member reads, and simple
+function return expressions. The initializer sees the previous binding.
+A token can carry multiple events. Failed trials discard all stack changes
+before the next candidate is scored. Draft screening remains syntactic.
+Only target selection advances the semantic state.
+
+This is an opt-in subset of Rust. Unresolved types are wildcards. The
+adapter does not model pattern binding in general, imports, macro expansion,
+traits, ownership, coercions, generics or complete control flow. Unsupported
+shadowing or aliases can cause incorrect exclusions. A contradiction may be
+discovered at a delimiter after earlier tokens have committed. The decoder
+can try other candidates at that position but cannot revise the prefix.
+Keep a separate compiler check for finished files.
+
+### CUDA semantic interpreter
+
+`schema::semantic::DeviceStack::new(&device, capacity)` creates a private
+stack with 1 through 65,536 slots per column. Open Rust uses 512. Call
+`apply(&ops, &provider)` for one transaction. Success commits the new state,
+`Ok(false)` leaves it unchanged, and malformed programs or exceeded capacity
+return errors. `balanced()` checks all stack depths. The provider should
+remain stable for the stack's lifetime.
+
+All thirteen semantic operations execute on CUDA. The CPU validates program
+shape, interns names and types, and supplies provider lookups and signature
+tables. A CUDA block copies the last committed state into a private trial
+buffer, then one lane interprets ordered instructions. The host reads the
+verdict and retains the winning buffer. These launches run between model
+graph replays. Finite `SemanticDag::bind` still specializes reusable DAGs on
+the CPU ahead of capture.

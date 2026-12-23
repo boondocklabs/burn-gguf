@@ -833,3 +833,49 @@ NORTH_GGUF=/path/to/North-Q4_K_M.gguf NORTH_TOKENIZER=/path/to/tokenizer.json \
 cargo test --release --locked --features north-rust --lib schema::semantic::tests \
   -- --ignored --test-threads=1 --nocapture
 ```
+
+### Incremental Rust semantic checks on CUDA
+
+Wordlab on `ryzen.local`, RTX 4090, North Q4_K_M, FP8 prompt prefill and
+adaptive DSpark verification. Each row is a separate process with one
+warmup and three untraced warm requests. Times include the prompt, CPU
+parsing, semantic transactions and token readback. The order was syntax
+only, CPU, then CUDA.
+
+| Mode | Warm range (s) | Median (s) | Tokens/s |
+|---|---:|---:|---:|
+| Syntax only | 5.078–5.116 | 5.082 | 335.30 |
+| CPU semantic stack | 5.091–5.124 | 5.102 | 333.98 |
+| CUDA semantic stack | 5.082–5.119 | 5.089 | 334.86 |
+
+The CUDA median was 0.13% slower than syntax only. The ranges overlap.
+These samples establish no throughput advantage. All runs generated
+1,704 tokens with 443 draft blocks and 524 verifier replays. All three
+files matched the original Wordlab source byte for byte, including its
+known test issues. Both semantic modes ran 57 transactions including
+19 resolve, member, argument, call-end or type-check instructions.
+No winner was rejected here. Separate CPU and CUDA fixtures force
+rejections, retry lower-ranked candidates and check scope rollback.
+
+In a separate Nsight Systems trace, the 57 `semantic_step` launches used
+one 128-thread block each and took 496.6 µs in total, averaging 8.71 µs
+with a maximum of 10.18 µs. That duration excludes encoding, queueing
+and host synchronization. The device returns one 32-bit verdict per
+transaction. The stack kernels run outside the captured model graphs.
+Routed gate/up and down still took 1.015 s and 0.788 s of summed graph
+kernel time respectively.
+
+Using the same binary, GGUF, tokenizer and DSpark environment as the
+open Rust benchmark, leave draft screening and fixed width unset.
+
+```sh
+unset NORTH_VERIFY_WIDTH NORTH_SCREEN NORTH_SEMANTICS NORTH_RUST_OUTPUT
+export NORTH_RUNS=3
+"$BIN" long_rust_program --ignored --nocapture
+NORTH_SEMANTICS=cpu "$BIN" long_rust_program --ignored --nocapture
+NORTH_SEMANTICS=cuda "$BIN" long_rust_program --ignored --nocapture
+NORTH_SEMANTICS=cuda NORTH_RUNS=0 nsys profile --trace=cuda --sample=none \
+  --cpuctxsw=none --cuda-graph-trace=node --export=sqlite -o rust-stack \
+  "$BIN" long_rust_program --ignored --nocapture
+"$BIN" device_stack_parity rust_gpu_checks gpu_semantic_retry --ignored --test-threads=1
+```

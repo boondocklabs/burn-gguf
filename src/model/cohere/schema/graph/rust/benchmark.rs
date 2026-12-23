@@ -39,7 +39,13 @@ fn long_rust_program() -> Result<()> {
         .map_err(anyhow::Error::msg)?;
     let prompt = input.get_ids();
     let limit = 4096;
-    let grammar = RustGrammar::new(&tokenizer)?;
+    let mode = match std::env::var("NORTH_SEMANTICS").as_deref() {
+        Ok("cpu") => RustSemantics::Cpu,
+        Ok("cuda") => RustSemantics::Cuda,
+        Err(_) => RustSemantics::Off,
+        _ => bail!("unknown semantic mode"),
+    };
+    let grammar = RustGrammar::new(&tokenizer)?.with_semantics(mode);
     let repetitions: usize = std::env::var("NORTH_RUNS")
         .unwrap_or_else(|_| "3".into())
         .parse()?;
@@ -69,6 +75,10 @@ fn long_rust_program() -> Result<()> {
                 stats.accepted,
                 stats.compared,
                 stats.verification_counts
+            );
+            println!(
+                "semantics={mode:?} batches={} checks={}",
+                gpu.semantic_batches, gpu.semantic_checks
             );
             syn::parse_file(&output.source)?;
             if i == 0 {

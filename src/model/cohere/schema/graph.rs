@@ -252,8 +252,10 @@ impl<S> Drop for NorthSchemaSession<'_, S> {
 
 #[cfg(feature = "north-rust")]
 mod rust;
+#[cfg(all(feature = "north-rust", feature = "cuda"))]
+pub(in crate::model::cohere) use rust::RustCursor;
 #[cfg(feature = "north-rust")]
-pub use rust::{RustGrammar, RustOutput};
+pub use rust::{RustGrammar, RustOutput, RustSemantics};
 
 mod dag;
 pub use dag::{DagSession, SyntaxDag};

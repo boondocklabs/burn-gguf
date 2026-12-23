@@ -6,8 +6,9 @@ use burn::tensor::Device;
 use std::collections::{HashMap, VecDeque};
 
 mod machine;
+pub(super) use machine::Env;
+use machine::Shape;
 pub use machine::{Catalog, Lookup, Op, Providers, Symbol, SymbolProvider, Type};
-use machine::{Env, Shape};
 
 #[derive(Clone, Debug)]
 pub struct Edge {
@@ -338,5 +339,18 @@ impl Builder {
 
     pub fn build(self) -> Result<SemanticDag> {
         SemanticDag::new(self.nodes)
+    }
+}
+
+#[cfg(feature = "cuda")]
+mod device;
+#[cfg(feature = "cuda")]
+pub use device::DeviceStack;
+
+#[cfg(all(feature = "cuda", any(test, feature = "north-rust")))]
+impl Env {
+    pub(super) fn apply_all(&mut self, ops: &[Op], provider: &dyn SymbolProvider) -> bool {
+        ops.iter()
+            .all(|op| self.apply(op, &mut |key| provider.lookup(key)))
     }
 }
