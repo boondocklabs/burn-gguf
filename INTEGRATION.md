@@ -232,6 +232,17 @@ earliest possible forced run or leaf, using distances computed when
 building the DAG. A grammar with many short runs can incur extra
 synchronization.
 
+For packed North weights, opt into speculative CUDA replay with
+`DagSession::speculative(&model, &dag, capacity, 8)?`. Widths 2, 4 and 8
+verify multiple positions together. Width 1 reproduces `DagSession::new`.
+The GPU drafts a shortest legal path, breaking ties by token ID. The
+target scores legal continuations at each position, commits through
+the first disagreement and overwrites rejected KV entries on subsequent
+steps. The last accepted input determines the next cache position. This
+uses no draft checkpoint. Four and eight positions can share Q4_K
+gate/up weights across matching expert routes. Branch-heavy workloads
+can waste work on rejected proposals, so measure on representative inputs.
+
 A separate CubeCL kernel walks a whole chain of single-successor nodes
 in one launch without scoring tokens. An initial chain joins the prompt.
 After a choice, runs of four or more tokens use batched prefill when
@@ -241,7 +252,13 @@ the last forced token as input to the next combined replay. A terminal
 chain requires no further transformer work.
 
 A fixed text fragment can have many legal tokenizations. Only a unique
-outgoing token triggers this optimization. To force a specific sequence,
+outgoing token triggers this optimization. For fixed ASCII fragments,
+`NorthSchema::compile_pest_literals` takes the same arguments as
+`compile_pest` and greedily picks the longest token within each unique
+byte prefix. It keeps alternatives at byte decisions. The tokenizer
+must support byte fallback. Use `session.with_prefill_chunk(n)` to
+limit both prompt and continuation batches to the model workspace.
+To force a specific sequence,
 encode the fragment once and supply those token IDs as a chain to
 `SyntaxDag::new`. This restricts tokenization. FP8 prefill can also
 change subsequent choices on other prompts.

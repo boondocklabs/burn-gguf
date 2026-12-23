@@ -136,6 +136,26 @@ pub struct NorthSchema {
     vocab: usize,
 }
 
+// Stop before any byte decision. A token crossing that boundary would
+// silently remove valid strings from the language.
+fn literal_prefix(
+    dfa: &impl Automaton,
+    mut state: regex_automata::util::primitives::StateID,
+    limit: usize,
+) -> Vec<u8> {
+    let mut literal = Vec::new();
+    for _ in 0..limit {
+        let mut next = (0..128u8).filter(|&b| !dfa.is_dead_state(dfa.next_state(state, b)));
+        let Some(b) = next.next() else { break };
+        if next.next().is_some() {
+            break;
+        }
+        literal.push(b);
+        state = dfa.next_state(state, b);
+    }
+    literal
+}
+
 impl NorthSchema {
     /// Named root struct, declaration order, no whitespace. Supports nested
     /// structs, unit enums, bool, u8, u32 and printable ASCII strings.
@@ -157,6 +177,15 @@ impl NorthSchema {
     }
 
     fn from_pattern(source: String, tokenizer: &Tokenizer, device: &Device) -> Result<Self> {
+        Self::compile_pattern(source, tokenizer, device, false)
+    }
+
+    fn compile_pattern(
+        source: String,
+        tokenizer: &Tokenizer,
+        device: &Device,
+        fixed: bool,
+    ) -> Result<Self> {
         ensure!(
             matches!(tokenizer.get_decoder(), Some(DecoderWrapper::ByteLevel(_))),
             "expected North ByteLevel decoder"
@@ -188,6 +217,24 @@ impl NorthSchema {
                 buckets[word.as_bytes()[0] as usize].push((id, word));
             }
         }
+        // Canonical literal runs need a byte fallback at every branch.
+        // Otherwise a longer token can be the only path to a valid string.
+        let max_literal = if fixed {
+            ensure!(
+                (32..127)
+                    .chain([9, 10, 13])
+                    .all(|b| buckets[b].iter().any(|(_, w)| w.len() == 1)),
+                "canonical literals require byte fallback"
+            );
+            buckets
+                .iter()
+                .flatten()
+                .map(|(_, w)| w.len())
+                .max()
+                .unwrap_or(0)
+        } else {
+            0
+        };
         while states.len() < keys.len() {
             let key = keys[states.len()];
             let mut edges = vec![];
@@ -197,12 +244,23 @@ impl NorthSchema {
                     "grammar has ambiguous completion"
                 );
             } else {
+                let literal = literal_prefix(&dfa, key, max_literal);
+                let chosen = literal.first().and_then(|&b| {
+                    buckets[b as usize]
+                        .iter()
+                        .filter(|(_, w)| literal.starts_with(w.as_bytes()))
+                        .max_by_key(|(id, w)| (w.len(), std::cmp::Reverse(*id)))
+                        .map(|(id, _)| *id)
+                });
                 for (first, bucket) in buckets.iter().enumerate() {
                     let prefix = dfa.next_state(key, first as u8);
                     if dfa.is_dead_state(prefix) {
                         continue;
                     }
                     for (id, word) in bucket {
+                        if chosen.is_some_and(|choice| choice != *id) {
+                            continue;
+                        }
                         let mut end = prefix;
                         for b in word.bytes().skip(1) {
                             end = dfa.next_state(end, b);
@@ -365,3 +423,8 @@ pub use graph::{RustGrammar, RustOutput};
 mod pest;
 #[cfg(test)]
 mod tests;
+
+#[cfg(all(test, feature = "cuda"))]
+thread_local! {
+    pub(super) static ROUTES: std::cell::RefCell<Option<Vec<Tensor<2,Int>>>> = const {std::cell::RefCell::new(None)};
+}

@@ -3,6 +3,17 @@ use super::*;
 use pest_meta::{ast::Expr, parser, validator};
 
 impl NorthSchema {
+    /// Select one tokenization of fixed ASCII text so DAG replay can
+    /// prefill longer deterministic spans. Changes the token distribution.
+    pub fn compile_pest_literals(
+        grammar: &str,
+        root: &str,
+        tokenizer: &Tokenizer,
+        device: &Device,
+    ) -> Result<Self> {
+        Self::compile_pattern(lower(grammar, root)?, tokenizer, device, true)
+    }
+
     /// Parse a .pest grammar. The selected rule must consume a complete output.
     /// All whitespace is explicit. See INTEGRATION.md for supported operators.
     pub fn compile_pest(
@@ -115,6 +126,20 @@ fn emit(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn literal_stops_before_a_branch() -> Result<()> {
+        let dfa = dense::DFA::new(r"\Afn [ab]\(\)\z")?;
+        let start = dfa.start_state_forward(&Input::new("").anchored(Anchored::Yes))?;
+        assert_eq!(literal_prefix(&dfa, start, 20), b"fn ");
+        assert_eq!(literal_prefix(&dfa, start, 2), b"fn");
+        let after = |word: &[u8]| word.iter().fold(start, |s, &b| dfa.next_state(s, b));
+        assert!(literal_prefix(&dfa, after(b"fn "), 20).is_empty());
+        for word in [b"fn a", b"fn b"] {
+            assert_eq!(literal_prefix(&dfa, after(word), 20), b"()");
+        }
+        Ok(())
+    }
 
     #[test]
     fn pest_subset() -> Result<()> {

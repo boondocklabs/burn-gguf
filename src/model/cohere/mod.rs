@@ -13,11 +13,11 @@ pub mod attention;
 pub mod attention_shard;
 pub mod decode;
 pub mod dspark;
-#[cfg(feature = "north-facet")]
-pub mod schema;
 mod lora;
 mod prefill;
 mod routed;
+#[cfg(feature = "north-facet")]
+pub mod schema;
 
 use attention::{AttentionCache, NorthAttention};
 pub use routed::{NorthKvExchange, NorthRoutedTiming, RoutedNorth};
@@ -385,6 +385,12 @@ impl NorthMoe {
         let [batch, seq, _] = x.dims();
         let tokens = batch * seq;
         let (weights, ids) = self.routes(x.clone());
+        #[cfg(all(test, feature = "north-facet", feature = "cuda"))]
+        schema::ROUTES.with(|r| {
+            if let Some(routes) = r.borrow_mut().as_mut() {
+                routes.push(ids.clone());
+            }
+        });
         let x = x.reshape([tokens, self.hidden_size]);
         if x.is_autodiff() {
             return self.forward_tracked(x, weights, ids, batch, seq);

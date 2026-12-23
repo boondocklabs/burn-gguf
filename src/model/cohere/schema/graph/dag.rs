@@ -14,7 +14,7 @@ pub struct SyntaxDag {
 }
 
 // Number of consecutive singleton edges or minimum distance to the
-// next singleton/leaf across all possible choices. No speculative KV writes.
+// next singleton/leaf across all possible choices. Used to schedule serial replay.
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Span {
     Forced(usize),
@@ -69,7 +69,19 @@ fn pack(mut nodes: Vec<Vec<(u32, usize)>>) -> Result<Plan> {
     }
     ensure!(order.len() == n, "cyclic or unreachable syntax nodes");
     let mut spans = vec![Span::End; n];
+    let mut remaining = vec![0usize; n];
+    let mut preferred = vec![0usize; n];
     for i in order.into_iter().rev() {
+        // Prefer the shortest legal continuation, breaking ties by
+        // token ID. This is only a draft, never a restriction on sampling.
+        if let Some((slot, &(_, next))) = nodes[i]
+            .iter()
+            .enumerate()
+            .min_by_key(|(_, (_, j))| remaining[*j])
+        {
+            preferred[i] = slot;
+            remaining[i] = remaining[next] + 1;
+        }
         spans[i] = match nodes[i].as_slice() {
             [] => Span::End,
             [(_, j)] => Span::Forced(
@@ -90,9 +102,14 @@ fn pack(mut nodes: Vec<Vec<(u32, usize)>>) -> Result<Plan> {
             ),
         };
     }
-    let mut data = vec![0; n + 1];
+    let mut data = vec![0; 2 * n + 1];
     for (i, edges) in nodes.iter().enumerate() {
         data[i] = i32::try_from(data.len())?;
+        data[n + 1 + i] = if edges.is_empty() || matches!(spans[i],Span::Forced(k) if k>=4) {
+            -1
+        } else {
+            i32::try_from(data.len() + 2 * preferred[i])?
+        };
         for &(id, j) in edges {
             data.push(id as i32);
             data.push(if nodes[j].is_empty() {
@@ -168,6 +185,12 @@ impl SyntaxDag {
 
 /// Greedy replay with a combined transformer and syntax graph.
 pub struct DagSession<'a> {
+    #[cfg(test)]
+    routes: Vec<Tensor<2, Int>>,
+    verifier: Option<(BackendGraph<Dispatch>, kernel::Buffers)>,
+    width: usize,
+    #[cfg(test)]
+    pub(in crate::model::cohere::schema) replays: usize,
     graph: BackendGraph<Dispatch>,
     buffers: kernel::Buffers,
     forced: BackendGraph<Dispatch>,
@@ -188,12 +211,37 @@ impl<'a> DagSession<'a> {
         capacity: usize,
         split: bool,
     ) -> Result<Self> {
+        Self::init(model, dag, capacity, split, 1)
+    }
+
+    /// Verify grammar proposals with the packed target. Supported widths
+    /// are 2, 4 and 8. Width one selects conventional greedy replay.
+    pub fn speculative(
+        model: &'a NorthMiniCode,
+        dag: &'a SyntaxDag,
+        capacity: usize,
+        width: usize,
+    ) -> Result<Self> {
+        ensure!(
+            matches!(width, 1 | 2 | 4 | 8) && width <= capacity,
+            "invalid verifier width"
+        );
+        Self::init(model, dag, capacity, false, width)
+    }
+
+    fn init(
+        model: &'a NorthMiniCode,
+        dag: &'a SyntaxDag,
+        capacity: usize,
+        split: bool,
+        width: usize,
+    ) -> Result<Self> {
         let device = dag.table.device();
         ensure!(
             dag.vocab <= model.vocab && model.final_norm.gamma.val().device() == device,
             "model and DAG mismatch"
         );
-        let base = NorthSchemaSession::init(model, dag, &device, capacity)?;
+        let base = NorthSchemaSession::init_width(model, dag, &device, capacity, width)?;
         // Freeze the cursor at a leaf during graph planning. Warmup runs must
         // never advance a short cache beyond its last valid position.
         let mut init = vec![0i32; 1 + 2 * capacity.min(dag.depth)];
@@ -222,7 +270,13 @@ impl<'a> DagSession<'a> {
                 let h = x.dims()[2];
                 prefill::input_norm(x, &model.final_norm).reshape([1, h])
             };
-            let ids = kernel::rows(dag.table.clone(), history.clone(), dag.width);
+            let (_, ids) = kernel::rows(
+                dag.table.clone(),
+                history.clone(),
+                base.token.clone(),
+                dag.width,
+                1,
+            );
             let head = model.lm_head.weight.as_ref().unwrap();
             let scores = head.vocabulary_rows(hidden, ids) * model.logit_scale;
             commit(scores.argmax(1).cast(IntDType::I32))
@@ -231,11 +285,53 @@ impl<'a> DagSession<'a> {
             let _ = run().0.try_to_data()?;
         }
         let (graph, buffers) = capture_step(&device, run)?;
+        #[cfg(test)]
+        let mut routes = Vec::new();
+        let verifier = if width > 1 {
+            let target = crate::model::cohere::dspark::verification_target(model)
+                .context("unsupported packed verifier")?;
+            let verify = || {
+                let (input, ids) = kernel::rows(
+                    dag.table.clone(),
+                    history.clone(),
+                    base.token.clone(),
+                    dag.width,
+                    width,
+                );
+                let x = target.prefill_hidden(input, &device, &mut decode.clone());
+                let h = x.dims()[2];
+                let hidden = prefill::input_norm(x, &target.final_norm).reshape([width, h]);
+                let head = target.lm_head.weight.as_ref().unwrap();
+                let scores = head.vocabulary_rows(hidden, ids) * target.logit_scale;
+                commit(scores.argmax(1).cast(IntDType::I32))
+            };
+            let _ = verify().0.try_to_data()?;
+            #[cfg(test)]
+            if std::env::var_os("NORTH_ROUTE_STATS").is_some() {
+                super::super::ROUTES.with(|r| r.replace(Some(vec![])));
+            }
+            let graph = capture_step(&device, verify);
+            #[cfg(test)]
+            if let Some(mut ids) = super::super::ROUTES.with(|r| r.take()) {
+                let layers = model.layers.iter().filter(|l| l.moe.is_some()).count();
+                ensure!(ids.len() >= layers, "missing captured routes");
+                routes = ids.split_off(ids.len() - layers);
+            }
+            Some(graph?)
+        } else {
+            None
+        };
         let force_slot = Tensor::<2, Int>::from_data([[-1i32]], &device).cast(IntDType::I32);
         let force = || commit(force_slot.clone());
         let _ = force().0.try_to_data()?;
         let (forced, forced_buffers) = capture_step(&device, force)?;
         Ok(Self {
+            #[cfg(test)]
+            routes,
+            verifier,
+            width,
+            #[cfg(test)]
+            replays: 0,
             graph,
             buffers,
             forced,
@@ -244,6 +340,12 @@ impl<'a> DagSession<'a> {
             base,
             split,
         })
+    }
+
+    /// Bound both prompt and deterministic continuation batches.
+    pub fn with_prefill_chunk(mut self, chunk: usize) -> Self {
+        self.base = self.base.with_prefill_chunk(chunk);
+        self
     }
 
     /// Batch initial forced tokens with the prompt. After a model choice,
@@ -273,6 +375,10 @@ impl<'a> DagSession<'a> {
         ensure!(steps > 0, "incomplete DAG");
         (self.buffers.0, base.position) =
             refresh_inputs(self.buffers.0.clone(), base.position.clone(), 0, 0);
+        #[cfg(test)]
+        {
+            self.replays = 0;
+        }
         let mut node = 0;
         let mut done = 0;
         loop {
@@ -286,8 +392,17 @@ impl<'a> DagSession<'a> {
                 (false, if done == 0 { base.schema.shortest } else { 4 })
             };
             ensure!(!forced || count <= steps - done, "incomplete DAG");
-            let count = count.min(steps - done);
-            let launches = if forced { 1 } else { count };
+            let speculative = !forced && self.width > 1 && steps - done >= self.width;
+            let count = if speculative {
+                self.width
+            } else {
+                count.min(steps - done)
+            };
+            let launches = if forced || speculative { 1 } else { count };
+            #[cfg(test)]
+            if speculative {
+                self.replays += 1;
+            }
             if !forced && done == 0 {
                 Self::prepare(base, prompt, 0, true)?;
             }
@@ -300,11 +415,33 @@ impl<'a> DagSession<'a> {
                     }
                     Dispatch::graph_replay(
                         base.device.as_dispatch(),
-                        if forced { &self.forced } else { &self.graph },
+                        if forced {
+                            &self.forced
+                        } else if speculative {
+                            &self.verifier.as_ref().unwrap().0
+                        } else {
+                            &self.graph
+                        },
                     )?;
                 }
             }
             let values = self.buffers.0.clone().try_to_data()?.try_to_vec::<i32>()?;
+            #[cfg(test)]
+            if speculative && !self.routes.is_empty() {
+                let mut pairs = 0;
+                let mut slots = 0;
+                for ids in &self.routes {
+                    let mut unmatched = HashSet::new();
+                    for id in ids.clone().try_to_data()?.try_to_vec::<i32>()? {
+                        slots += 1;
+                        if !unmatched.insert(id) {
+                            unmatched.remove(&id);
+                            pairs += 1;
+                        }
+                    }
+                }
+                println!("routes={slots} pairs={pairs}");
+            }
             let n = values[0] as usize;
             ensure!(n > done && n <= done + count, "invalid DAG cursor");
             if values[2 * n] == -1 {
@@ -377,12 +514,30 @@ mod tests {
     }
 
     #[test]
+    fn drafts_pause_before_long_forced_runs() -> Result<()> {
+        let p = pack(vec![
+            vec![(1, 1), (2, 2)],
+            vec![(3, 2)],
+            vec![(4, 3)],
+            vec![(5, 4)],
+            vec![(6, 5)],
+            vec![(7, 6)],
+            vec![],
+        ])?;
+        let start = p.data[0] as usize / 2 + 1;
+        assert_eq!(p.data[p.data[start] as usize], 2);
+        assert_eq!(&p.data[start + 1..start + 3], &[-1, -1]);
+        assert!(p.data[start + 3] >= 0);
+        Ok(())
+    }
+
+    #[test]
     fn topology() -> Result<()> {
         let p = pack(vec![vec![(7, 2), (3, 1)], vec![(5, 2)], vec![]])?;
         assert_eq!(p.shortest, 1);
         assert_eq!(p.spans, [Span::Choices(1), Span::Forced(1), Span::End]);
         assert_eq!((p.width, p.depth, p.vocab), (2, 2, 8));
-        assert_eq!(p.data, [4, 8, 10, 10, 3, 1, 7, -1, 5, -1]);
+        assert_eq!(p.data, [7, 11, 13, 13, 9, 11, -1, 3, 1, 7, -1, 5, -1]);
         for nodes in [
             vec![vec![(1, 1)]],
             vec![vec![(1, 0)]],

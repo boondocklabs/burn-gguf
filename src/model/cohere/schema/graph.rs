@@ -62,6 +62,16 @@ impl<'a, S> NorthSchemaSession<'a, S> {
         device: &Device,
         capacity: usize,
     ) -> Result<Self> {
+        Self::init_width(model, schema, device, capacity, 1)
+    }
+
+    fn init_width(
+        model: &'a NorthMiniCode,
+        schema: &'a S,
+        device: &Device,
+        capacity: usize,
+        width: usize,
+    ) -> Result<Self> {
         ensure!(
             Target::of(device) == Target::Cuda && model.uses_graphs(device),
             "North CUDA graph replay unavailable"
@@ -82,7 +92,9 @@ impl<'a, S> NorthSchemaSession<'a, S> {
             *slot = Some(
                 layer
                     .attn
-                    .empty_graph_cache(capacity, prefill_chunk, device),
+                    // Speculative rows can be rejected after writing KV. Keep
+                    // them outside the live window until a prefix commits.
+                    .empty_graph_cache(capacity + width - 1, prefill_chunk.max(width), device),
             );
         }
         model.prepare_graph_cache(&mut cache, position.clone(), capacity, false);

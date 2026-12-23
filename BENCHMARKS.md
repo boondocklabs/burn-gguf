@@ -665,3 +665,67 @@ requests was 7.975 s (213.68 output tokens/s). The generated 1,704
 tokens reproduced the original 177-line wordlab file byte for byte.
 The earlier open Rust measurement predates multiple kernel changes,
 so it does not isolate the effect of this fusion.
+
+### Speculative syntax DAGs and shared expert weights
+
+North Mini Code Q4_K_M on the RTX 4090 at `ryzen.local`, FP8 prefill,
+CUDA graph replay and a 152-token prompt. Each cell is the median of
+15 untraced warm requests in milliseconds, including prompt processing
+and transferring the answer. The two functions use the same six-choice
+Pest DAG. All verifier widths reproduced the serial 30-token sequences
+exactly, including after a deliberately truncated request.
+
+| Positions per replay | Minimum | Maximum | Verifier calls, min / max |
+|---|---:|---:|---:|
+| 1 | 120.58 | 120.59 | serial |
+| 2 | 88.10 | 92.10 | 14 / 15 |
+| 4 | 78.40 | 84.13 | 8 / 9 |
+| 8 | 74.61 | 83.73 | 5 / 6 |
+| 8, gate/up sharing disabled | 78.07 | 87.90 | 5 / 6 |
+
+Width eight sped up the complete requests by 1.62× and 1.44×.
+Matching expert pairs accounted for a 4.4% and 4.7% latency reduction
+against the same width with sharing disabled. An instrumented minimum
+request found 5,871 disjoint pairs among 15,360 top-eight selections
+across 48 routed layers and five batches, including rejected positions.
+That permits 38.2% fewer gate/up weight streams for those routes.
+Actual DRAM traffic depends on caching.
+
+Nsight Systems traced a warmup and one repeat of minimum. Width eight
+used 6,552 graph nodes and 100.16 ms of summed graph kernel time,
+compared with 32,720 and 194.81 ms in the preceding serial trace.
+Both width-eight runs launched 480 routed gate/up kernels. Pairing
+lowered their mean from 79.36 to 67.13 µs and their total from 38.09
+to 32.22 ms. Routed down projections still consumed 27.27 ms.
+
+With `compile_pest_literals`, single-position replay took 66.36 ms
+and 66.33 ms. The two 35-token functions parsed and used `<=` and
+`>=` respectively. This option changes tokenization and can change
+the generated source. A separate 277-token Rust function with two
+choices around a fixed body produced identical IDs and parsed at all
+four chunk limits. The limit applies to the prompt and fixed body
+together, so these times include the effects of both.
+
+| Requested chunk cap | 32 | 64 | 128 | 512 |
+|---|---:|---:|---:|---:|
+| Median request (ms) | 286.75 | 166.21 | 113.94 | 60.75 |
+
+In the 512-cap Systems trace, the three busiest matmul kernels
+accounted for 68.75 ms across the warmup and repeat, measured from
+the first graph node onward. Single-position routed gate/up took
+3.23 ms across 192 launches. The combined width-eight verifier and
+512-cap run also reproduced the 277 reference IDs.
+
+These workloads have predictable continuations. Open-ended Rust uses
+a separate parser and does not receive these speedups. To reproduce,
+use the model and tokenizer paths from the focused benchmark above.
+
+```sh
+NORTH_SWEEP=1 NORTH_RUNS=15 "$BIN" profile_dag --ignored --nocapture
+BURN_GGUF_CUDA_EXPERT_REUSE=0 NORTH_SWEEP=1 NORTH_RUNS=15 "$BIN" profile_dag --ignored --nocapture
+NORTH_ROUTE_STATS=1 NORTH_VERIFY_WIDTH=8 NORTH_RUNS=1 "$BIN" profile_dag --ignored --nocapture
+```
+
+For the Systems command above, set `NORTH_VERIFY_WIDTH=8` or
+`NORTH_LONG_CHUNK=512` and `NORTH_RUNS=1`. Leave route instrumentation
+off during profiling and latency measurement.

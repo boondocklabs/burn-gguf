@@ -284,27 +284,112 @@ fn profile_dag() -> Result<()> {
     let mut model = NorthMiniCode::new(cfg, &device);
     model.load_gguf(&loader, &device)?;
     let prompt = rust_prompt(&ChatTemplate::from_gguf(&loader)?, &tokenizer, "min")?;
-    let schema =
-        NorthSchema::compile_pest(include_str!("choose.pest"), "file", &tokenizer, &device)?;
-    let dag = SyntaxDag::from_schema(&schema)?;
-    let mut gpu = DagSession::new(&model, &dag, 512)?;
-    let ids = gpu.generate(prompt.get_ids(), 96)?;
     let runs = std::env::var("NORTH_RUNS")
         .unwrap_or_else(|_| "15".into())
         .parse::<usize>()?;
     ensure!(runs > 0, "need a measured run");
+    let grammar = include_str!("choose.pest");
+    let schema = NorthSchema::compile_pest(grammar, "file", &tokenizer, &device)?;
+    let dag = SyntaxDag::from_schema(&schema)?;
+    if std::env::var_os("NORTH_SWEEP").is_some() {
+        let max = rust_prompt(&ChatTemplate::from_gguf(&loader)?, &tokenizer, "max")?;
+        let prompts = [prompt.get_ids(), max.get_ids()];
+        let mut reference = vec![];
+        for width in [1, 2, 4, 8] {
+            let mut gpu = DagSession::speculative(&model, &dag, 512, width)?;
+            assert!(gpu.generate(prompts[0], 9).is_err());
+            for (i, p) in prompts.iter().enumerate() {
+                let ids = measure(&mut gpu, p, runs, width, "all")?;
+                if width == 1 {
+                    reference.push(ids)
+                } else {
+                    assert_eq!(ids, reference[i]);
+                }
+            }
+        }
+        let fixed = NorthSchema::compile_pest_literals(grammar, "file", &tokenizer, &device)?;
+        let literal = SyntaxDag::from_schema(&fixed)?;
+        let mut gpu = DagSession::new(&model, &literal, 512)?;
+        for p in prompts {
+            let ids = measure(&mut gpu, p, runs, 1, "literals")?;
+            let source = tokenizer.decode(&ids, false).map_err(anyhow::Error::msg)?;
+            println!("source={source}");
+            syn::parse_file(&source)?;
+        }
+    }
+    let chunk = std::env::var("NORTH_LONG_CHUNK")
+        .ok()
+        .map(|v| v.parse::<usize>())
+        .transpose()?;
+    if chunk.is_some() || std::env::var_os("NORTH_SWEEP").is_some() {
+        // An interior literal run between two independently sampled operands.
+        let body = "    let a = a.wrapping_mul(17).wrapping_add(b);\n".repeat(16);
+        let grammar = format!(
+            r#"file = {{ "fn " ~ ("a" | "b") ~ "(a: u32, b: u32) -> u32 {{\n{body}    " ~ ("a" | "b") ~ "\n}}" }}"#
+        );
+        let long = NorthSchema::compile_pest_literals(&grammar, "file", &tokenizer, &device)?;
+        let long = SyntaxDag::from_schema(&long)?;
+        let mut gpu = DagSession::new(&model, &long, 1024)?;
+        let mut reference = None;
+        let chunks = chunk.as_slice();
+        for &chunk in if chunks.is_empty() {
+            &[32, 64, 128, 512][..]
+        } else {
+            chunks
+        } {
+            gpu = gpu.with_prefill_chunk(chunk);
+            let ids = measure(
+                &mut gpu,
+                prompt.get_ids(),
+                runs,
+                1,
+                &format!("chunk-{chunk}"),
+            )?;
+            syn::parse_file(&tokenizer.decode(&ids, false).map_err(anyhow::Error::msg)?)?;
+            assert_eq!(&ids, reference.get_or_insert_with(|| ids.clone()));
+        }
+        if chunk.is_none() {
+            let mut combined =
+                DagSession::speculative(&model, &long, 1024, 8)?.with_prefill_chunk(512);
+            assert_eq!(
+                combined.generate(prompt.get_ids(), 1024)?,
+                reference.unwrap()
+            );
+        }
+        return Ok(());
+    }
+    let width = std::env::var("NORTH_VERIFY_WIDTH")
+        .unwrap_or_else(|_| "1".into())
+        .parse()?;
+    let mut gpu = DagSession::speculative(&model, &dag, 512, width)?;
+    measure(&mut gpu, prompt.get_ids(), runs, width, "profile")?;
+    Ok(())
+}
+
+#[cfg(feature = "cuda")]
+fn measure(
+    gpu: &mut DagSession<'_>,
+    prompt: &[u32],
+    runs: usize,
+    width: usize,
+    label: &str,
+) -> Result<Vec<u32>> {
+    let ids = gpu.generate(prompt, 1024)?;
     let mut samples = vec![];
     for _ in 0..runs {
         let start = Instant::now();
-        let output = gpu.generate(prompt.get_ids(), 96)?;
+        let output = gpu.generate(prompt, 1024)?;
         samples.push(start.elapsed());
         assert_eq!(output, ids);
     }
     samples.sort();
     println!(
-        "prompt={} ids={ids:?} median={:?} samples={samples:?}",
+        "{label} width={width} replays={} prompt={} tokens={} median={:?} ids={:?}",
+        gpu.replays,
         prompt.len(),
-        samples[runs / 2]
+        ids.len(),
+        samples[runs / 2],
+        &ids[..ids.len().min(32)]
     );
-    Ok(())
+    Ok(ids)
 }

@@ -11,7 +11,9 @@ use burn::{
 
 // Cloning shares GPU storage. Only the verifier changes projection policy,
 // leaving prompt prefill and the caller's target untouched.
-fn verification_target(target: &NorthMiniCode) -> Option<NorthMiniCode> {
+pub(in crate::model::cohere) fn verification_target(
+    target: &NorthMiniCode,
+) -> Option<NorthMiniCode> {
     let mut model = target.clone();
     model.lm_head.weight.as_mut()?.use_decode_matvec()?;
     for layer in &mut model.layers {
