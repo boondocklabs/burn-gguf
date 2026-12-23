@@ -71,10 +71,11 @@ impl Packed {
         ))
     }
 
-    pub fn current(&self, state: &BurnTensor<1, Int>) -> BurnTensor<2> {
+    pub fn current(&self, state: &BurnTensor<1, Int>, rows: usize) -> BurnTensor<2> {
         BurnTensor::from_dispatch(Dispatch::nano_current(
             self.words.clone().into_dispatch(),
             state.clone().into_dispatch(),
+            rows,
             self.cols,
             self.q4,
         ))
@@ -108,6 +109,7 @@ trait WordBackend: burn::backend::Backend {
     fn nano_current(
         words: IntTensor<Self>,
         state: IntTensor<Self>,
+        rows: usize,
         cols: usize,
         q4: bool,
     ) -> FloatTensor<Self>;
@@ -193,12 +195,18 @@ impl WordBackend for CubeBackend {
         out
     }
 
-    fn nano_current(words: CubeTensor, state: CubeTensor, cols: usize, q4: bool) -> CubeTensor {
-        let out = output(&words, 1, cols);
+    fn nano_current(
+        words: CubeTensor,
+        state: CubeTensor,
+        rows: usize,
+        cols: usize,
+        q4: bool,
+    ) -> CubeTensor {
+        let out = output(&words, rows, cols);
         unsafe {
             current::launch_unchecked(
                 &out.client,
-                CubeCount::new_1d(cols.div_ceil(128) as u32),
+                CubeCount::Static(cols.div_ceil(128) as u32, rows as u32, 1),
                 CubeDim::new_1d(128),
                 words.into_tensor_arg(),
                 state.into_tensor_arg(),
@@ -328,10 +336,12 @@ fn project(
 
 #[cube(launch_unchecked)]
 fn current(words: &Tensor<u32>, state: &Tensor<i32>, out: &mut Tensor<f32>, #[comptime] q4: bool) {
-    let i = ABSOLUTE_POS as usize;
-    let token = usize::cast_from(state[usize::cast_from(state[0]) + 1]);
-    if i < out.len() {
-        out[i] = weight(words, token * out.len() + i, q4);
+    let i = ABSOLUTE_POS_X as usize;
+    let row = CUBE_POS_Y as usize;
+    let cols = out.shape(1);
+    let token = usize::cast_from(state[usize::cast_from(state[0]) + 1 + row]);
+    if i < cols {
+        out[row * cols + i] = weight(words, token * cols + i, q4);
     }
 }
 

@@ -6,6 +6,9 @@ pub struct Correction {
     pub ids: Vec<u32>,
     pub text: String,
     pub decoder_ms: f64,
+    pub graph_passes: usize,
+    pub low_acceptance: bool,
+    pub greedy_tail: usize,
     pub passes: usize,
     pub accepted: usize,
     pub proposed: usize,
@@ -24,6 +27,16 @@ impl TranscribeNano {
         let start = web_time::Instant::now();
         let audio = self.bridge.apply(encoded);
         let mut pending = prompt(&self.tokenizer, language, mode)?;
+        #[cfg(all(target_arch = "wasm32", feature = "webgpu"))]
+        if width == 4 && !draft.is_empty() {
+            if let Some(mut result) =
+                layers::webgraph::verify(self, audio.clone(), &pending, draft).await?
+            {
+                result.decoder_ms = start.elapsed().as_secs_f64() * 1000.;
+                result.text = self.text(&result.ids)?;
+                return Ok(result);
+            }
+        }
         let mut caches: Vec<_> = self
             .layers
             .iter()
@@ -92,7 +105,12 @@ impl TranscribeNano {
 // A single common token can occur again just beyond a substitution. Only
 // skip up to two candidates on that evidence. For a longer deletion, wait
 // for the next verified token to confirm the pair before skipping ahead.
-fn realign<'a>(rest: &'a [u32], verified: &[u32], matched: usize, retry: &mut bool) -> &'a [u32] {
+pub(super) fn realign<'a>(
+    rest: &'a [u32],
+    verified: &[u32],
+    matched: usize,
+    retry: &mut bool,
+) -> &'a [u32] {
     let next = verified[verified.len() - 1];
     let local = rest.iter().take(3).position(|&id| id == next);
     let anchor = local.or_else(|| {
@@ -144,6 +162,11 @@ fn distant_pair_can_restore_alignment() {
 }
 
 impl Correction {
+    // Allow a short mismatch at onset before giving up on the draft.
+    #[cfg(any(test, all(target_arch = "wasm32", feature = "webgpu")))]
+    pub(super) fn fallback_due(&self) -> bool {
+        self.graph_passes >= 4 && 4 * self.accepted < 3 * self.graph_passes
+    }
     /// Longest common subsequence, counting each draft position at most once.
     /// Diagnostic only. Future tokens never enter the online verifier.
     pub fn ordered_matches(&self, draft: &[u32]) -> usize {
@@ -192,4 +215,19 @@ fn discard_unverified_predictions() {
     assert_eq!(result.ids, [8, 12, 10, 6]);
     assert_eq!(result.accepted, 2);
     assert_eq!(result.ordered_matches(&[8, 8, 10, 9, 6]), 3);
+}
+
+#[test]
+fn tolerate_startup_mismatches_then_switch_on_low_yield() {
+    let mut c = Correction {
+        graph_passes: 3,
+        ..Default::default()
+    };
+    assert!(!c.fallback_due());
+    c.graph_passes = 4;
+    assert!(c.fallback_due());
+    c.accepted = 3;
+    assert!(!c.fallback_due());
+    c.graph_passes = 5;
+    assert!(c.fallback_due());
 }

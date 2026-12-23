@@ -1,6 +1,6 @@
-//! One clip-local CubeCL graph for packed WebGPU decoding. The state buffer
+//! Clip-local CubeCL graphs for packed WebGPU decoding. The state buffer
 //! holds the current position followed by the prompt and generated tokens.
-use super::super::{TranscribeNano, rope_tables};
+use super::super::{Correction, TranscribeNano, correction::realign, rope_tables};
 use super::{Attention, Matrix};
 use anyhow::{Result, ensure};
 use burn::{
@@ -21,6 +21,15 @@ pub(in crate::model::transcribe) async fn decode(
     audio: T<2>,
     prompt: &[u32],
 ) -> Result<Option<Vec<u32>>> {
+    Ok(verify(model, audio, prompt, &[]).await?.map(|r| r.ids))
+}
+
+pub(in crate::model::transcribe) async fn verify(
+    model: &TranscribeNano,
+    audio: T<2>,
+    prompt: &[u32],
+    draft: &[u32],
+) -> Result<Option<Correction>> {
     let Matrix::Words(embedding) = &model.embedding.weight else {
         return Ok(None);
     };
@@ -51,21 +60,79 @@ pub(in crate::model::transcribe) async fn decode(
         })
         .collect();
 
+    let predict = |rows| {
+        let mut x = embedding.current(&state, rows);
+        for (layer, (cross, history)) in model.layers.iter().zip(&caches) {
+            let y = layer.self_norm.apply(x.clone());
+            x = x + layer.attention.causal(y, history, &phases, &state);
+            let y = layer.cross_norm.apply(x.clone());
+            x = x + layer.cross.apply(y, cross, None);
+            let y = layer.ffn_norm.apply(x.clone());
+            x = x + layer.ffn.apply(y);
+        }
+        embedding
+            .project(model.norm.apply(x))
+            .argmax(1)
+            .cast(IntDType::I32)
+    };
+    let mut result = Correction::default();
+    let mut pos = 0;
+    // The six-token Nano prompt fills the first five rows. Its last token
+    // starts the first verification batch. Stale KV rows after pos are masked.
+    const ROWS: usize = BATCH + 1;
+    if !draft.is_empty() && prompt.len() == ROWS + 1 {
+        let (batch, predictions) = client
+            .capture(|| predict(ROWS))
+            .map_err(|e| anyhow::anyhow!("WebGPU verifier capture: {e:?}"))?;
+        // SAFETY: the same stream owns state, private KV and pinned outputs.
+        unsafe { batch.replay() }.map_err(|e| anyhow::anyhow!("WebGPU prefill: {e:?}"))?;
+        pos = ROWS;
+        let mut current = prompt[pos];
+        let mut rest = draft;
+        let mut retry = false;
+        while !rest.is_empty() && pos + ROWS < LIMIT {
+            let n = BATCH.min(rest.len());
+            let mut feed = [0i32; ROWS + 1];
+            feed[0] = pos as i32;
+            feed[1] = current as i32;
+            for (slot, &id) in feed[2..].iter_mut().zip(rest) {
+                *slot = id as i32;
+            }
+            let input = T::<1, Int>::from_data(
+                TensorData::new(feed.to_vec(), [ROWS + 1]),
+                (device, DType::I32),
+            );
+            let _ = Dispatch::nano_feed(state.clone().into_dispatch(), input.into_dispatch());
+            // SAFETY: feed and replay are ordered on one stream. Writes start
+            // at the first uncommitted KV row and cannot exceed LIMIT.
+            unsafe { batch.replay() }.map_err(|e| anyhow::anyhow!("WebGPU verify: {e:?}"))?;
+            let data = predictions.clone().into_data_async().await?;
+            result.passes += 1;
+            result.graph_passes += 1;
+            result.proposed += n;
+            let Some((matched, next)) = result.commit(&rest[..n], &data.as_slice::<i32>()?[..=n])
+            else {
+                return Ok(Some(result));
+            };
+            pos += matched + 1;
+            current = next;
+            rest = realign(&rest[matched..], &result.ids, matched, &mut retry);
+            if result.fallback_due() {
+                result.low_acceptance = true;
+                break;
+            }
+        }
+        // Install the pending verified token. The greedy graph consumes it
+        // at pos without recomputing the prompt or the committed history.
+        let input = T::<1, Int>::from_data(
+            TensorData::new(vec![pos as i32, current as i32], [2]),
+            (device, DType::I32),
+        );
+        let _ = Dispatch::nano_feed(state.clone().into_dispatch(), input.into_dispatch());
+    }
     let (graph, output) = client
         .capture(|| {
-            let mut x = embedding.current(&state);
-            for (layer, (cross, history)) in model.layers.iter().zip(&caches) {
-                let y = layer.self_norm.apply(x.clone());
-                x = x + layer.attention.causal(y, history, &phases, &state);
-                let y = layer.cross_norm.apply(x.clone());
-                x = x + layer.cross.apply(y, cross, None);
-                let y = layer.ffn_norm.apply(x.clone());
-                x = x + layer.ffn.apply(y);
-            }
-            let next = embedding
-                .project(model.norm.apply(x))
-                .argmax(1)
-                .cast(IntDType::I32);
+            let next = predict(1);
             T::<1, Int>::from_dispatch(Dispatch::nano_feedback(
                 state.clone().into_dispatch(),
                 next.into_dispatch(),
@@ -75,9 +142,8 @@ pub(in crate::model::transcribe) async fn decode(
         .map_err(|e| anyhow::anyhow!("WebGPU graph capture: {e:?}"))?;
     // Planning can run the step once. Reset the cursor before the first
     // replay. The prompt is immutable and each step overwrites its KV slot.
-    let _ = Dispatch::nano_reset(state.clone().into_dispatch());
-    let mut generated = Vec::new();
-    let mut pos = 0;
+    let _ = Dispatch::nano_reset(state.clone().into_dispatch(), pos);
+
     while pos < LIMIT - 1 {
         let first = (pos + 1).max(prompt.len());
         let end = (first + BATCH).min(LIMIT);
@@ -98,13 +164,15 @@ pub(in crate::model::transcribe) async fn decode(
         );
         for &id in &ids[first + 1..=end] {
             if id == 3 {
-                return Ok(Some(generated));
+                return Ok(Some(result));
             }
-            generated.push(id as u32);
+            result.ids.push(id as u32);
+            result.greedy_tail += 1;
+            result.passes += 1;
         }
         pos = end - 1;
     }
-    Ok(Some(generated))
+    Ok(Some(result))
 }
 
 impl Attention {
@@ -139,7 +207,8 @@ trait GraphBackend: burn::backend::Backend {
         next: IntTensor<Self>,
         prompt: usize,
     ) -> IntTensor<Self>;
-    fn nano_reset(state: IntTensor<Self>) -> IntTensor<Self>;
+    fn nano_feed(state: IntTensor<Self>, input: IntTensor<Self>) -> IntTensor<Self>;
+    fn nano_reset(state: IntTensor<Self>, pos: usize) -> IntTensor<Self>;
 }
 
 impl GraphBackend for CubeBackend {
@@ -151,12 +220,13 @@ impl GraphBackend for CubeBackend {
         phases: CubeTensor,
         state: CubeTensor,
     ) -> CubeTensor {
+        let rows = q.meta.shape()[0];
         let empty = || {
             CubeTensor::new_contiguous(
                 q.client.clone(),
                 q.device.clone(),
-                Shape::new([1, 1024]),
-                q.client.empty(4096),
+                Shape::new([rows, 1024]),
+                q.client.empty(rows * 4096),
                 DType::F32,
             )
         };
@@ -165,7 +235,7 @@ impl GraphBackend for CubeBackend {
         unsafe {
             append::launch_unchecked(
                 &out.client,
-                CubeCount::new_1d(8),
+                CubeCount::Static(8, rows as u32, 1),
                 CubeDim::new_1d(64),
                 q.into_tensor_arg(),
                 k.into_tensor_arg(),
@@ -177,7 +247,7 @@ impl GraphBackend for CubeBackend {
             );
             attend::launch_unchecked(
                 &out.client,
-                CubeCount::new_1d(8),
+                CubeCount::Static(8, rows as u32, 1),
                 CubeDim::new_1d(128),
                 rotated.into_tensor_arg(),
                 history.into_tensor_arg(),
@@ -200,13 +270,26 @@ impl GraphBackend for CubeBackend {
         }
         state
     }
-    fn nano_reset(state: CubeTensor) -> CubeTensor {
+    fn nano_feed(state: CubeTensor, input: CubeTensor) -> CubeTensor {
+        unsafe {
+            feed::launch_unchecked(
+                &state.client,
+                CubeCount::new_1d(1),
+                CubeDim::new_1d(1),
+                state.clone().into_tensor_arg(),
+                input.into_tensor_arg(),
+            );
+        }
+        state
+    }
+    fn nano_reset(state: CubeTensor, pos: usize) -> CubeTensor {
         unsafe {
             reset::launch_unchecked(
                 &state.client,
                 CubeCount::new_1d(1),
                 CubeDim::new_1d(1),
                 state.clone().into_tensor_arg(),
+                pos as i32,
             );
         }
         state
@@ -214,8 +297,15 @@ impl GraphBackend for CubeBackend {
 }
 
 #[cube(launch_unchecked)]
-fn reset(state: &mut Tensor<i32>) {
-    state[0] = 0;
+fn feed(state: &mut Tensor<i32>, input: &Tensor<i32>) {
+    state[0] = input[0];
+    for j in 1..input.len() {
+        state[usize::cast_from(input[0]) + j] = input[j];
+    }
+}
+#[cube(launch_unchecked)]
+fn reset(state: &mut Tensor<i32>, pos: i32) {
+    state[0] = pos;
 }
 
 #[cube(launch_unchecked)]
@@ -238,15 +328,18 @@ fn append(
     state: &Tensor<i32>,
     out: &mut Tensor<f32>,
 ) {
-    let p = usize::cast_from(state[0]);
+    let row = CUBE_POS_Y as usize;
+    let p = usize::cast_from(state[0]) + row;
     let lane = UNIT_POS_X as usize;
-    let i = CUBE_POS_X as usize * 128 + lane;
+    let h = CUBE_POS_X as usize * 128 + lane;
+    let i = row * 1024 + h;
     let c = phases[p * 128 + lane];
     let s = phases[p * 128 + lane + 64];
     out[i] = q[i] * c - q[i + 64] * s;
     out[i + 64] = q[i] * s + q[i + 64] * c;
-    if i < 512 {
-        let j = p * 1024 + i;
+    if h < 512 {
+        let j = p * 1024 + h;
+        let i = row * 512 + h;
         history[j] = k[i] * c - k[i + 64] * s;
         history[j + 64] = k[i] * s + k[i + 64] * c;
         history[j + 512] = v[i];
@@ -257,7 +350,8 @@ fn append(
 // Reuse each KV head for two adjacent queries and ignore future slots.
 #[cube(launch_unchecked)]
 fn attend(q: &Tensor<f32>, history: &Tensor<f32>, state: &Tensor<i32>, out: &mut Tensor<f32>) {
-    let count = usize::cast_from(state[0]) + 1;
+    let row = CUBE_POS_Y as usize;
+    let count = usize::cast_from(state[0]) + 1 + row;
     let head = CUBE_POS_X as usize;
     let lane = UNIT_POS_X as usize;
     let base = head / 2 * 128;
@@ -265,7 +359,7 @@ fn attend(q: &Tensor<f32>, history: &Tensor<f32>, state: &Tensor<i32>, out: &mut
     for t in range_stepped(lane, count, 128usize) {
         let mut dot = 0.0f32.runtime();
         for j in 0..128usize {
-            dot += q[head * 128 + j] * history[t * 1024 + base + j];
+            dot += q[row * 1024 + head * 128 + j] * history[t * 1024 + base + j];
         }
         scores[t] = dot / comptime!(128.0f32.sqrt());
     }
@@ -290,5 +384,5 @@ fn attend(q: &Tensor<f32>, history: &Tensor<f32>, state: &Tensor<i32>, out: &mut
     for t in 0..count {
         sum += scores[t] * history[t * 1024 + base + 512 + lane];
     }
-    out[head * 128 + lane] = sum;
+    out[row * 1024 + head * 128 + lane] = sum;
 }
