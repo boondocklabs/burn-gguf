@@ -2,7 +2,10 @@
 use super::*;
 use crate::{
     kernel::attention::refresh_inputs,
-    model::{cohere::NorthCache, decoder::capture_step},
+    model::{
+        cohere::{NorthCache, NorthTensorCores},
+        decoder::capture_step,
+    },
     target::Target,
 };
 use burn::{
@@ -35,7 +38,8 @@ pub struct NorthSchemaSession<'a> {
     transformer: Replay,
     token: Tensor<2, Int>,
     position: Tensor<1, Int>,
-    _cache: NorthCache,
+    cache: NorthCache,
+    prefill_chunk: usize,
     model: &'a NorthMiniCode,
     schema: &'a NorthSchema,
     capacity: usize,
@@ -61,9 +65,14 @@ impl<'a> NorthSchemaSession<'a> {
         );
         let token = Tensor::<2, Int>::from_data([[0i32]], device).cast(IntDType::I32);
         let position = Tensor::<1, Int>::from_data([0i32], device).cast(IntDType::I32);
+        let prefill_chunk = model.prefill_chunk_size(capacity).min(capacity);
         let mut cache = model.new_cache();
         for (layer, slot) in model.layers.iter().zip(&mut cache.layers) {
-            *slot = Some(layer.attn.empty_graph_cache(capacity, device));
+            *slot = Some(
+                layer
+                    .attn
+                    .empty_graph_cache(capacity, prefill_chunk, device),
+            );
         }
         model.prepare_graph_cache(&mut cache, position.clone(), capacity, false);
         device.sync()?;
@@ -72,12 +81,25 @@ impl<'a> NorthSchemaSession<'a> {
             let h = x.dims()[2];
             prefill::input_norm(x, &model.final_norm).reshape([1, h])
         })?;
+        // The graph has captured the decode path. Subsequent eager calls
+        // reuse these same allocations with batched attention and routing.
+        for layer in cache.layers.iter_mut().flatten() {
+            layer.graph_prefill = true;
+        }
         Ok(Self {
             heads: HashMap::new(),
             transformer,
             token,
             position,
-            _cache: cache,
+            cache,
+            // Scalar packed prefill can cost more than single-token replay.
+            // Preserve replay unless the caller configured tensor cores or
+            // explicitly asks for batched prefill via with_prefill_chunk.
+            prefill_chunk: if model.execution.tensor_cores == NorthTensorCores::Off {
+                1
+            } else {
+                prefill_chunk
+            },
             model,
             schema,
             capacity,
@@ -91,8 +113,19 @@ impl<'a> NorthSchemaSession<'a> {
         self.heads.len()
     }
 
-    /// Prompt and forced tokens replay only the transformer. A branching state
-    /// replays its own head and reads back just the scores for its token IDs.
+    /// Limit prompt chunks without resizing the captured cache. One selects
+    /// pure token replay. Larger values are capped by the model workspace.
+    pub fn with_prefill_chunk(mut self, chunk: usize) -> Self {
+        let limit = self
+            .model
+            .prefill_chunk_size(self.capacity)
+            .min(self.capacity);
+        self.prefill_chunk = chunk.clamp(1, limit);
+        self
+    }
+
+    /// Prefill the prompt prefix in batches, then replay the final prompt
+    /// token and subsequent decode steps. Forced tokens skip projection.
     pub fn generate(
         &mut self,
         prompt: &[u32],
@@ -111,7 +144,30 @@ impl<'a> NorthSchemaSession<'a> {
             rng,
             limit,
             |pending, index, rows| {
-                for &id in pending {
+                // Defer prefill until the first choice, after prompt validation.
+                // Leave the last token to populate the captured hidden output.
+                let mut replay = pending;
+                if cursor == 0 && prompt.len() > 2 && self.prefill_chunk > 1 {
+                    let prefix = prompt.len() - 1;
+                    self.cache.position = 0;
+                    for chunk in prompt[..prefix].chunks(self.prefill_chunk) {
+                        // Fusion may defer several batches. Keep each offset immutable
+                        // instead of overwriting replay's shared position scalar.
+                        let offset = Tensor::<1, Int>::from_data([cursor as i32], device)
+                            .cast(IntDType::I32);
+                        for layer in self.cache.layers.iter_mut().flatten() {
+                            layer.graph_position = Some(offset.clone());
+                        }
+                        drop(self.model.prefill_hidden(
+                            tokens(chunk, device)?,
+                            device,
+                            &mut self.cache,
+                        ));
+                        cursor += chunk.len();
+                    }
+                    replay = &pending[prefix..];
+                }
+                for &id in replay {
                     (self.token, self.position) =
                         refresh_inputs(self.token.clone(), self.position.clone(), id, cursor);
                     // Safety: all graph inputs, KV and the hidden output remain

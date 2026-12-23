@@ -328,7 +328,10 @@ Full-model timing uses a one-token BOS prompt and seven paired runs of a
 boolean, u32 and unit-enum object. The dense control gathers the same
 candidate IDs on device after full projection. The eager pair bypasses graph
 capture. With CUDA and `NORTH_FULL_MODEL=1` the same command additionally
-runs both projections under graph replay for JSON and Rust.
+runs both projections with batched prefill and CUDA graph decoding, plus
+an indexed control replaying the prompt token by token. Run again with
+`NORTH_FP8_PREFILL=1` on compatible CUDA hardware to enable North's FP8
+dense and Q8 routed prefill paths.
 
 ### RTX 4090 results for North Q4_K_M
 
@@ -359,7 +362,7 @@ and branching structure. North chooses the operands, comparison and return
 expressions. Both functions parsed with `syn` and passed five compile-time
 assertions each. The timings do not establish a speedup for arbitrary Rust.
 
-### North CUDA graph replay on RTX 4090
+### North CUDA graph replay on RTX 4090 (before batched prefill)
 
 Same North Q4_K_M checkpoint, release build and GPU. These four columns
 come from one run. Each is median request latency in milliseconds over
@@ -394,3 +397,40 @@ warmup and capture. First request includes lazy head captures.
 The first session pays for cold kernels. Later sessions benefit from
 process-wide caches, so setup times depend on run order. Model loading,
 tokenization and schema compilation are excluded from all request timings.
+
+### Batched prompt prefill with CUDA graph decoding
+
+North Mini Code Q4_K_M, RTX 4090. The Rust tasks ask for the smaller
+or larger of two signed integers. Each uses a 152-token rendered prompt
+and generates 30 tokens. The batched path prefills the first 151 tokens
+directly into the graph's KV buffers. It replays the last prompt token
+and decodes the reply with the same transformer and projection graphs.
+The JSON control has a single prompt token and skips batching.
+
+The command above runs three paths in rotating order with seven measured
+samples after warmup. Values are median request latency in milliseconds.
+No prompt prefix is reused. Session setup, initial graph capture, schema
+compilation, tokenization and validation are outside the timed region.
+The speedup compares indexed token replay with indexed batched prefill.
+The full-head column uses the same batched prefill and projects all
+262,144 rows before gathering valid scores.
+
+With tensor cores off, the model uses up to 32 tokens per chunk. Batching
+took 684.71 ms vs 595.00 ms for minimum and 686.12 ms vs 594.57 ms for
+maximum. For this reason the default with tensor cores off remains token
+replay. The benchmark explicitly requests batching for the comparison.
+
+With `NORTH_FP8_PREFILL=1`, North uses FP8 dense and Q8 routed prefill
+where supported. The entire prefix fits in one batch. This changes
+prefill precision, while single-token decode retains its packed weights.
+
+| Output | Token replay indexed | Batched full head | Batched indexed | Speedup |
+|---|---:|---:|---:|---:|
+| JSON decision | 61.72 | 69.67 | 61.71 | 1.00× |
+| Rust minimum | 594.55 | 137.22 | 125.08 | 4.75× |
+| Rust maximum | 593.72 | 137.32 | 125.22 | 4.74× |
+
+All three paths matched eager greedy token IDs on these prompts. A separate
+check switched from minimum to maximum on one session with 31-token chunks
+and retried after a truncated reply. Both functions passed the compile-time
+assertions. Other prompts may produce different tokens with reduced precision.

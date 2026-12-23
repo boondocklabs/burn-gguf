@@ -511,7 +511,7 @@ impl NorthBlock {
             (None, Some(moe)) => moe.forward_impl(
                 x_norm,
                 past.as_ref()
-                    .is_some_and(|cache| cache.graph_position.is_some()),
+                    .is_some_and(|cache| cache.graph_position.is_some() && !cache.graph_prefill),
             ),
             _ => unreachable!(),
         };

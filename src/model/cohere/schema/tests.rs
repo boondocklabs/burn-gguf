@@ -78,6 +78,10 @@ fn projection_benchmark() -> Result<()> {
     // Load the real tied head and final norm without allocating transformer layers.
     let mut cfg = NorthConfig::from_gguf(&loader)?;
     let full_model = std::env::var_os("NORTH_FULL_MODEL").is_some();
+    if std::env::var_os("NORTH_FP8_PREFILL").is_some() {
+        cfg.execution.tensor_cores = crate::model::cohere::NorthTensorCores::Fp8Prefill;
+    }
+    println!("prefill={:?}", cfg.execution.tensor_cores);
     if !full_model {
         cfg.num_layers = 0;
     }
@@ -250,19 +254,33 @@ fn compare_graphs(
     sampler: &mut Sampler,
     expected: &[u32],
 ) -> Result<()> {
-    // Include every prompt token in every timed request. Neither variant
-    // reuses a prefix or skips the transformer on forced runs.
+    // Include every prompt token in every timed request. All paths
+    // start at position zero and consume every prompt and forced token.
     let mut sessions = Vec::new();
-    for dense in [false, true] {
+    let chunk = model
+        .prefill_chunk_size(prompt.len() + 96)
+        .min(prompt.len() + 96);
+    for (dense, batch) in [(false, chunk), (true, chunk), (false, 1)] {
         let start = Instant::now();
-        let mut session = NorthSchemaSession::new(model, schema, prompt.len() + 96)?;
+        let session = NorthSchemaSession::new(model, schema, prompt.len() + 96)?;
+        let default_batch =
+            if model.execution.tensor_cores == crate::model::cohere::NorthTensorCores::Off {
+                1
+            } else {
+                chunk
+            };
+        let mut session = if batch == default_batch {
+            session
+        } else {
+            session.with_prefill_chunk(batch)
+        };
         let setup = start.elapsed();
         session.dense = dense;
         sampler.reset();
         let first = Instant::now();
         let ids = session.generate(prompt, sampler, &mut rand::rng(), 96)?;
         println!(
-            "graph dense={dense} prompt={} setup={setup:?} first={:?} heads={}",
+            "graph dense={dense} chunk={batch} prompt={} setup={setup:?} first={:?} heads={}",
             prompt.len(),
             first.elapsed(),
             session.captured_heads()
@@ -271,10 +289,10 @@ fn compare_graphs(
         assert!(session.captured_heads() > 0);
         sessions.push(session);
     }
-    let mut times = [vec![], vec![]];
+    let mut times = [vec![], vec![], vec![]];
     for i in 0..8 {
-        for j in 0..2 {
-            let k = (i + j) % 2;
+        for j in 0..3 {
+            let k = (i + j) % 3;
             let session = &mut sessions[k];
             let heads = session.captured_heads();
             sampler.reset();
@@ -292,10 +310,11 @@ fn compare_graphs(
         t.sort();
     }
     println!(
-        "graph replay full head {:?}, indexed {:?}, ratio {:.3}x",
+        "batched full {:?}, batched indexed {:?}, token replay indexed {:?}, prefill speedup {:.3}x",
         times[1][3],
         times[0][3],
-        times[1][3].as_secs_f64() / times[0][3].as_secs_f64()
+        times[2][3],
+        times[2][3].as_secs_f64() / times[0][3].as_secs_f64()
     );
     Ok(())
 }

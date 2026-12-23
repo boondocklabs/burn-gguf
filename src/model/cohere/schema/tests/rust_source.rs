@@ -74,6 +74,8 @@ pub(super) fn generate_rust(
     let template = ChatTemplate::from_gguf(loader)?;
     let schema = NorthSchema::compile_syntax::<Function>(tokenizer, device)?;
     let mut passed = true;
+    #[cfg(feature = "cuda")]
+    let mut reused = None;
     for task in ["min", "max"] {
         let text = format!(
             "Write only Rust source for pub const fn choose(a: i32, b: i32) -> i32. \
@@ -103,6 +105,25 @@ pub(super) fn generate_rust(
             &[],
         )?;
         let ids = compare_generation(model, prompt.get_ids(), &schema, &mut sampler, true)?;
+        // A graph captured for minimum must also see the changed prompt
+        // for maximum. Check recovery from a truncated reply on that cache.
+        #[cfg(feature = "cuda")]
+        if crate::target::Target::of(device) == crate::target::Target::Cuda {
+            if reused.is_none() {
+                reused = Some(NorthSchemaSession::new(model, &schema, 512)?.with_prefill_chunk(31));
+            }
+            let session = reused.as_mut().unwrap();
+            sampler.reset();
+            let err = session
+                .generate(prompt.get_ids(), &mut sampler, &mut rand::rng(), 8)
+                .unwrap_err();
+            assert!(err.to_string().contains("incomplete schema"));
+            sampler.reset();
+            assert_eq!(
+                session.generate(prompt.get_ids(), &mut sampler, &mut rand::rng(), 96)?,
+                ids
+            );
+        }
         let source = tokenizer.decode(&ids, false).map_err(anyhow::Error::msg)?;
         println!("{task} ({} tokens): {source}", ids.len());
         syn::parse_str::<syn::ItemFn>(&source)?;

@@ -112,10 +112,29 @@ state costs graph storage and an output buffer. `captured_heads()` reports
 the number of such graphs. The model and schema must remain on the same
 CUDA device with native graph attention enabled.
 
-Each call starts a new sequence. Prompt and forced tokens advance the KV
-cache one token per replay, without running a head until a decision is
-needed. This trades batched prefill for fixed graph inputs. For a long
-prompt or a single request, compare the eager path before choosing replay.
+Each call starts a new sequence. Batched prefill writes the prompt prefix
+directly into the KV buffers bound to the captured transformer. The final
+prompt token runs through replay to populate the hidden vector used by the
+projection graphs. Subsequent tokens use the same graphs without recapture.
+One- and two-token prompts go straight to replay.
+
+Tensor-core modes enable batching by default. With `NorthTensorCores::Off`
+the session defaults to token replay. Use `with_prefill_chunk(32)` to
+request batches of up to 32 tokens, or `with_prefill_chunk(1)` to replay
+the entire prompt token by token.
+Larger chunk sizes are capped by the session capacity and the model's
+prefill workspace. Chunking does not change model precision. To select
+the FP8 prefill path on compatible CUDA devices, configure North before
+loading its weights.
+
+```rust,ignore
+use burn_gguf::model::cohere::{NorthConfig, NorthMiniCode, NorthTensorCores};
+
+let mut cfg = NorthConfig::from_gguf(&loader)?;
+cfg.execution.tensor_cores = NorthTensorCores::Fp8Prefill;
+let mut model = NorthMiniCode::new(cfg, &device);
+model.load_gguf(&loader, &device)?;
+```
 
 ### Constraining Rust source
 
