@@ -4,7 +4,9 @@
 use super::*;
 use ra_ap_parser::{Edition, LexedStr, Step, SyntaxKind::*, TopEntryPoint};
 
+mod projection;
 mod semantics;
+pub use projection::ProjectionStats;
 pub(in crate::model::cohere) use semantics::Cursor as RustCursor;
 pub use semantics::RustSemantics;
 
@@ -77,6 +79,7 @@ fn closing_fence(source: &[u8], piece: &[u8]) -> bool {
 }
 
 pub struct RustGrammar {
+    references: Option<projection::References>,
     mode: RustSemantics,
     provider: Option<
         std::sync::Arc<dyn crate::model::cohere::schema::semantic::SymbolProvider + Send + Sync>,
@@ -205,6 +208,7 @@ impl RustGrammar {
         Ok(Self {
             bytes,
             stops,
+            references: None,
             mode: RustSemantics::Off,
             provider: None,
         })
@@ -253,6 +257,22 @@ impl<'a> NorthSchemaSession<'a, RustGrammar> {
                 prompt
             };
             self.advance(pending, prompt.len(), &mut cursor)?;
+            if let Some(choices) = self.schema.choices(&bytes) {
+                let id = choices.project(
+                    self.model,
+                    self.transformer.output.clone(),
+                    &mut ProjectionStats::default(),
+                )?;
+                let selected = self.schema.select(
+                    &mut semantics,
+                    &mut bytes,
+                    &mut rejected,
+                    Some(id),
+                    || bail!("invalid projected constant"),
+                )?;
+                ids.push(selected.context("unexpected reference stop")?);
+                continue;
+            }
             let projection = match self.heads.entry(0) {
                 std::collections::hash_map::Entry::Occupied(e) => e.into_mut(),
                 std::collections::hash_map::Entry::Vacant(e) => {
@@ -320,6 +340,7 @@ mod tests {
     fn lazy_candidate_fallback() -> Result<()> {
         let mut semantics = RustCursor::default();
         let grammar = RustGrammar {
+            references: None,
             mode: RustSemantics::Off,
             provider: None,
             bytes: HashMap::from([(0, b"]".to_vec()), (1, b"}".to_vec()), (2, b"42".to_vec())]),

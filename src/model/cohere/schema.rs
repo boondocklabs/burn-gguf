@@ -420,7 +420,7 @@ pub use graph::{DagSession, NorthSchemaSession, SyntaxDag};
 #[cfg(all(feature = "north-rust", feature = "cuda"))]
 pub(in crate::model::cohere) use graph::RustCursor;
 #[cfg(all(feature = "north-rust", feature = "cuda"))]
-pub use graph::{RustGrammar, RustOutput, RustSemantics};
+pub use graph::{ProjectionStats, RustGrammar, RustOutput, RustSemantics};
 
 mod pest;
 pub mod semantic;

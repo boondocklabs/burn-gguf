@@ -1,8 +1,10 @@
 //! Reusable CUDA draft and target graphs for parser-constrained Rust.
 use super::*;
-use crate::model::cohere::schema::{RustCursor, RustGrammar, RustOutput};
+use crate::model::cohere::schema::{ProjectionStats, RustCursor, RustGrammar, RustOutput};
 
 pub struct RustSession<'a, 'm> {
+    reference_graph: Option<(BackendGraph<Dispatch>, Tensor<2>)>,
+    pub projection: ProjectionStats,
     inner: Session<'a, 'm>,
     grammar: &'a RustGrammar,
     chunk: usize,
@@ -69,6 +71,8 @@ impl<'a, 'm> RustSession<'a, 'm> {
             false,
         );
         Ok(Self {
+            reference_graph: None,
+            projection: ProjectionStats::default(),
             inner,
             grammar,
             chunk,
@@ -144,8 +148,44 @@ impl<'a, 'm> RustSession<'a, 'm> {
         let mut rejected = 0;
         let mut semantics = self.grammar.cursor(&s.model.device)?;
         self.shortened = 0;
+        self.projection = ProjectionStats::default();
         while stats.tokens.len() < limit {
-            if stats.tokens.is_empty() || !draft {
+            if let Some(choices) = self.grammar.choices(&bytes) {
+                s.refresh(anchor, s.target.position);
+                let target = s.batched.as_ref().unwrap();
+                if self.reference_graph.is_none() {
+                    // Keep the full output head out of this graph. The
+                    // same hidden output feeds every closed reference.
+                    let step = || {
+                        let (x, taps) =
+                            s.model
+                                .target_forward(target, s.token.clone(), &mut s.target.clone());
+                        let _ = s.context.write(s.model, taps, s.position.clone());
+                        crate::model::cohere::prefill::input_norm(x, &target.final_norm)
+                            .reshape([1, H])
+                    };
+                    let _ = step().try_to_data()?;
+                    self.reference_graph = Some(capture_step(&s.model.device, step)?);
+                }
+                let (graph, hidden) = self.reference_graph.as_ref().unwrap();
+                // Safety: the session owns stable input, target KV and
+                // context buffers. Projection reads back before next replay.
+                unsafe {
+                    Dispatch::graph_replay(s.model.device.as_dispatch(), graph)?;
+                }
+                let id = choices.project(target, hidden.clone(), &mut self.projection)?;
+                let id = self
+                    .grammar
+                    .select(&mut semantics, &mut bytes, &mut rejected, Some(id), || {
+                        anyhow::bail!("invalid projected reference")
+                    })?
+                    .context("unexpected reference stop")?;
+                stats.verifier_replays += 1;
+                stats.verification_counts[0] += 1;
+                stats.tokens.push(id);
+                s.target.position += 1;
+                anchor = id;
+            } else if stats.tokens.is_empty() || !draft {
                 let (picks, scores) = s.predict(&s.token.clone(), anchor, 0, 1, false)?;
                 let id = token_ids(picks)?[0];
                 stats.verifier_replays += 1;
@@ -168,7 +208,8 @@ impl<'a, 'm> RustSession<'a, 'm> {
             } else {
                 let block = s.propose(anchor, &mut stats)?;
                 stats.blocks += 1;
-                let packet = if self.screen && s.policy.is_some() {
+                let packet = if (self.screen && s.policy.is_some()) || self.grammar.has_references()
+                {
                     Some(token_ids(block.clone())?)
                 } else {
                     None
@@ -176,9 +217,13 @@ impl<'a, 'm> RustSession<'a, 'm> {
                 let mut checked = Vec::new();
                 let screened = packet.as_deref().map(|p| {
                     let n = s.model.draft_length.min(limit - stats.tokens.len());
-                    checked = self.grammar.screen(&bytes, &p[1..=n]);
-                    self.shortened += usize::from(checked.len() < n);
-                    (p, checked.len())
+                    let mut valid = self.grammar.before_reference(&bytes, &p[1..=n]);
+                    if self.screen && s.policy.is_some() {
+                        checked = self.grammar.screen(&bytes, &p[1..=valid]);
+                        valid = checked.len();
+                    }
+                    self.shortened += usize::from(valid < n);
+                    (p, valid)
                 });
                 let mut offset = 0;
                 if !s.verify_with(

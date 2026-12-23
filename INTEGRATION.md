@@ -414,3 +414,39 @@ buffer, then one lane interprets ordered instructions. The host reads the
 verdict and retains the winning buffer. These launches run between model
 graph replays. Finite `SemanticDag::bind` still specializes reusable DAGs on
 the CPU ahead of capture.
+
+### Pruning typed crate constants before projection
+
+For a complete snapshot of the allowed constants, enable indexed scoring
+on the grammar used by either Rust decoder.
+
+```rust,ignore
+use burn_gguf::model::cohere::schema::{
+    RustGrammar, RustSemantics, semantic::{Catalog, Symbol, Type},
+};
+
+let mut api = Catalog::closed();
+api.insert(Symbol::new("crate", "PORT"), Type::Named("u32".into()));
+api.insert(Symbol::new("crate", "ENABLED"), Type::Named("bool".into()));
+let grammar = RustGrammar::new(&tokenizer)?
+    .with_semantics(RustSemantics::Cuda)
+    .with_crate_constants(&api)?;
+```
+
+The provider must enumerate the complete `crate` namespace. Rebuild the
+grammar when it changes. The host indexes possible next token IDs by path
+prefix and expected primitive type. Unknown constant types remain eligible.
+At a recognized token boundary in `let enabled: bool = crate::`, the GPU
+scores only continuations of `ENABLED;`. DSpark stops verification at the
+reference, uses scalar transformer graph replay with an indexed output head,
+then resumes drafting. `RustSession::projection` counts positions and rows
+for these decisions alone. Excluded logits are unavailable during indexed
+scoring, so only the dense benchmark can count rejected winners.
+
+This policy restricts recognized, explicitly typed simple let initializers
+to a single ASCII constant path ending in a semicolon. It excludes operators,
+nested paths and calls there. Matching starts at a token boundary after
+`crate` or within the path. Unrecognized prefixes, unsupported formatting,
+or types without eligible candidates keep ordinary decoding. A token that
+spans the whole reference can bypass the policy. Always check the result
+with the compiler.

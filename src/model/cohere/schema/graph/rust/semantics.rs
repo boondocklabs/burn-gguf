@@ -75,14 +75,18 @@ impl Default for Cursor {
 fn symbol(s: &str) -> Symbol {
     Symbol::new("value", s)
 }
-fn primitive(s: &str) -> Type {
-    match s {
-        "bool" | "char" | "i8" | "i16" | "i32" | "i64" | "i128" | "isize" | "u8" | "u16"
-        | "u32" | "u64" | "u128" | "usize" | "f32" | "f64" => Type::Named(s.into()),
-        _ => Type::Unknown,
+pub(super) const PRIMITIVES: &[&str] = &[
+    "bool", "char", "i8", "i16", "i32", "i64", "i128", "isize", "u8", "u16", "u32", "u64", "u128",
+    "usize", "f32", "f64",
+];
+pub(super) fn primitive(s: &str) -> Type {
+    if PRIMITIVES.contains(&s) {
+        Type::Named(s.into())
+    } else {
+        Type::Unknown
     }
 }
-fn ident(s: &str) -> bool {
+pub(super) fn ident(s: &str) -> bool {
     s.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_')
         && s.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
 }
@@ -382,6 +386,7 @@ mod selection {
             ..Default::default()
         };
         let grammar = RustGrammar {
+            references: None,
             mode: RustSemantics::Off,
             provider: None,
             bytes: HashMap::from([

@@ -175,3 +175,155 @@ fn long_rust_program() -> Result<()> {
     }
     Ok(())
 }
+
+#[test]
+#[ignore = "requires North, DSpark and CUDA"]
+fn constant_projection() -> Result<()> {
+    use crate::model::cohere::{
+        dspark::{DSpark, RustSession},
+        schema::semantic::{Catalog, Symbol, Type as Ty},
+    };
+    let device = Device::cuda(0);
+    let loader = GgufLoader::open(&std::env::var("NORTH_GGUF")?)?;
+    let tokenizer =
+        Tokenizer::from_file(std::env::var("NORTH_TOKENIZER")?).map_err(anyhow::Error::msg)?;
+    let mut cfg = NorthConfig::from_gguf(&loader)?;
+    cfg.execution.tensor_cores = NorthTensorCores::Fp8Prefill;
+    let mut model = NorthMiniCode::new(cfg, &device);
+    model.load_gguf(&loader, &device)?;
+    let draft = DSpark::load(&model, std::env::var("NORTH_DSPARK")?)?;
+    let prompt = ChatTemplate::from_gguf(&loader)?.render(
+        &[ChatMessage {
+            assistant: false,
+            reasoning: String::new(),
+            text: include_str!("constants.txt").trim_end().to_string(),
+        }],
+        "",
+        GenerationOptions {
+            thinking: Some(false),
+            ..Default::default()
+        },
+    )?;
+    let prompt = tokenizer
+        .encode(format!("{prompt}```rust\n"), false)
+        .map_err(anyhow::Error::msg)?;
+    let mut api = Catalog::closed();
+    for (key, ty) in [
+        ("PORT", "u32"),
+        ("RETRIES", "u32"),
+        ("ENABLED", "bool"),
+        ("LOGGING", "bool"),
+    ] {
+        api.insert(Symbol::new("crate", key), Ty::Named(ty.into()));
+    }
+    let grammar = || {
+        RustGrammar::new(&tokenizer)?
+            .with_semantics(RustSemantics::Cuda)
+            .with_crate_constants(&api)
+    };
+    let mut dense = grammar()?;
+    dense.full_reference();
+    let indexed = grammar()?;
+    // Isolate output-head work for the same boolean slot. Include
+    // upload, gather, readback and selection. No transformer in this timing.
+    let heads = [&dense, &indexed].map(|g| {
+        g.choices(b"fn main() { let enabled: bool = crate::")
+            .unwrap()
+    });
+    let h = model.lm_head.weight.as_ref().unwrap().shape()[2];
+    let x = Tensor::<2>::from_data(
+        burn::tensor::TensorData::new(
+            (0..h)
+                .map(|i| ((i * 37 % 257) as f32 - 128.) / 73.)
+                .collect::<Vec<_>>(),
+            [1, h],
+        ),
+        &device,
+    );
+    let mut head_times = [vec![], vec![]];
+    let mut winner = None;
+    for round in 0..35 {
+        for i in 0..2 {
+            let k = (round + i) % 2;
+            let mut stats = ProjectionStats::default();
+            let start = Instant::now();
+            let id = heads[k].project(&model, x.clone(), &mut stats)?;
+            let elapsed = start.elapsed();
+            assert_eq!(id, *winner.get_or_insert(id));
+            if round >= 4 {
+                head_times[k].push(elapsed);
+            }
+            if round == 34 {
+                head_times[k].sort();
+                println!(
+                    "head k={k} rows={} median={:?}",
+                    stats.rows, head_times[k][15]
+                );
+            }
+        }
+    }
+    let mut sessions = [
+        RustSession::new(&draft, &dense, 4363)?,
+        RustSession::new(&draft, &indexed, 4363)?,
+    ];
+    let mut times = [vec![], vec![]];
+    let mut expected = None;
+    let runs = std::env::var("NORTH_RUNS")
+        .unwrap_or_else(|_| "7".into())
+        .parse::<usize>()?;
+    for round in 0..=runs {
+        for i in 0..2 {
+            let k = (round + i) % 2;
+            let gpu = &mut sessions[k];
+            let start = Instant::now();
+            let (output, stats) = gpu.generate(prompt.get_ids(), 512)?;
+            let elapsed = start.elapsed();
+            if round > 0 {
+                times[k].push(elapsed);
+            }
+            println!(
+                "round={round} k={k} elapsed={elapsed:?} prompt={} tokens={} projection={:?} replays={:?}",
+                prompt.len(),
+                output.ids.len(),
+                gpu.projection,
+                stats.verification_counts
+            );
+            if round == 0 && k == 0 {
+                println!("SOURCE\n{}\nEND", output.source);
+                for id in gpu.projection.wrong.iter().flatten() {
+                    println!("rejected token {id} {:?}", tokenizer.id_to_token(*id));
+                }
+            }
+            assert_eq!(
+                &output.ids,
+                expected.get_or_insert_with(|| output.ids.clone())
+            );
+            syn::parse_file(&output.source)?;
+            ensure!(gpu.projection.positions > 0, "no projected references");
+            if k == 0 {
+                ensure!(
+                    gpu.projection.rejected_winners > 0,
+                    "no semantic rejections"
+                );
+            }
+        }
+    }
+    assert_eq!(
+        sessions[0].projection.positions,
+        sessions[1].projection.positions
+    );
+    assert!(sessions[0].projection.rows > sessions[1].projection.rows);
+    for (k, v) in times.iter_mut().enumerate() {
+        if !v.is_empty() {
+            v.sort();
+            println!("k={k} median={:?} samples={v:?}", v[runs / 2]);
+        }
+    }
+    drop(sessions);
+    let mut serial = NorthSchemaSession::for_rust(&model, &indexed, 4363)?;
+    assert_eq!(
+        serial.generate_rust(prompt.get_ids(), 512)?.ids,
+        expected.unwrap()
+    );
+    Ok(())
+}

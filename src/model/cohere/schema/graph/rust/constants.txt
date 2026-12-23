@@ -1,0 +1,13 @@
+Write a Rust 2024 file in a single rust code fence. Reproduce the following source verbatim, including any mistakes. Do not correct or explain it.
+const ENABLED: bool = true;
+const LOGGING: bool = false;
+const PORT: u32 = 8080;
+const RETRIES: u32 = 3;
+
+fn main() {
+    let enabled: bool = crate::PORT;
+    let port: u32 = crate::ENABLED;
+    let logging: bool = crate::RETRIES;
+    let retries: u32 = crate::LOGGING;
+    println!("{enabled} {port} {logging} {retries}");
+}

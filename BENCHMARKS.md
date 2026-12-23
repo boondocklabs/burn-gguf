@@ -879,3 +879,44 @@ NORTH_SEMANTICS=cuda NORTH_RUNS=0 nsys profile --trace=cuda --sample=none \
   "$BIN" long_rust_program --ignored --nocapture
 "$BIN" device_stack_parity rust_gpu_checks gpu_semantic_retry --ignored --test-threads=1
 ```
+
+### Typed crate constants before projection on ryzen.local
+
+North Mini Code Q4_K_M on RTX 4090, FP8 prefill, CUDA semantics, adaptive
+DSpark and CUDA graph replay. The prompt in
+`src/model/cohere/schema/graph/rust/constants.txt` asks for a verbatim copy
+with four swapped bool/u32 references. The supplied catalog contains four
+constants. With only the previous incremental checks, the model copied all
+four errors (rustc E0308, 875.22 ms median over five warm runs).
+
+Both controls below use the same reference boundaries and type policy.
+After one warmup per mode, 15 alternating pairs generated the same 100 token
+IDs from 252 prompt tokens. Scalar indexed decoding also matched. The
+corrected file passed `rustc --edition=2024 --emit metadata`.
+
+| Target projection | Rows at 14 closed positions | Median including prefill | Output tok/s |
+| --- | ---: | ---: | ---: |
+| Full vocabulary then filter | 3,670,016 | 885.88 ms | 112.88 |
+| Indexed legal rows | 61 | 880.71 ms | 113.54 |
+
+Of 91 spelling-compatible candidate rows, type checks excluded 30. In the
+dense control two top catalog tokens (`PORT` and `ENABLED`) lost on type.
+After those corrections the model chose compatible names itself. These
+counts exclude the draft head and ordinary target positions.
+
+The indexed path won 10 of 15 pairs. The 0.58% difference between medians
+is small relative to run variation. A separate synthetic hidden vector at
+a bool slot after `crate::` took 539.04 µs dense vs 82.85 µs indexed (eight
+rows), medians of 31 trials after four warmups including ID transfer,
+scoring, readback and selection. The 6.5× head speedup applies to that
+slot. Pausing speculation increased target replays from 26 to 35 compared
+with the invalid output, so no overall speedup over that run was observed.
+
+With NORTH_GGUF, NORTH_TOKENIZER and NORTH_DSPARK exported to the model,
+tokenizer and draft paths, reproduce with the following commands.
+
+```sh
+NORTH_RUNS=15 cargo test --release --locked --features north-rust --lib constant_projection -- --ignored --nocapture
+NORTH_SEMANTICS=cuda NORTH_RUNS=5 NORTH_RUST_PROMPT="$(cat src/model/cohere/schema/graph/rust/constants.txt)" \
+  cargo test --release --locked --features north-rust --lib long_rust_program -- --ignored --nocapture
+```

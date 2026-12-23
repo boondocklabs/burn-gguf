@@ -1,0 +1,334 @@
+//! Closed, typed constant references embedded in otherwise open Rust.
+use super::*;
+use crate::model::cohere::schema::semantic::{Lookup, Symbol, SymbolProvider, Type as Ty};
+use std::collections::BTreeMap;
+
+#[derive(Default, Debug, Clone, Copy)]
+pub struct ProjectionStats {
+    /// Decode positions using a closed constant reference.
+    pub positions: usize,
+    /// Actual vocabulary rows scored at these positions.
+    pub rows: usize,
+    /// Rows legal for the spelling but excluded by type.
+    pub excluded: usize,
+    /// Measurable only in the full-projection control.
+    pub rejected_winners: usize,
+    #[cfg(test)]
+    pub(super) wrong: [Option<u32>; 8],
+}
+
+pub(super) struct References {
+    // Suffix after the module name, including any consumed colons.
+    table: HashMap<Vec<u8>, HashMap<String, Choices>>,
+    max: usize,
+}
+
+pub(in crate::model::cohere) struct Choices {
+    all: Vec<u32>,
+    legal: Vec<u32>,
+    full: bool,
+}
+
+impl RustGrammar {
+    /// Applies only at model token boundaries after the `crate` keyword
+    /// or within the path. Unsupported types keep open Rust decoding.
+    /// Restrict explicit `let name: Primitive = crate::NAME;` initializers
+    /// to a single constant from a complete "crate" namespace. This is a
+    /// closed expression policy, excluding operators, calls and nested paths.
+    /// The surrounding source remains open. Rebuild if the snapshot changes.
+    pub fn with_crate_constants(mut self, provider: &dyn SymbolProvider) -> Result<Self> {
+        let names = provider
+            .names("crate")
+            .context("expected exhaustive crate constants")?;
+        ensure!(!names.is_empty(), "empty constant catalog");
+        let vocab: HashMap<&[u8], u32> = self
+            .bytes
+            .iter()
+            .map(|(&id, p)| (p.as_slice(), id))
+            .collect();
+        let mut prefixes: HashMap<Vec<u8>, BTreeMap<u32, HashSet<Ty>>> = HashMap::new();
+        let mut types = HashSet::new();
+        let mut max = 0;
+        for name in names {
+            ensure!(
+                semantics::ident(&name),
+                "expected simple ASCII constant name"
+            );
+            let ty = match provider.lookup(&Symbol::new("crate", &name)) {
+                Lookup::Found(t) => t,
+                Lookup::Unknown => Ty::Unknown,
+                Lookup::Missing => bail!("inconsistent constant snapshot"),
+            };
+            types.insert(ty.clone());
+            let path = format!("::{name};");
+            let path = path.as_bytes();
+            max = max.max(path.len());
+            // Byte fallback makes each surviving prefix completable. Include
+            // merged tokens ending with a semicolon and common line endings.
+            for i in 0..path.len() {
+                ensure!(vocab.contains_key(&path[i..i + 1]), "missing byte fallback");
+                let next = prefixes.entry(path[..i].to_vec()).or_default();
+                for j in i + 1..=path.len() {
+                    if let Some(&id) = vocab.get(&path[i..j]) {
+                        next.entry(id).or_default().insert(ty.clone());
+                    }
+                }
+                for ending in ["\n", "\n\n", " ", "\r\n"] {
+                    let mut suffix = path[i..].to_vec();
+                    suffix.extend_from_slice(ending.as_bytes());
+                    if let Some(&id) = vocab.get(suffix.as_slice()) {
+                        next.entry(id).or_default().insert(ty.clone());
+                    }
+                }
+            }
+        }
+        // Unknown declarations remain eligible under every primitive
+        // expectation, even if the catalog has no known match of that type.
+        if types.contains(&Ty::Unknown) {
+            for name in semantics::PRIMITIVES {
+                types.insert(Ty::Named((*name).into()));
+            }
+        }
+        let mut table = HashMap::new();
+        for (prefix, edges) in prefixes {
+            let mut by_type = HashMap::new();
+            for target in &types {
+                let Ty::Named(name) = target else { continue };
+                if semantics::primitive(name) == Ty::Unknown {
+                    continue;
+                }
+                let legal: Vec<_> = edges
+                    .iter()
+                    .filter_map(|(&id, ts)| {
+                        (ts.contains(target) || ts.contains(&Ty::Unknown)).then_some(id)
+                    })
+                    .collect();
+                if !legal.is_empty() {
+                    by_type.insert(
+                        name.clone(),
+                        Choices {
+                            legal,
+                            all: edges.keys().copied().collect(),
+                            full: false,
+                        },
+                    );
+                }
+            }
+            table.insert(prefix, by_type);
+        }
+        self.references = Some(References { table, max });
+        Ok(self)
+    }
+
+    pub(in crate::model::cohere) fn has_references(&self) -> bool {
+        self.references.is_some()
+    }
+
+    pub(in crate::model::cohere) fn choices(&self, bytes: &[u8]) -> Option<&Choices> {
+        let refs = self.references.as_ref()?;
+        let tail = &bytes[bytes.len().saturating_sub(refs.max + 5)..];
+        let pos = tail
+            .windows(5)
+            .enumerate()
+            .rev()
+            .find(|(i, p)| {
+                *p == b"crate"
+                    && (*i == 0 || !(tail[i - 1].is_ascii_alphanumeric() || tail[i - 1] == b'_'))
+            })?
+            .0;
+        let suffix = &tail[pos + 5..];
+        let candidates = refs.table.get(suffix)?;
+        // Use the real lexer so comments, quoted strings and macro token
+        // trees containing source text cannot activate a projection.
+        let text = std::str::from_utf8(&bytes[..bytes.len() - suffix.len()]).ok()?;
+        let lex = LexedStr::new(EDITION, text);
+        let mut words = vec![];
+        let mut groups = 0usize;
+        let mut macros = vec![];
+        for i in 0..lex.len() {
+            if lex.kind(i).is_trivia() {
+                continue;
+            }
+            match lex.kind(i) {
+                L_PAREN | L_BRACK => groups += 1,
+                R_PAREN | R_BRACK => groups = groups.saturating_sub(1),
+                L_CURLY => {
+                    macros.push(
+                        words.last() == Some(&"!") || words.starts_with(&["macro_rules", "!"]),
+                    );
+                    words.clear();
+                    continue;
+                }
+                R_CURLY => {
+                    macros.pop();
+                    words.clear();
+                    continue;
+                }
+                SEMICOLON => {
+                    words.clear();
+                    continue;
+                }
+                _ => (),
+            }
+            words.push(lex.text(i));
+        }
+        if groups != 0 || macros.is_empty() || macros.contains(&true) {
+            return None;
+        }
+        match words.as_slice() {
+            ["let", _, ":", ty, "=", "crate"] | ["let", "mut", _, ":", ty, "=", "crate"] => {
+                candidates.get(*ty)
+            }
+            _ => None,
+        }
+    }
+
+    // Stop an adaptive packet at the anchor that enters a closed slot.
+    // The next logit row must be projected from its typed candidate set.
+    pub(in crate::model::cohere) fn before_reference(&self, bytes: &[u8], draft: &[u32]) -> usize {
+        if self.references.is_none() {
+            return draft.len();
+        }
+        let mut prefix = bytes.to_vec();
+        for (i, id) in draft.iter().enumerate() {
+            let Some(piece) = self.bytes.get(id) else {
+                break;
+            };
+            prefix.extend_from_slice(piece);
+            if self.choices(&prefix).is_some() {
+                return i;
+            }
+        }
+        draft.len()
+    }
+
+    #[cfg(test)]
+    pub(super) fn full_reference(&mut self) {
+        for by_type in self.references.as_mut().unwrap().table.values_mut() {
+            for row in by_type.values_mut() {
+                row.full = true;
+            }
+        }
+    }
+}
+
+impl Choices {
+    pub(in crate::model::cohere) fn project(
+        &self,
+        model: &NorthMiniCode,
+        hidden: Tensor<2>,
+        stats: &mut ProjectionStats,
+    ) -> Result<u32> {
+        let head = model
+            .lm_head
+            .weight
+            .as_ref()
+            .context("expected loaded output head")?;
+        let ids = if self.full { &self.all } else { &self.legal };
+        ensure!(
+            (ids[ids.len() - 1] as usize) < model.vocab,
+            "token outside vocabulary"
+        );
+        let rows = tokens(ids, &hidden.device())?;
+        let scores = if self.full {
+            head.matmul(hidden, 0).select(1, rows.flatten(0, 1))
+        } else {
+            head.vocabulary_rows(hidden, rows)
+        };
+        let scores = (scores * model.logit_scale)
+            .try_to_data()?
+            .try_to_vec::<f32>()?;
+        let mut best = None;
+        let mut raw = None;
+        for (&id, score) in ids.iter().zip(scores) {
+            ensure!(score.is_finite(), "invalid reference logit");
+            if raw.is_none_or(|(_, s)| score > s) {
+                raw = Some((id, score));
+            }
+            if (!self.full || self.legal.binary_search(&id).is_ok())
+                && best.is_none_or(|(_, s)| score > s)
+            {
+                best = Some((id, score));
+            }
+        }
+        let winner = best.context("no legal reference")?.0;
+        stats.positions += 1;
+        stats.rows += if self.full { model.vocab } else { ids.len() };
+        stats.excluded += self.all.len() - self.legal.len();
+        let raw = raw.unwrap().0;
+        if raw != winner {
+            #[cfg(test)]
+            if let Some(entry) = stats.wrong.get_mut(stats.rejected_winners) {
+                *entry = Some(raw);
+            }
+            stats.rejected_winners += 1;
+        }
+        Ok(winner)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::cohere::schema::semantic::Catalog;
+
+    fn grammar() -> RustGrammar {
+        let mut bytes: HashMap<u32, Vec<u8>> = (0..128).map(|i| (i, vec![i as u8])).collect();
+        bytes.insert(128, b"FOO;\n".to_vec());
+        bytes.insert(129, b"FOOBAR".to_vec());
+        bytes.insert(130, b"crate".to_vec());
+        RustGrammar {
+            references: None,
+            mode: RustSemantics::Cpu,
+            provider: None,
+            bytes,
+            stops: HashSet::new(),
+        }
+    }
+
+    #[test]
+    fn typed_paths_keep_shared_prefixes() -> Result<()> {
+        let mut api = Catalog::closed();
+        api.insert(Symbol::new("crate", "FOO"), Ty::Named("bool".into()));
+        api.insert(Symbol::new("crate", "FOOBAR"), Ty::Named("u32".into()));
+        let g = grammar().with_crate_constants(&api)?;
+        let r = g.choices(b"fn f(){let b: bool = crate::").unwrap();
+        assert_eq!(r.legal, [b'F' as u32, 128]);
+        assert!(r.all.contains(&129));
+        assert_eq!(
+            g.choices(b"fn f(){let x:u32=crate::FOO").unwrap().legal,
+            [b'B' as u32]
+        );
+        assert!(
+            g.choices(b"fn f(){let b:bool=crate::FOO")
+                .unwrap()
+                .legal
+                .contains(&(b';' as u32))
+        );
+        assert_eq!(g.before_reference(b"fn f(){let b:bool=", &[32, 130, 58]), 1);
+        for text in [
+            "fn f(){let b:bool=crate::FOO;",
+            "fn f(){let x=crate",
+            "fn f(){let x:Other=crate",
+            "fn f(){// let x:bool=crate",
+            "fn f(){m!{let x:bool=crate",
+            "fn f(){let s=\"let x:bool=crate",
+        ] {
+            assert!(g.choices(text.as_bytes()).is_none(), "{text}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn completeness_and_unknown_types() -> Result<()> {
+        assert!(grammar().with_crate_constants(&Catalog::default()).is_err());
+        let mut api = Catalog::closed();
+        api.insert(Symbol::new("crate", "X"), Ty::Unknown);
+        let g = grammar().with_crate_constants(&api)?;
+        assert_eq!(
+            g.choices(b"fn f(){let x:bool=crate::").unwrap().legal,
+            [b'X' as u32]
+        );
+        Ok(())
+    }
+}
