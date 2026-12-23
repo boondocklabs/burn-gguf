@@ -9,6 +9,7 @@ mod encoder;
 mod encoder_kernels;
 mod features;
 mod layers;
+mod proposal;
 #[cfg(not(target_arch = "wasm32"))]
 mod rotary;
 #[cfg(all(target_arch = "wasm32", feature = "webgpu"))]

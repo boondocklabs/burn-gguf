@@ -189,7 +189,7 @@ pub struct Stream<M> {
     chunk_samples: usize,
     hidden: Vec<Tensor<2>>,
     ids: Vec<u32>,
-    proposal: Vec<u32>,
+    proposal: super::proposal::Proposal,
 }
 
 impl TranscribeNano {
@@ -228,7 +228,7 @@ impl<M: std::ops::Deref<Target = TranscribeNano>> Stream<M> {
             chunk_samples: chunk_ms * 16,
             hidden: vec![],
             ids: vec![],
-            proposal: vec![],
+            proposal: Default::default(),
         })
     }
 
@@ -280,7 +280,7 @@ impl<M: std::ops::Deref<Target = TranscribeNano>> Stream<M> {
             .context("missing CTC head")?
             .project(hidden.clone(), &mut self.previous)
             .await?;
-        self.proposal.extend_from_slice(&new);
+        self.proposal.extend(&new);
         self.ids.extend(new);
         self.hidden.push(hidden);
         Ok(Draft {
@@ -292,12 +292,12 @@ impl<M: std::ops::Deref<Target = TranscribeNano>> Stream<M> {
 
     /// Decoder candidates only. Do not commit them without verification.
     pub fn proposal_ids(&self) -> &[u32] {
-        &self.proposal
+        self.proposal.ids()
     }
 
     /// Last verified correction followed by any newly emitted CTC tokens.
     pub fn proposal_text(&self) -> Result<String> {
-        self.model.text(&self.proposal)
+        self.model.text(self.proposal.ids())
     }
 
     /// Decode the growing prefix with fresh upper blocks and decoder caches.
@@ -326,11 +326,11 @@ impl<M: std::ops::Deref<Target = TranscribeNano>> Stream<M> {
         )?;
         let result = self
             .model
-            .verify_prefix(encoded, &self.proposal, width, language, mode)
+            .verify_prefix(encoded, self.proposal.ids(), width, language, mode)
             .await?;
         // Recheck the previous correction against the next audio snapshot.
         // push() appends only the new CTC suffix. Nothing is irrevocably committed.
-        self.proposal.clone_from(&result.ids);
+        self.proposal.replace(&self.ids, &result.ids);
         Ok(result)
     }
 
@@ -359,7 +359,7 @@ impl<M: std::ops::Deref<Target = TranscribeNano>> Stream<M> {
             .encoder
             .apply(self.model.mel(pcm)?, |_, _| Ok(()))?;
         self.model
-            .verify_prefix(encoded, &self.proposal, width, language, mode)
+            .verify_prefix(encoded, self.proposal.ids(), width, language, mode)
             .await
     }
 }
