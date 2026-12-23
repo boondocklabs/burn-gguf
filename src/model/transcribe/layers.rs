@@ -107,6 +107,8 @@ impl Weights<'_> {
             }
         };
         Ok(Linear {
+            #[cfg(all(feature = "online", target_arch = "wasm32"))]
+            adapter: None,
             weight,
             bias: if bias {
                 Some(self.get(&format!("{name}.bias"), [output])?)
@@ -149,6 +151,7 @@ impl Weights<'_> {
     }
 }
 
+#[cfg_attr(all(feature = "online", target_arch = "wasm32"), derive(Clone))]
 enum Matrix {
     #[cfg(all(target_arch = "wasm32", feature = "webgpu"))]
     Words(super::words::Packed),
@@ -156,7 +159,10 @@ enum Matrix {
     #[cfg(not(target_arch = "wasm32"))]
     Packed(Box<PackedWeight>),
 }
+#[cfg_attr(all(feature = "online", target_arch = "wasm32"), derive(Clone))]
 pub(super) struct Linear {
+    #[cfg(all(feature = "online", target_arch = "wasm32"))]
+    adapter: Option<super::online::Rank>,
     weight: Matrix,
     bias: Option<Tensor<1>>,
 }
@@ -211,6 +217,12 @@ impl Linear {
         }
     }
     pub fn apply(&self, x: Tensor<2>) -> Tensor<2> {
+        #[cfg(all(feature = "online", target_arch = "wasm32"))]
+        let y = match &self.adapter {
+            Some(a) => self.project(x.clone()) + a.apply(x),
+            None => self.project(x),
+        };
+        #[cfg(not(all(feature = "online", target_arch = "wasm32")))]
         let y = self.project(x);
         match &self.bias {
             Some(b) => y + b.clone().unsqueeze::<2>(),
@@ -218,6 +230,7 @@ impl Linear {
         }
     }
 }
+#[cfg_attr(all(feature = "online", target_arch = "wasm32"), derive(Clone))]
 pub(super) struct Norm {
     weight: Tensor<1>,
     #[cfg(not(target_arch = "wasm32"))]
@@ -273,6 +286,7 @@ impl Norm {
         (x / scale * self.weight.clone().unsqueeze::<2>()).reshape(shape)
     }
 }
+#[cfg_attr(all(feature = "online", target_arch = "wasm32"), derive(Clone))]
 pub(super) struct Ffn {
     #[cfg(not(target_arch = "wasm32"))]
     fused: bool,
@@ -305,6 +319,7 @@ pub(super) enum Kind {
 }
 pub(super) type Tables = (Tensor<4>, Tensor<4>);
 pub(super) type Kv = (Tensor<3>, Tensor<3>);
+#[cfg_attr(all(feature = "online", target_arch = "wasm32"), derive(Clone))]
 pub(super) struct Attention {
     q: Linear,
     k: Linear,
@@ -357,7 +372,8 @@ impl Attention {
         #[cfg(all(target_arch = "wasm32", feature = "webgpu"))]
         // WebKit on A16 returned zero QK scores for [8, 32, 96] x [8, 96, 32]
         // with the generic matmul. Keep the optimized path on subgroup devices.
-        if let burn::backend::DispatchDevice::Cube(device) = q.device().as_dispatch()
+        if !q.is_autodiff()
+            && let burn::backend::DispatchDevice::Cube(device) = q.device().as_dispatch()
             && !device
                 .client()
                 .properties()
@@ -450,3 +466,7 @@ mod tests {
         );
     }
 }
+
+#[cfg(all(feature = "online", target_arch = "wasm32"))]
+#[path = "adapter_layers.rs"]
+mod adapter_layers;

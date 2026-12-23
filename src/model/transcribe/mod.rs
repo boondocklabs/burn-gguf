@@ -1,4 +1,10 @@
 //! Cohere Transcribe 2 Nano greedy speech recognition with packed GGUF or BF16 safetensors.
+#[cfg(all(feature = "online", target_arch = "wasm32"))]
+mod online;
+#[cfg(all(feature = "online", target_arch = "wasm32"))]
+pub use online::{Adapter, Update};
+#[cfg(any(test, all(feature = "online", target_arch = "wasm32")))]
+mod adapter_policy;
 mod alignment;
 mod draft;
 pub use draft::{Draft, DraftStream, SharedDraftStream};

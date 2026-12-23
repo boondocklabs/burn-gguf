@@ -101,8 +101,14 @@ impl Encoder {
         let mut hidden = projected.slice([n - rows..n, 0..768]);
         let tables = rope_tables(state.position, rows, 96, 10000., &hidden.device());
         let layers = self.draft_layers.as_ref().unwrap_or(&self.layers);
+        #[cfg(all(feature = "online", target_arch = "wasm32"))]
+        let layers = state.adapter.as_ref().map_or(layers, |a| &a.blocks);
         let mut normalized = layers[0].first.0.apply(hidden.clone());
         for (i, h) in state.layers.iter_mut().enumerate() {
+            #[cfg(all(feature = "online", target_arch = "wasm32"))]
+            if state.adapter.is_some() && state.position + rows <= super::adapter_policy::MAX_ROWS {
+                state.tape[i].push(hidden.clone());
+            }
             let next = layers.get(i + 1).map_or(&self.norm, |l| &l.first.0);
             (hidden, normalized) =
                 layers[i].apply(hidden, normalized, &tables, false, next, Some(h));
@@ -169,6 +175,10 @@ impl Encoder {
 }
 
 pub(super) struct Stream {
+    #[cfg(all(feature = "online", target_arch = "wasm32"))]
+    pub(super) adapter: Option<super::Adapter>,
+    #[cfg(all(feature = "online", target_arch = "wasm32"))]
+    pub(super) tape: Vec<Vec<Tensor<2>>>,
     prior: Option<Tensor<2>>,
     position: usize,
     layers: Vec<History>,
@@ -176,6 +186,10 @@ pub(super) struct Stream {
 impl Stream {
     pub(super) fn new(depth: usize, rows: usize) -> Self {
         Self {
+            #[cfg(all(feature = "online", target_arch = "wasm32"))]
+            adapter: None,
+            #[cfg(all(feature = "online", target_arch = "wasm32"))]
+            tape: vec![],
             prior: None,
             position: 0,
             layers: (0..depth)
@@ -183,6 +197,8 @@ impl Stream {
                     rows,
                     kv: None,
                     conv: None,
+                    #[cfg(all(feature = "online", target_arch = "wasm32"))]
+                    mask: None,
                 })
                 .collect(),
         }
@@ -193,9 +209,12 @@ struct History {
     rows: usize,
     kv: Option<Kv>,
     conv: Option<Tensor<2>>,
+    #[cfg(all(feature = "online", target_arch = "wasm32"))]
+    mask: Option<Tensor<3>>,
 }
 
-struct Block {
+#[cfg_attr(all(feature = "online", target_arch = "wasm32"), derive(Clone))]
+pub(super) struct Block {
     first: (Norm, Ffn),
     second: (Norm, Ffn),
     att_norm: Norm,
@@ -257,9 +276,14 @@ impl Block {
             let keep = |x: &Tensor<3>| x.clone().slice([0..8, n.saturating_sub(h.rows)..n, 0..96]);
             h.kv = Some((keep(&kv.0), keep(&kv.1)));
         }
-        let (x, y) = self
-            .conv_norm
-            .add_normalize(x, self.attention.apply(y, &kv, Some(tables)));
+        #[cfg(not(all(feature = "online", target_arch = "wasm32")))]
+        let mask = None;
+        #[cfg(all(feature = "online", target_arch = "wasm32"))]
+        let mask = history.as_ref().and_then(|h| h.mask.as_ref());
+        let (x, y) = self.conv_norm.add_normalize(
+            x,
+            self.attention.apply_with_mask(y, &kv, Some(tables), mask),
+        );
         let rows = x.dims()[0];
         let mut y = self.input.apply(y);
         if let Some(h) = history {
@@ -305,3 +329,7 @@ impl Block {
         activation::silu(y)
     }
 }
+
+#[cfg(all(feature = "online", target_arch = "wasm32"))]
+#[path = "adapter_encoder.rs"]
+mod adapter_encoder;

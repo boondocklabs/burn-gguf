@@ -12,6 +12,7 @@ use burn_cubecl::{CubeBackend, kernel::into_contiguous, tensor::CubeTensor};
 use cubecl::prelude::*;
 use gguf_rs::GGMLType;
 
+#[cfg_attr(all(feature = "online", target_arch = "wasm32"), derive(Clone))]
 pub(super) struct Packed {
     words: BurnTensor<1, Int>,
     rows: usize,
@@ -60,6 +61,15 @@ impl Packed {
         }))
     }
 
+    #[cfg(all(feature = "online", target_arch = "wasm32"))]
+    pub fn unpack(&self) -> BurnTensor<2> {
+        BurnTensor::from_dispatch(Dispatch::nano_unpack(
+            self.words.clone().into_dispatch(),
+            self.rows,
+            self.cols,
+            self.q4,
+        ))
+    }
     pub fn project(&self, x: BurnTensor<2>) -> BurnTensor<2> {
         assert_eq!(x.dims()[1], self.cols);
         BurnTensor::from_dispatch(Dispatch::nano_packed(
@@ -94,6 +104,8 @@ impl Packed {
 
 #[backend_extension(Cube)]
 trait WordBackend: burn::backend::Backend {
+    fn nano_unpack(words: IntTensor<Self>, rows: usize, cols: usize, q4: bool)
+    -> FloatTensor<Self>;
     fn nano_attention_product(
         a: FloatTensor<Self>,
         b: FloatTensor<Self>,
@@ -127,6 +139,21 @@ fn output(words: &CubeTensor, rows: usize, cols: usize) -> CubeTensor {
 }
 
 impl WordBackend for CubeBackend {
+    fn nano_unpack(words: CubeTensor, rows: usize, cols: usize, q4: bool) -> CubeTensor {
+        let out = output(&words, rows, cols);
+        // SAFETY: packed load validated the GGUF shape and byte range.
+        unsafe {
+            unpack::launch_unchecked(
+                &out.client,
+                CubeCount::new_1d((rows * cols).div_ceil(128) as u32),
+                CubeDim::new_1d(128),
+                words.into_tensor_arg(),
+                out.clone().into_tensor_arg(),
+                q4,
+            );
+        }
+        out
+    }
     fn nano_attention_product(a: CubeTensor, b: CubeTensor, transpose: bool) -> CubeTensor {
         let a = into_contiguous(a);
         let b = into_contiguous(b);
@@ -384,5 +411,13 @@ fn product(
             sum += a[row * inner + j] * b[base + k];
         }
         out[i] = sum;
+    }
+}
+
+#[cube(launch_unchecked)]
+fn unpack(words: &Tensor<u32>, out: &mut Tensor<f32>, #[comptime] q4: bool) {
+    let i = ABSOLUTE_POS as usize;
+    if i < out.len() {
+        out[i] = weight(words, i, q4);
     }
 }

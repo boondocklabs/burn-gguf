@@ -68,7 +68,7 @@ pub(super) struct Head {
 }
 
 // Match the training checkpoint's symmetric rowwise quantization.
-fn round_int8(x: Tensor<2>) -> Tensor<2> {
+pub(super) fn round_int8(x: Tensor<2>) -> Tensor<2> {
     let scale = x.clone().abs().max_dim(1).clamp_min(1e-9) / 127.;
     (x / scale.clone()).round().clamp(-127., 127.) * scale
 }
@@ -119,10 +119,23 @@ impl Head {
         }))
     }
 
-    async fn project(&self, hidden: Tensor<2>, previous: &mut i32) -> Result<Vec<u32>> {
+    async fn project(
+        &self,
+        hidden: Tensor<2>,
+        previous: &mut i32,
+        #[cfg(all(feature = "online", target_arch = "wasm32"))] adapter: Option<&super::Adapter>,
+    ) -> Result<Vec<u32>> {
         let x = (hidden - self.mean.clone()) / self.std.clone();
         let x = if self.config.int8 { round_int8(x) } else { x };
+        #[cfg(all(feature = "online", target_arch = "wasm32"))]
+        let delta = adapter.map(|a| a.head.apply(x.clone()));
         let logits = x.matmul(self.weight.clone()) + self.bias.clone();
+        #[cfg(all(feature = "online", target_arch = "wasm32"))]
+        let logits = if let Some(d) = delta {
+            logits + d
+        } else {
+            logits
+        };
         let frames = logits
             .argmax(1)
             .into_data_async()
@@ -278,7 +291,12 @@ impl<M: std::ops::Deref<Target = TranscribeNano>> Stream<M> {
             .draft
             .as_ref()
             .context("missing CTC head")?
-            .project(hidden.clone(), &mut self.previous)
+            .project(
+                hidden.clone(),
+                &mut self.previous,
+                #[cfg(all(feature = "online", target_arch = "wasm32"))]
+                self.encoder.adapter.as_ref(),
+            )
             .await?;
         self.proposal.extend(&new);
         self.ids.extend(new);
@@ -459,3 +477,7 @@ mod tests {
         Ok(())
     }
 }
+
+#[cfg(all(feature = "online", target_arch = "wasm32"))]
+#[path = "adapter_stream.rs"]
+mod adapter_stream;

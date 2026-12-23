@@ -8,6 +8,7 @@ license = "Apache-2.0"
 readme = "README.md"
 
 [features]
+online = ["webgpu", "burn/autodiff"]
 webgpu = ["burn/webgpu", "burn/extension", "burn-cubecl/webgpu", "cubecl/webgpu"]
 default = ["cuda"]
 cpu = ["burn/flex", "dep:burn-dispatch"]
