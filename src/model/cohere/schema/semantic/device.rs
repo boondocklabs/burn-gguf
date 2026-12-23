@@ -322,7 +322,7 @@ impl Encoder {
                 Require(bound) => {
                     let mut map = vec![0];
                     for (t, i) in &self.types {
-                        if !bound.permits(t) {
+                        if !bound(t) {
                             map.push(*i);
                         }
                     }
@@ -330,12 +330,11 @@ impl Encoder {
                     maps.push((tape.len() + 1, map));
                     [13, 0, 0]
                 }
-                Compare => {
+                Compare(predicate) => {
                     let mut map = vec![0];
                     for (rhs, j) in &self.types {
-                        let bound = TraitBound::PartialEq(rhs.clone());
                         for (lhs, i) in &self.types {
-                            if !bound.permits(lhs) {
+                            if !predicate(lhs, rhs) {
                                 map.extend([*i, *j]);
                             }
                         }
@@ -367,11 +366,13 @@ impl Encoder {
                 }
             }
         }
-        if let (Some(a), Some(b)) = (
-            self.types.get(&Type::Named("&str".into())),
-            self.types.get(&Type::Named("&String".into())),
-        ) {
-            code.extend([*a, *b]);
+        for &(expected, actual) in provider.coercions() {
+            if let (Some(a), Some(b)) = (
+                self.types.get(&Type::Named(expected.into())),
+                self.types.get(&Type::Named(actual.into())),
+            ) {
+                code.extend([*a, *b]);
+            }
         }
         let pairs = code[0] as usize;
         code[pairs] = ((code.len() - code[0] as usize - 1) / 2) as i32;

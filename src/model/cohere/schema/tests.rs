@@ -182,9 +182,7 @@ fn projection_benchmark() -> Result<()> {
     let json = tokenizer.decode(&ids, false).map_err(anyhow::Error::msg)?;
     println!("full_model={full_model} greedy parity: {json}");
     assert!(regex::Regex::new(&format!(r"\A{}\z", pattern(Decision::SHAPE)?))?.is_match(&json));
-    if full_model {
-        rust_source::generate_rust(&model, &loader, &tokenizer, &device)?;
-    }
+
     Ok(())
 }
 
@@ -243,8 +241,6 @@ fn compare_generation(
     }
     Ok(ids)
 }
-
-mod rust_source;
 
 #[cfg(feature = "cuda")]
 fn compare_graphs(

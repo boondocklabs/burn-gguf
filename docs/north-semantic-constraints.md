@@ -39,15 +39,14 @@ states and 1,000,000 edge trials. A build exceeding either bound returns an
 error. These bounds do not cap total bytes or provider cost.
 
 The [CUDA interpreter](../src/model/cohere/schema/semantic/device.rs)
-also executes individual transactions on live stacks. The
-[incremental Rust adapter](../src/model/cohere/schema/graph/rust/semantics.rs)
-feeds the same instructions to either the CPU or CUDA interpreter for
-selected Rust constructs. See [usage and limits](../INTEGRATION.md#incremental-rust-semantics).
+also executes individual transactions on live stacks. Adapters supply unary and binary
+predicates, named type conversions and symbol lookups. They can feed the
+same instructions to `HostStack` or `DeviceStack`.
 
 ## Design and extensions
 
 The remainder describes the design, including future work on
-grammar frontends, richer typing and broader Rust coverage. The API
+grammar frontends, richer typing and broader grammar coverage. The API
 sketches and instruction names below are illustrative.
 
 ## The central invariant
@@ -183,7 +182,7 @@ a delimiter or `y`. A piece like `x);` must execute all following actions too.
 An open language may have macros, imports or later declarations. Track
 completeness per lookup domain, never infer it from the prompt. Hints may
 guide search, but only exhaustive candidate sets can replace full projection.
-The stack does not make the current finite DAG recursive. Open Rust can
+The stack does not make the current finite DAG recursive. An incremental parser can
 supply a parser continuation as its syntax position, generating successors
 lazily through the same transition API. Keep the packed acyclic backend for
 finite schemas. A recursive grammar would need a separate return stack and
@@ -206,28 +205,6 @@ for draft prefixes and promote only matching states. A mismatch resumes
 from the last committed parent with the target correction. The verifier
 and width scheduler must not own language semantics.
 
-## Rust adapter
-
-1. Keep the existing ByteLevel decoder and rust-analyzer parser in
-   `src/model/cohere/schema/graph/rust.rs`. Build a syntax-event visitor over
-   the parser output. Initially recompute facts at stable boundaries as a
-   correctness reference. Introduce incremental checkpoints only after parity.
-2. Record modules, functions, parameters, blocks, structs and named fields.
-   Handle patterns, closure arguments and match arms as separate scope cases.
-   Bind a local after its initializer. In `let n = n + 1;`, the right-hand
-   `n` resolves to the previous binding. Distinguish value, type, macro and
-   lifetime names. A brace in a literal or macro is not a lexical scope.
-3. Seed explicit annotations and signatures. Propagate expected types through
-   completed call arguments, record initializers and explicit returns. Begin
-   with hints for mismatches. A partial expression may still add a conversion,
-   operator or method call. Check arity only after a direct, fully resolved
-   nonvariadic call closes.
-4. Treat later item declarations, glob imports, macros, traits, autoderef,
-   unsuffixed literals, coercions, generics and unresolved dependencies as
-   sources of uncertainty. Never ban a bare name just because it is absent
-   from a local table. Defer ownership, lifetimes and trait solving to compiler
-   validation. Track unresolved uses for rechecking at item or file completion.
-
 ## Delivery and validation
 
 | Milestone | Deliverable | Exit check |
@@ -236,7 +213,7 @@ and width scheduler must not own language semantics.
 | 2 | Serial North integration and dynamic candidate projection | Exact agreement with full masked logits, including ties, forced spans, truncation and reused sessions. Existing zero-program fixtures retain their IDs |
 | 3 | Tagged grammar events, typed calls and member access | Alternate token splits produce equivalent environments. Test a small typed expression language and a record schema with cross-field references |
 | 4 | Profile and lower frequent checks to CubeCL | CPU and CUDA agree after every edge, including invalid paths and capacity limits. Measure host sync, candidate counts, projected rows, memory and latency |
-| 5 | Open Rust adapter and optional speculation | Replay valid compiler-checked fixtures with no false exclusions. Compare speculative IDs against serial semantic decoding across widths and rejected suffixes |
+| 5 | Open language adapter and optional speculation | Replay valid compiler-checked fixtures with no false exclusions. Compare speculative IDs against serial semantic decoding across widths and rejected suffixes |
 
 On `ryzen.local`, compare unannotated replay, full projection with reference
 masking, CPU filtering plus indexed projection and GPU filtering. Use the

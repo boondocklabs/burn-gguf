@@ -189,8 +189,7 @@ pub struct DagSession<'a> {
     routes: Vec<Tensor<2, Int>>,
     verifier: Option<(BackendGraph<Dispatch>, kernel::Buffers)>,
     width: usize,
-    #[cfg(test)]
-    pub(in crate::model::cohere::schema) replays: usize,
+    replays: usize,
     graph: BackendGraph<Dispatch>,
     buffers: kernel::Buffers,
     forced: BackendGraph<Dispatch>,
@@ -205,7 +204,8 @@ impl<'a> DagSession<'a> {
         Self::build(model, dag, capacity, false)
     }
 
-    pub(in crate::model::cohere::schema) fn build(
+    /// Use split transformer and projection replay for profiling when requested.
+    pub fn build(
         model: &'a NorthMiniCode,
         dag: &'a SyntaxDag,
         capacity: usize,
@@ -330,7 +330,6 @@ impl<'a> DagSession<'a> {
             routes,
             verifier,
             width,
-            #[cfg(test)]
             replays: 0,
             graph,
             buffers,
@@ -342,6 +341,10 @@ impl<'a> DagSession<'a> {
         })
     }
 
+    /// Number of speculative verifier replays during the last request.
+    pub fn replays(&self) -> usize {
+        self.replays
+    }
     /// Bound both prompt and deterministic continuation batches.
     pub fn with_prefill_chunk(mut self, chunk: usize) -> Self {
         self.base = self.base.with_prefill_chunk(chunk);
@@ -355,7 +358,8 @@ impl<'a> DagSession<'a> {
         self.decode(prompt, limit, true, 4)
     }
 
-    pub(in crate::model::cohere::schema) fn decode(
+    /// Decode with explicit forced-token skipping and prefill threshold.
+    pub fn decode(
         &mut self,
         prompt: &[u32],
         limit: usize,
@@ -375,10 +379,7 @@ impl<'a> DagSession<'a> {
         ensure!(steps > 0, "incomplete DAG");
         (self.buffers.0, base.position) =
             refresh_inputs(self.buffers.0.clone(), base.position.clone(), 0, 0);
-        #[cfg(test)]
-        {
-            self.replays = 0;
-        }
+        self.replays = 0;
         let mut node = 0;
         let mut done = 0;
         loop {
@@ -399,7 +400,6 @@ impl<'a> DagSession<'a> {
                 count.min(steps - done)
             };
             let launches = if forced || speculative { 1 } else { count };
-            #[cfg(test)]
             if speculative {
                 self.replays += 1;
             }

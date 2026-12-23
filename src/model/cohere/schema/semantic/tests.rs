@@ -161,143 +161,6 @@ fn invalid_programs() {
     assert!(b.choice([(vec![1, 2], vec![]), (vec![1], vec![])]).is_err());
 }
 
-#[cfg(feature = "cuda")]
-#[test]
-#[ignore = "requires North GGUF, tokenizer and CUDA"]
-fn semantic_benchmark() -> Result<()> {
-    use crate::{
-        GgufLoader,
-        model::cohere::{
-            NorthConfig, NorthMiniCode, NorthTensorCores,
-            schema::{DagSession, NorthSchemaSession},
-        },
-        sampling::{Options, Sampler},
-    };
-    use std::time::Instant;
-    let device = Device::cuda(0);
-    let loader = GgufLoader::open(&std::env::var("NORTH_GGUF")?)?;
-    let tokenizer = tokenizers::Tokenizer::from_file(std::env::var("NORTH_TOKENIZER")?)
-        .map_err(anyhow::Error::msg)?;
-    let encode = |s: &str| -> Result<Vec<u32>> {
-        Ok(tokenizer
-            .encode(s, false)
-            .map_err(anyhow::Error::msg)?
-            .get_ids()
-            .to_vec())
-    };
-    let prompt = encode(
-        "Write a Rust function using wrapping addition and a conditional. Return only source code.\n",
-    )?;
-    let mut external = Catalog::closed();
-    for key in ["a", "b"] {
-        external.insert(name(key), int());
-    }
-    for key in ["c", "d"] {
-        external.insert(name(key), boolean());
-    }
-    let mut b = Builder::default();
-    b.fragment(
-        &encode("fn combine(a: i32, b: i32, c: bool, d: bool) -> i32 {\n    let ")?,
-        [EnterScope],
-    )?;
-    b.choice(["x", "y"].map(|key| (encode(key).unwrap(), vec![Push(int()), Bind(name(key))])))?;
-    b.fragment(&encode(" = a;\n    if ")?, [Expect(boolean())])?;
-    let refs = || {
-        (b'a'..=b'z').map(|ch| {
-            let key = char::from(ch).to_string();
-            (encode(&key).unwrap(), vec![Resolve(name(&key)), Check])
-        })
-    };
-    b.choice(refs())?;
-    b.fragment(&encode(" {\n        ")?, [EndExpect, Expect(int())])?;
-    for arm in 0..2 {
-        b.choice(refs())?;
-        for _ in 0..5 {
-            b.fragment(&encode(".wrapping_add(")?, [])?;
-            b.choice(refs())?;
-            b.fragment(&encode(")")?, [])?;
-        }
-        if arm == 0 {
-            b.fragment(&encode("\n    } else {\n        ")?, [])?;
-        }
-    }
-    b.fragment(&encode("\n    }\n}\n")?, [EndExpect, LeaveScope])?;
-    let program = b.build()?;
-    let mut times = vec![];
-    for _ in 0..101 {
-        let start = Instant::now();
-        std::hint::black_box(program.bind(&external, Budget::default())?);
-        times.push(start.elapsed());
-    }
-    times.sort();
-    let bound = program.bind(&external, Budget::default())?;
-    let dag = bound.to_syntax_dag(&device)?;
-    let schema = bound.to_schema(&device)?;
-    println!(
-        "bind={:?} nodes={} states={} trials={} compact={} width={} tokens={} prompt={}",
-        times[50],
-        program.nodes.len(),
-        bound.states_examined,
-        bound.edges_examined,
-        bound.nodes.len(),
-        dag.max_choices(),
-        dag.max_tokens(),
-        prompt.len()
-    );
-    let mut cfg = NorthConfig::from_gguf(&loader)?;
-    cfg.execution.tensor_cores = NorthTensorCores::Fp8Prefill;
-    let mut model = NorthMiniCode::new(cfg, &device);
-    model.load_gguf(&loader, &device)?;
-    let mut dense = NorthSchemaSession::new(&model, &schema, 512)?;
-    dense.dense = true;
-    let mut indexed = NorthSchemaSession::new(&model, &schema, 512)?;
-    let mut replay = DagSession::new(&model, &dag, 512)?;
-    let mut sampler = Sampler::new(
-        Options {
-            temperature: 0.,
-            repeat_penalty: 1.,
-            ..Default::default()
-        },
-        &[],
-    )?;
-    let mut samples = [vec![], vec![], vec![]];
-    let mut reference = None;
-    for round in 0..=15 {
-        for i in 0..3 {
-            let k = (round + i) % 3;
-            sampler.reset();
-            let start = Instant::now();
-            let ids = match k {
-                0 => dense.generate(&prompt, &mut sampler, &mut rand::rng(), 256)?,
-                1 => indexed.generate(&prompt, &mut sampler, &mut rand::rng(), 256)?,
-                _ => replay.generate(&prompt, 256)?,
-            };
-            let elapsed = start.elapsed();
-            if round > 0 {
-                samples[k].push(elapsed);
-            }
-            assert_eq!(
-                &ids,
-                reference.get_or_insert_with(|| ids.clone()),
-                "mode {k}"
-            );
-        }
-    }
-    for (label, times) in ["full", "indexed", "dag"].iter().zip(&mut samples) {
-        times.sort();
-        println!(
-            "{label} median={:?} range={:?}..{:?}",
-            times[7], times[0], times[14]
-        );
-    }
-    let source = tokenizer
-        .decode(&reference.unwrap(), false)
-        .map_err(anyhow::Error::msg)?;
-    syn::parse_file(&source)?;
-    println!("SOURCE\n{source}END");
-    Ok(())
-}
-
 #[test]
 fn provider_order_and_exhaustiveness() -> Result<()> {
     let mut inner = Catalog::closed();
@@ -376,7 +239,7 @@ fn device_stack_parity() -> Result<()> {
         },
     );
     let mut gpu = DeviceStack::new(&device, 4)?;
-    let mut cpu = Env::default();
+    let mut cpu = HostStack::default();
     for (ops, ok) in [
         (vec![EnterScope, Resolve(name("x")), Bind(name("y"))], true),
         (vec![EnterScope, Push(boolean()), Bind(name("x"))], true),
@@ -419,28 +282,31 @@ fn device_stack_parity() -> Result<()> {
         ),
         (
             vec![
-                Push(Type::Named("String".into())),
-                Require(TraitBound::Copy),
-            ],
-            false,
-        ),
-        (
-            vec![Push(Type::Named("f64".into())), Require(TraitBound::Eq)],
-            false,
-        ),
-        (
-            vec![
-                Push(Type::Named("String".into())),
-                Push(Type::Named("&String".into())),
-                Compare,
+                Push(Type::Named("Owned".into())),
+                Require(|t| t != &Type::Named("Owned".into())),
             ],
             false,
         ),
         (
             vec![
-                Push(Type::Named("&String".into())),
-                Require(TraitBound::Copy),
-                Expect(Type::Named("&str".into())),
+                Push(Type::Named("Float".into())),
+                Require(|t| t != &Type::Named("Float".into())),
+            ],
+            false,
+        ),
+        (
+            vec![
+                Push(Type::Named("Owned".into())),
+                Push(Type::Named("View".into())),
+                Compare(|a, b| a == b),
+            ],
+            false,
+        ),
+        (
+            vec![
+                Push(Type::Named("View".into())),
+                Require(|t| t != &Type::Named("Owned".into())),
+                Expect(Type::Named("View".into())),
                 Check,
                 EndExpect,
             ],
@@ -450,7 +316,7 @@ fn device_stack_parity() -> Result<()> {
         (vec![LeaveScope], true),
     ] {
         let mut trial = cpu.clone();
-        assert_eq!(trial.apply_all(&ops, &api), ok);
+        assert_eq!(trial.apply(&ops, &api)?, ok);
         assert_eq!(gpu.apply(&ops, &api)?, ok, "{ops:?}");
         if ok {
             cpu = trial;
@@ -460,5 +326,38 @@ fn device_stack_parity() -> Result<()> {
     assert!(gpu.apply(&vec![EnterScope; 5], &api).is_err());
     assert!(gpu.balanced());
     assert!(gpu.apply(&[LeaveScope], &api).is_err());
+    Ok(())
+}
+
+#[test]
+fn adapter_predicates_and_directed_conversions() -> Result<()> {
+    struct Rules;
+    impl SymbolProvider for Rules {
+        fn lookup(&self, _: &Symbol) -> Lookup {
+            Lookup::Unknown
+        }
+        fn coercions(&self) -> &[(&str, &str)] {
+            &[("Length", "Distance")]
+        }
+    }
+    let mut cpu = HostStack::default();
+    let length = Type::Named("Length".into());
+    let distance = Type::Named("Distance".into());
+    let check = [
+        Push(distance.clone()),
+        Expect(length.clone()),
+        Check,
+        EndExpect,
+    ];
+    assert!(!cpu.apply(&check, &Catalog::default())?);
+    assert!(cpu.apply(&check, &Rules)?);
+    assert!(!cpu.apply(&[Push(length.clone()), Expect(distance), Check], &Rules)?);
+    assert!(cpu.apply(
+        &[Push(length), Require(|t| matches!(t, Type::Named(_)))],
+        &Rules
+    )?);
+    assert!(!cpu.apply(&[Push(boolean()), Compare(|a, b| a == b)], &Rules)?);
+    assert!(cpu.apply(&[Push(Type::Unknown), Compare(|_, _| false)], &Rules)?);
+    assert!(cpu.apply(&[Check], &Rules).is_err());
     Ok(())
 }

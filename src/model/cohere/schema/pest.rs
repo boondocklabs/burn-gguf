@@ -143,18 +143,12 @@ mod tests {
 
     #[test]
     fn pest_subset() -> Result<()> {
-        let pattern = lower(include_str!("tests/choose.pest"), "file")?;
+        let pattern = lower(r#"file = { "pick " ~ ("a" | "b") }"#, "file")?;
         let re = regex::Regex::new(&format!(r"\A{pattern}\z"))?;
-        assert!(
-            re.is_match("pub const fn choose(a: i32, b: i32) -> i32 { if a < b { a } else { b } }")
-        );
-        assert!(
-            !re.is_match(
-                "pub const fn choose(a: i32, b: i32) -> i32 { if a + b { a } else { b } }"
-            )
-        );
-        let multiline = lower(r#"file = { "fn f() {\n\t" ~ "x();\n}" }"#, "file")?;
-        assert!(regex::Regex::new(&multiline)?.is_match("fn f() {\n\tx();\n}"));
+        assert!(re.is_match("pick a"));
+        assert!(!re.is_match("pick c"));
+        let multiline = lower(r#"file = { "start\n\t" ~ "end\n" }"#, "file")?;
+        assert!(regex::Regex::new(&multiline)?.is_match("start\n\tend\n"));
         let digits = lower("file = { ('0'..'9'){2} }", "file")?;
         assert!(regex::Regex::new(&digits)?.is_match("42"));
         for bad in [

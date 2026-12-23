@@ -8,7 +8,7 @@ use std::collections::{HashMap, VecDeque};
 mod machine;
 pub(super) use machine::Env;
 use machine::Shape;
-pub use machine::{Catalog, Lookup, Op, Providers, Symbol, SymbolProvider, TraitBound, Type};
+pub use machine::{Catalog, Lookup, Op, Providers, Symbol, SymbolProvider, Type};
 
 #[derive(Clone, Debug)]
 pub struct Edge {
@@ -59,6 +59,9 @@ pub struct BoundDag {
 }
 
 impl SemanticDag {
+    pub fn node_count(&self) -> usize {
+        self.nodes.len()
+    }
     pub fn new(mut nodes: Vec<Vec<Edge>>) -> Result<Self> {
         let n = nodes.len();
         ensure!(n > 0 && !nodes[0].is_empty(), "missing root edges");
@@ -127,7 +130,7 @@ impl SemanticDag {
                 trials += 1;
                 let mut child = env.clone();
                 if !edge.program.iter().all(|op| {
-                    child.apply(op, &mut |key| {
+                    child.apply(op, provider.coercions(), &mut |key| {
                         symbols
                             .entry(key.clone())
                             .or_insert_with(|| provider.lookup(key))
@@ -347,10 +350,26 @@ mod device;
 #[cfg(feature = "cuda")]
 pub use device::DeviceStack;
 
-#[cfg(all(feature = "cuda", any(test, feature = "north-rust")))]
-impl Env {
-    pub(super) fn apply_all(&mut self, ops: &[Op], provider: &dyn SymbolProvider) -> bool {
-        ops.iter()
-            .all(|op| self.apply(op, &mut |key| provider.lookup(key)))
+/// Transactional CPU interpreter for incremental constraints.
+#[derive(Default, Clone)]
+pub struct HostStack {
+    shape: Shape,
+    env: Env,
+}
+impl HostStack {
+    pub fn apply(&mut self, ops: &[Op], provider: &dyn SymbolProvider) -> Result<bool> {
+        let mut trial = self.clone();
+        for op in ops {
+            trial.shape.apply(op)?;
+        }
+        if !ops.iter().all(|op| {
+            trial
+                .env
+                .apply(op, provider.coercions(), &mut |k| provider.lookup(k))
+        }) {
+            return Ok(false);
+        }
+        *self = trial;
+        Ok(true)
     }
 }

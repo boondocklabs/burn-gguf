@@ -2,11 +2,9 @@
 //! The draft checkpoint shares the target's embedding and tokenizer.
 mod decode;
 #[cfg(all(feature = "north-facet", feature = "cuda"))]
+pub use decode::ConstrainedSession;
+#[cfg(all(feature = "north-facet", feature = "cuda"))]
 pub(super) use decode::verification_target;
-#[cfg(all(feature = "north-rust", feature = "cuda"))]
-pub use decode::{
-    CheckedRust, RustAttempt, RustCompiler, RustDiagnostic, RustSession, RustTestGuide,
-};
 mod policy;
 use super::{NorthCache, NorthMiniCode, kernels};
 use crate::{GgufLoader, PackedWeight, model::decoder::tokens};

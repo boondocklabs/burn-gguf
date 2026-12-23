@@ -1,15 +1,14 @@
-//! Reusable CUDA draft and target graphs for parser-constrained Rust.
+//! Reusable CUDA draft and target graphs for constrained decoding.
 use super::*;
-mod retry;
-use crate::model::cohere::schema::{ProjectionStats, RustCursor, RustGrammar, RustOutput};
-pub use retry::{CheckedRust, RustAttempt, RustCompiler, RustDiagnostic, RustTestGuide};
-
-pub struct RustSession<'a, 'm> {
+use crate::model::cohere::schema::constraint::{
+    ConstrainedOutput, ConstraintCursor, ProjectionPlanner, ProjectionStats, TokenConstraint,
+};
+pub struct ConstrainedSession<'a, 'm, C: TokenConstraint> {
     reference_graphs: [Option<(BackendGraph<Dispatch>, Tensor<2>)>; 4],
     batch_references: bool,
     pub projection: ProjectionStats,
     inner: Session<'a, 'm>,
-    grammar: &'a RustGrammar,
+    grammar: &'a C,
     chunk: usize,
     screen: bool,
     shortened: usize,
@@ -17,7 +16,7 @@ pub struct RustSession<'a, 'm> {
     pub semantic_checks: usize,
 }
 
-// Rust sessions reserve the whole target cache up front. The draft
+// Constrained sessions reserve the whole target cache up front. The draft
 // output, offsets, position and context buffers stay bound for all replays.
 fn reference_hidden(
     s: &Session<'_, '_>,
@@ -50,32 +49,44 @@ fn reference_hidden(
     Ok(hidden.clone())
 }
 
-fn select(
-    grammar: &RustGrammar,
-    semantics: &mut RustCursor,
+fn select<C: TokenConstraint>(
+    grammar: &C,
+    semantics: &mut C::Cursor,
     bytes: &mut Vec<u8>,
     rejected: &mut usize,
     id: u32,
     row: usize,
     scores: Option<&Tensor<3>>,
 ) -> Result<Option<u32>> {
-    grammar.select(semantics, bytes, rejected, Some(id), || {
+    let selected = grammar.select(semantics, bytes, rejected, Some(id), || {
         Ok(scores
             .context("missing target scores")?
             .clone()
             .slice([0..1, row..row + 1, 0..V])
             .try_to_data()?
             .try_to_vec::<f32>()?)
-    })
+    })?;
+    ensure!(
+        selected.is_none_or(|candidate| (candidate as usize) < V),
+        "adapter token outside vocabulary"
+    );
+    ensure!(
+        scores.is_some() || selected == Some(id),
+        "adapter changed a projected token"
+    );
+    Ok(selected)
 }
 
-impl<'a, 'm> RustSession<'a, 'm> {
+impl<'a, 'm, C: TokenConstraint> ConstrainedSession<'a, 'm, C> {
+    pub fn capacity(&self) -> usize {
+        self.inner.end
+    }
     /// Capacity includes prompt and continuation. Reuse across requests
     /// with the same DSpark configuration and private KV rings.
-    pub fn new(model: &'a DSpark<'m>, grammar: &'a RustGrammar, capacity: usize) -> Result<Self> {
+    pub fn new(model: &'a DSpark<'m>, grammar: &'a C, capacity: usize) -> Result<Self> {
         ensure!(
             (2..=model.target.context.min(65536)).contains(&capacity),
-            "invalid Rust capacity"
+            "invalid constrained capacity"
         );
         let verification = Verification::new(model, capacity - 1);
         ensure!(
@@ -139,24 +150,28 @@ impl<'a, 'm> RustSession<'a, 'm> {
         self.shortened
     }
 
-    /// Greedy Rust generation with DSpark proposals and target verification.
-    pub fn generate(&mut self, prompt: &[u32], limit: usize) -> Result<(RustOutput, Generation)> {
+    /// Greedy constrained generation with DSpark proposals and target verification.
+    pub fn generate(
+        &mut self,
+        prompt: &[u32],
+        limit: usize,
+    ) -> Result<(ConstrainedOutput, Generation)> {
         self.run(prompt, limit, true)
     }
 
-    pub(in crate::model::cohere) fn run(
+    pub fn run(
         &mut self,
         prompt: &[u32],
         limit: usize,
         draft: bool,
-    ) -> Result<(RustOutput, Generation)> {
+    ) -> Result<(ConstrainedOutput, Generation)> {
         let s = &mut self.inner;
         ensure!(
             !prompt.is_empty()
                 && prompt.len() < s.end
                 && prompt.iter().all(|&id| (id as usize) < V)
                 && limit > 0,
-            "invalid Rust prompt or limit"
+            "invalid constrained prompt or limit"
         );
         let limit = limit.min(s.end - prompt.len());
         if s.policy.is_some() {
@@ -195,12 +210,13 @@ impl<'a, 'm> RustSession<'a, 'm> {
                 let hidden = reference_hidden(s, &s.token, 1, &mut self.reference_graphs[0])?;
                 let target = s.batched.as_ref().unwrap();
                 let id = choices.project(target, hidden.clone(), &mut self.projection)?;
-                let id = self
+                let selected = self
                     .grammar
                     .select(&mut semantics, &mut bytes, &mut rejected, Some(id), || {
                         anyhow::bail!("invalid projected reference")
                     })?
                     .context("unexpected reference stop")?;
+                ensure!(selected == id, "adapter changed a projected token");
                 stats.verifier_replays += 1;
                 stats.verification_counts[0] += 1;
                 stats.tokens.push(id);
@@ -251,7 +267,7 @@ impl<'a, 'm> RustSession<'a, 'm> {
                     );
                     if self.screen && s.policy.is_some() {
                         checked = self.grammar.screen(&bytes, &p[1..=valid]);
-                        valid = checked.len();
+                        valid = checked.len().min(valid);
                     }
                     self.shortened += usize::from(valid < n);
                     (p, valid)
@@ -322,12 +338,11 @@ impl<'a, 'm> RustSession<'a, 'm> {
         }
         ensure!(
             stats.tokens.len() < limit,
-            "no complete Rust file before limit"
+            "no complete output before limit"
         );
-        self.semantic_batches = semantics.batches;
-        self.semantic_checks = semantics.checks;
+        (self.semantic_batches, self.semantic_checks) = semantics.counters();
         Ok((
-            RustOutput {
+            ConstrainedOutput {
                 ids: stats.tokens.clone(),
                 source: String::from_utf8(bytes)?,
                 rejected,

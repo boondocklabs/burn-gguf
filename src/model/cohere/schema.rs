@@ -84,7 +84,7 @@ fn pattern(shape: &Shape) -> Result<String> {
 
 // Syntax is independent of Rust layout. A named unit field inserts a
 // literal, a struct concatenates its fields and an enum chooses a branch.
-fn syntax(shape: &Shape) -> Result<String> {
+pub fn syntax(shape: &Shape) -> Result<String> {
     fn terminal(text: &str) -> Result<String> {
         ensure!(
             !text.is_empty() && text.bytes().all(|b| (32..127).contains(&b)),
@@ -417,10 +417,7 @@ mod graph;
 #[cfg(feature = "cuda")]
 pub use graph::{DagSession, NorthSchemaSession, SyntaxDag};
 
-#[cfg(all(feature = "north-rust", feature = "cuda"))]
-pub(in crate::model::cohere) use graph::RustCursor;
-#[cfg(all(feature = "north-rust", feature = "cuda"))]
-pub use graph::{ProjectionStats, RustGrammar, RustOutput, RustSemantics, RustdocSymbols};
+pub mod constraint;
 
 mod pest;
 pub mod semantic;

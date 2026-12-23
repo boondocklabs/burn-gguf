@@ -73,7 +73,6 @@ pub struct NorthSchemaSession<'a, S = NorthSchema> {
     schema: &'a S,
     device: Device,
     capacity: usize,
-    #[cfg(test)]
     pub(super) dense: bool,
 }
 
@@ -156,11 +155,33 @@ impl<'a, S> NorthSchemaSession<'a, S> {
             schema,
             device: device.clone(),
             capacity,
-            #[cfg(test)]
             dense: false,
         })
     }
 
+    /// Score the full vocabulary for comparison with indexed projection.
+    pub fn with_dense_projection(mut self, enabled: bool) -> Self {
+        self.dense = enabled;
+        self
+    }
+    pub fn prefill_chunk(&self) -> usize {
+        self.prefill_chunk
+    }
+    /// Run a prompt-only pass, for measuring prefill independently.
+    pub fn prefill_only(&mut self, prompt: &[u32], chunk: usize) -> Result<()> {
+        ensure!(
+            !prompt.is_empty()
+                && prompt.len() < self.capacity
+                && prompt.iter().all(|&id| (id as usize) < self.model.vocab)
+                && (1..=self.prefill_chunk).contains(&chunk),
+            "invalid prefill"
+        );
+        let saved = self.prefill_chunk;
+        self.prefill_chunk = chunk;
+        let result = self.advance(prompt, prompt.len(), &mut 0);
+        self.prefill_chunk = saved;
+        result
+    }
     /// Number of distinct branching states visited and captured so far.
     pub fn captured_heads(&self) -> usize {
         self.heads.len()
@@ -240,7 +261,6 @@ impl NorthSchemaSession<'_> {
                     std::collections::hash_map::Entry::Vacant(e) => {
                         let run = || {
                             let x = self.transformer.output.clone();
-                            #[cfg(test)]
                             if self.dense {
                                 return head.matmul(x, 0).select(1, rows.clone().flatten(0, 1))
                                     * self.model.logit_scale;
@@ -271,12 +291,6 @@ impl<S> Drop for NorthSchemaSession<'_, S> {
     }
 }
 
-#[cfg(feature = "north-rust")]
-mod rust;
-#[cfg(all(feature = "north-rust", feature = "cuda"))]
-pub(in crate::model::cohere) use rust::RustCursor;
-#[cfg(feature = "north-rust")]
-pub use rust::{ProjectionStats, RustGrammar, RustOutput, RustSemantics, RustdocSymbols};
-
+mod constraint;
 mod dag;
 pub use dag::{DagSession, SyntaxDag};

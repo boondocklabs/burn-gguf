@@ -17,7 +17,6 @@ vulkan = ["burn/vulkan", "burn-cubecl/vulkan", "cubecl/vulkan"]
 chat-tui = ["dep:ratatui", "dep:crossterm", "dep:tokenizers", "dep:tracing-subscriber", "dep:hf-hub", "dep:tui-markdown", "sampling"]
 sampling = ["dep:rand"]
 north-facet = ["dep:pest_meta", "dep:regex-automata", "dep:regex", "dep:facet", "dep:tokenizers", "sampling"]
-north-rust = ["north-facet", "dep:ra_ap_parser"]
 turnsense-text = ["dep:tokenizers"]
 speech = ["dep:tokenizers", "dep:rustfft", "dep:hound", "dep:caseless", "dep:unicode-normalization"]
 gguf-train = ["burn/train", "burn/tui", "dep:tokenizers"]
@@ -40,7 +39,6 @@ required-features = ["gguf-train", "cuda"]
 ane = { git = "https://github.com/computer-graphics-tools/ane", rev = "ffcb30fe6db81e0644eb52052935845f327e28eb", optional = true }
 
 [dependencies]
-ra_ap_parser = { version = "=0.0.373", optional = true }
 pest_meta = { version = "2.9", optional = true }
 facet = { version = "0.46.5", optional = true }
 regex-automata = { version = "0.4", optional = true }
@@ -84,7 +82,6 @@ rand = { version = "0.9", optional = true }
 tempfile = "3.27"
 
 [dev-dependencies]
-syn = { version = "2", features = ["full"] }
 criterion = { version = "0.8.2", default-features = false, features = ["cargo_bench_support"] }
 tokenizers = { version = "0.22.2", default-features = false, features = ["fancy-regex"] }
 
