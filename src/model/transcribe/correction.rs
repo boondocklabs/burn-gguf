@@ -79,7 +79,7 @@ impl TranscribeNano {
                 }
             }
             rest = &rest[matched..];
-            rest = realign(rest, next, matched, &mut retry);
+            rest = realign(rest, &result.ids, matched, &mut retry);
             pending.clear();
             pending.push(next);
         }
@@ -89,15 +89,22 @@ impl TranscribeNano {
     }
 }
 
-// The verifier often inserts case or punctuation absent from CTC. Preserve
-// the first unmatched candidate once. A later match resynchronizes deletions.
-pub(super) fn realign<'a>(
-    rest: &'a [u32],
-    next: u32,
-    matched: usize,
-    retry: &mut bool,
-) -> &'a [u32] {
-    if let Some(i) = rest.iter().take(8).position(|&id| id == next) {
+// A single common token can occur again just beyond a substitution. Only
+// skip up to two candidates on that evidence. For a longer deletion, wait
+// for the next verified token to confirm the pair before skipping ahead.
+fn realign<'a>(rest: &'a [u32], verified: &[u32], matched: usize, retry: &mut bool) -> &'a [u32] {
+    let next = verified[verified.len() - 1];
+    let local = rest.iter().take(3).position(|&id| id == next);
+    let anchor = local.or_else(|| {
+        if !*retry || matched > 0 || verified.len() < 2 {
+            return None;
+        }
+        rest.windows(2)
+            .take(8)
+            .position(|pair| pair == &verified[verified.len() - 2..])
+            .map(|i| i + 1)
+    });
+    if let Some(i) = anchor {
         *retry = false;
         &rest[i + 1..]
     } else if matched > 0 || !*retry {
@@ -112,12 +119,49 @@ pub(super) fn realign<'a>(
 fn retain_suffix_after_insertion_and_deletion() {
     let mut retry = false;
     let draft = [591, 604, 9696, 9354];
-    assert_eq!(realign(&draft, 694, 0, &mut retry), draft);
-    assert_eq!(realign(&draft, 604, 0, &mut retry), [9696, 9354]);
-    assert_eq!(realign(&draft[2..], 13784, 2, &mut retry), [9696, 9354]);
+    assert_eq!(realign(&draft, &[694], 0, &mut retry), draft);
+    assert_eq!(realign(&draft, &[694, 604], 0, &mut retry), [9696, 9354]);
+    assert_eq!(realign(&draft[2..], &[13784], 2, &mut retry), [9696, 9354]);
+}
+
+#[test]
+fn substitution_before_a_repeated_word() {
+    // "a steady as large" vs "as steady as large"
+    let draft = [512, 2220, 1438, 630, 3040];
+    let mut retry = false;
+    let rest = realign(&draft, &[630], 3, &mut retry);
+    assert_eq!(rest, draft);
+    assert_eq!(realign(rest, &[630, 2220], 0, &mut retry), &draft[2..]);
+}
+
+#[test]
+fn distant_pair_can_restore_alignment() {
+    let draft = [10, 11, 12, 13, 14, 15, 16];
+    let mut retry = false;
+    let rest = realign(&draft, &[14], 0, &mut retry);
+    assert_eq!(rest, draft);
+    assert_eq!(realign(rest, &[14, 15], 0, &mut retry), [16]);
 }
 
 impl Correction {
+    /// Longest common subsequence, counting each draft position at most once.
+    /// Diagnostic only. Future tokens never enter the online verifier.
+    pub fn ordered_matches(&self, draft: &[u32]) -> usize {
+        let mut row = vec![0; self.ids.len() + 1];
+        for token in draft {
+            let mut diagonal = 0;
+            for (i, id) in self.ids.iter().enumerate() {
+                let above = row[i + 1];
+                row[i + 1] = if token == id {
+                    diagonal + 1
+                } else {
+                    above.max(row[i])
+                };
+                diagonal = above;
+            }
+        }
+        row[self.ids.len()]
+    }
     pub(super) fn commit(
         &mut self,
         candidates: &[u32],
@@ -147,4 +191,5 @@ fn discard_unverified_predictions() {
     assert_eq!(result.commit(&[9], &[3, 8]), None);
     assert_eq!(result.ids, [8, 12, 10, 6]);
     assert_eq!(result.accepted, 2);
+    assert_eq!(result.ordered_matches(&[8, 8, 10, 9, 6]), 3);
 }
