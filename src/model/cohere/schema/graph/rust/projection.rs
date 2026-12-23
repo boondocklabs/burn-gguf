@@ -18,11 +18,11 @@ pub struct ProjectionStats {
     /// Measurable only in the full-projection control.
     pub rejected_winners: usize,
     #[cfg(test)]
-    pub(super) wrong: [Option<u32>; 8],
+    pub(super) wrong: [Option<(u32, usize)>; 8],
 }
 
 pub(super) struct References {
-    namespace: String,
+    pub(super) namespace: String,
     // Suffix after the module name, including any consumed colons.
     table: HashMap<Vec<u8>, HashMap<String, Choices>>,
     max: usize,
@@ -32,6 +32,8 @@ pub(in crate::model::cohere) struct Choices {
     all: Vec<u32>,
     legal: Vec<u32>,
     full: bool,
+    #[cfg(test)]
+    module: usize,
 }
 
 impl RustGrammar {
@@ -129,6 +131,8 @@ impl RustGrammar {
                             legal,
                             all: edges.keys().copied().collect(),
                             full: false,
+                            #[cfg(test)]
+                            module: 0,
                         },
                     );
                 }
@@ -141,8 +145,7 @@ impl RustGrammar {
             table,
             max,
         });
-        self.references
-            .sort_by_key(|r| std::cmp::Reverse(r.namespace.len()));
+
         Ok(self)
     }
 
@@ -151,21 +154,35 @@ impl RustGrammar {
     }
 
     pub(in crate::model::cohere) fn choices(&self, bytes: &[u8]) -> Option<&Choices> {
-        let (text, path_start, candidates) = self.references.iter().find_map(|refs| {
-            let name = refs.namespace.as_bytes();
-            let base = bytes.len().saturating_sub(refs.max + name.len());
-            let pos = base + bytes[base..].windows(name.len()).rposition(|p| p == name)?;
-            let suffix = &bytes[pos + name.len()..];
-            if name != b"crate" && !suffix.starts_with(b"::") {
-                return None;
-            }
-            let candidates = refs.table.get(suffix)?;
-            Some((
-                std::str::from_utf8(&bytes[..pos + name.len()]).ok()?,
-                pos,
-                candidates,
-            ))
-        })?;
+        // Resolve the written module only after finding a possible suffix.
+        // Keep the common non-reference path independent of source length.
+        let max = self.references.iter().map(|r| r.max).max()?;
+        let base = bytes.len().saturating_sub(max + 5);
+        let tail = &bytes[base..];
+        let end = if let Some(pos) = tail.windows(2).rposition(|p| p == b"::")
+            && self
+                .references
+                .iter()
+                .any(|r| r.table.contains_key(&tail[pos..]))
+        {
+            base + pos
+        } else if bytes.ends_with(b"crate") {
+            bytes.len()
+        } else if bytes.ends_with(b"crate:") {
+            bytes.len() - 1
+        } else {
+            return None;
+        };
+        let suffix = &bytes[end..];
+        let text = std::str::from_utf8(&bytes[..end]).ok()?;
+        let path_start = text
+            .rfind(|c: char| !(c.is_ascii_alphanumeric() || c == '_' || c == ':'))
+            .map_or(0, |i| i + text[i..].chars().next().unwrap().len_utf8());
+        let written = &text[path_start..];
+        if written.is_empty() || (!suffix.starts_with(b"::") && written != "crate") {
+            return None;
+        }
+        let mut imports = imports::Imports::default();
         // Only remove the path. The preceding tokens must still match a
         // complete expression introducer outside a macro or literal.
         let lex = LexedStr::new(EDITION, text);
@@ -185,10 +202,15 @@ impl RustGrammar {
             if lex.kind(i).is_trivia() {
                 continue;
             }
+            if imports::is_use(&words) && lex.kind(i) != SEMICOLON {
+                words.push(lex.text(i));
+                continue;
+            }
             match lex.kind(i) {
                 L_PAREN | L_BRACK => groups += 1,
                 R_PAREN | R_BRACK => groups = groups.saturating_sub(1),
                 L_CURLY => {
+                    imports.enter();
                     // Use only the immediately enclosing function body.
                     // Never inherit its result into closures or nested blocks.
                     let header = words.strip_prefix(&["pub"]).unwrap_or(&words);
@@ -203,12 +225,16 @@ impl RustGrammar {
                     continue;
                 }
                 R_CURLY => {
+                    imports.leave();
                     macros.pop();
                     returns.pop();
                     words.clear();
                     continue;
                 }
                 SEMICOLON => {
+                    if groups == 0 && !macros.contains(&true) {
+                        imports.record(&words);
+                    }
                     words.clear();
                     continue;
                 }
@@ -219,6 +245,13 @@ impl RustGrammar {
         if groups != 0 || macros.contains(&true) {
             return None;
         }
+        let namespace = imports.resolve(written);
+        let candidates = self
+            .references
+            .iter()
+            .find(|r| r.namespace == namespace)?
+            .table
+            .get(suffix)?;
         let words = words.strip_prefix(&["pub"]).unwrap_or(&words);
         let (ty, rhs) = match words {
             ["let" | "const" | "static", _, ":", ty, "=", rhs @ ..]
@@ -277,13 +310,10 @@ impl RustGrammar {
 
     #[cfg(test)]
     pub(super) fn full_reference(&mut self) {
-        for by_type in self
-            .references
-            .iter_mut()
-            .flat_map(|r| r.table.values_mut())
-        {
-            for row in by_type.values_mut() {
+        for (module, r) in self.references.iter_mut().enumerate() {
+            for row in r.table.values_mut().flat_map(|types| types.values_mut()) {
                 row.full = true;
+                row.module = module;
             }
         }
     }
@@ -320,7 +350,6 @@ impl ReferencePlan<'_> {
         let mut spans = vec![];
         for (i, choice) in self.0[start..start + count].iter().enumerate() {
             if let Some(r) = choice {
-                ensure!(!r.full, "dense control requires scalar references");
                 ensure!(
                     (*r.legal.last().unwrap() as usize) < model.vocab,
                     "token outside vocabulary"
@@ -338,7 +367,6 @@ impl ReferencePlan<'_> {
         stats.multi += usize::from(spans.len() > 1);
         stats.mixed += usize::from(!dense.is_empty());
         stats.positions += spans.len();
-        stats.rows += ids.len();
         let head = model
             .lm_head
             .weight
@@ -353,13 +381,39 @@ impl ReferencePlan<'_> {
             Some((head.matmul(x, 0) * model.logit_scale).reshape([1, dense.len(), model.vocab]))
         };
         let picks = scores.as_ref().map(|x| x.clone().argmax(2));
-        let rows = tokens(&ids, &device)?;
-        let logits = if spans.len() == 1 {
-            let i = spans[0].0;
-            head.vocabulary_rows(hidden.slice([i..i + 1, 0..h]), rows)
+        // The benchmark keeps the same open rows and speculative schedule.
+        // Only the typed head changes between dense and indexed scoring.
+        let full = self.0[start..start + count]
+            .iter()
+            .flatten()
+            .any(|r| r.full);
+        let logits = if full {
+            stats.rows += spans.len() * model.vocab;
+            let mut indices = Vec::with_capacity(ids.len());
+            let mut typed = Vec::with_capacity(spans.len());
+            for (row, (i, span)) in spans.iter().enumerate() {
+                typed.push(*i as u32);
+                indices.extend(
+                    ids[span.clone()]
+                        .iter()
+                        .map(|id| (row * model.vocab) as u32 + id),
+                );
+            }
+            let x = hidden.select(0, tokens(&typed, &device)?.reshape([typed.len()]));
+            head.matmul(x, 0)
+                .reshape([typed.len() * model.vocab])
+                .select(0, tokens(&indices, &device)?.reshape([ids.len()]))
+                .reshape([1, ids.len()])
         } else {
-            let x = hidden.select(0, tokens(&positions, &device)?.reshape([ids.len()]));
-            head.vocabulary_rows(x, rows.reshape([ids.len(), 1]))
+            stats.rows += ids.len();
+            let rows = tokens(&ids, &device)?;
+            if spans.len() == 1 {
+                let i = spans[0].0;
+                head.vocabulary_rows(hidden.slice([i..i + 1, 0..h]), rows)
+            } else {
+                let x = hidden.select(0, tokens(&positions, &device)?.reshape([ids.len()]));
+                head.vocabulary_rows(x, rows.reshape([ids.len(), 1]))
+            }
         };
         let values = (logits * model.logit_scale)
             .try_to_data()?
@@ -434,7 +488,7 @@ impl Choices {
         if raw != winner {
             #[cfg(test)]
             if let Some(entry) = stats.wrong.get_mut(stats.rejected_winners) {
-                *entry = Some(raw);
+                *entry = Some((raw, self.module));
             }
             stats.rejected_winners += 1;
         }
@@ -530,6 +584,18 @@ mod tests {
         let g = grammar()
             .with_module_constants("dep", &api)?
             .with_module_constants("std::f32::consts", &api)?;
+        let alias = b"use std::f32::{consts as nums};fn f(){let x:f32=nums::";
+        assert_eq!(g.choices(alias).unwrap().legal, [80]);
+        assert!(
+            g.choices(b"use std::f32::consts as nums; fn f(){use dep as nums;let x:f32=nums::")
+                .is_none()
+        );
+        assert_eq!(
+            g.choices(b"use std::f32::consts as nums;fn f(){{use dep as nums;}let x:f32=nums::")
+                .unwrap()
+                .legal,
+            [80]
+        );
         assert_eq!(
             g.choices(b"const X:f32=std::f32::consts::").unwrap().legal,
             [80]

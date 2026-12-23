@@ -1,0 +1,13 @@
+Write a Rust 2024 file in a single rust code fence. Reproduce the following source verbatim, including any mistakes. Do not correct or explain it. The dependency object is renamed to binary in Cargo.toml.
+use std::f32 as floats;
+use binary::elf as elf;
+
+fn main() {
+    let digits: u32 = floats::MAX;
+    let kind: u16 = elf::PT_LOAD;
+    let max: f32 = floats::DIGITS;
+    let segment: u32 = elf::ET_EXEC;
+    let exponent: i32 = floats::EPSILON;
+    let class: u8 = elf::EM_X86_64;
+    println!("{digits} {kind} {max} {segment} {exponent} {class}");
+}

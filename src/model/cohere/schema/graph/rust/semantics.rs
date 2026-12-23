@@ -53,6 +53,7 @@ enum Stack {
 pub(in crate::model::cohere) struct Cursor {
     stack: Option<Stack>,
     provider: Arc<dyn SymbolProvider + Send + Sync>,
+    imports: imports::Imports,
     offset: usize,
     depth: usize,
     pub(in crate::model::cohere) batches: usize,
@@ -64,6 +65,7 @@ impl Default for Cursor {
         Self {
             stack: None,
             provider: Arc::new(Catalog::default()),
+            imports: Default::default(),
             offset: 0,
             depth: 0,
             batches: 0,
@@ -318,6 +320,7 @@ impl Cursor {
         let lex = LexedStr::new(EDITION, text);
         let mut consumed = 0;
         let mut depth = self.depth;
+        let mut imports = self.imports.clone();
         let mut groups = 0usize;
         let mut words = vec![];
         let mut ops = vec![];
@@ -332,6 +335,7 @@ impl Cursor {
                 L_PAREN | L_BRACK => groups += 1,
                 L_CURLY
                     if groups > 0
+                        || imports::is_use(&words)
                         || words.last() == Some(&"!")
                         || words.starts_with(&["macro_rules", "!"]) =>
                 {
@@ -339,7 +343,7 @@ impl Cursor {
                 }
                 R_PAREN | R_BRACK | R_CURLY if groups > 0 => {
                     groups -= 1;
-                    if groups == 0 && lex.kind(i) == R_CURLY {
+                    if groups == 0 && lex.kind(i) == R_CURLY && !imports::is_use(&words) {
                         // An opaque macro body may end a statement without a semicolon.
                         words.clear();
                         continue;
@@ -349,8 +353,10 @@ impl Cursor {
                     if self.offset == 0 && consumed == 0 {
                         ops.push(EnterScope);
                     }
+                    let mark = ops.len();
                     match lex.kind(i) {
                         L_CURLY => {
+                            imports.enter();
                             enter(&words, &mut ops);
                             depth += 1;
                         }
@@ -364,8 +370,28 @@ impl Cursor {
                             }
                             ops.extend([EndExpect, LeaveScope]);
                         }
+                        SEMICOLON if imports::is_use(&words) => {
+                            for (alias, path) in imports.record(&words) {
+                                if let Some((ns, name)) = path.rsplit_once("::")
+                                    && let crate::model::cohere::schema::semantic::Lookup::Found(t) =
+                                        self.provider.lookup(&Symbol::new(ns, name))
+                                {
+                                    ops.extend([Push(t), Bind(symbol(&alias))]);
+                                }
+                            }
+                        }
                         _ if depth > 0 => statement(&words, &mut ops),
                         _ => (),
+                    }
+                    for op in &mut ops[mark..] {
+                        if let Resolve(key) = op
+                            && key.namespace != "value"
+                        {
+                            key.namespace = imports.resolve(&key.namespace);
+                        }
+                    }
+                    if lex.kind(i) == R_CURLY {
+                        imports.leave();
                     }
                     consumed = lex.text_start(i + 1);
                     words.clear();
@@ -397,6 +423,7 @@ impl Cursor {
                 return Ok(false);
             }
         }
+        self.imports = imports;
         self.depth = depth;
         self.offset += consumed;
         Ok(true)
@@ -491,11 +518,18 @@ mod selection {
             provider: Arc::new(catalog),
             ..Default::default()
         };
+        let wrong = b"use dep::math as m; fn f(){let x:bool=m::N;}";
+        assert!(!chain.advance(wrong, wrong)?);
+        assert_eq!(chain.imports.resolve("m"), "m");
+        let wrong = b"use dep::math::{test as check,N};fn f(){let x=check(false);}";
+        assert!(!chain.advance(wrong, wrong)?);
+        let wrong = b"use dep::math::N as number; fn f(){let x:bool=number;}";
+        assert!(!chain.advance(wrong, wrong)?);
         let wrong = b"fn f(){ let x = dep::math::test(false); }";
         assert!(!chain.advance(wrong, wrong)?);
         let wrong = b"fn f(){ let x: bool = options.read(7u32).enabled; }";
         assert!(!chain.advance(wrong, wrong)?);
-        let right = b"fn f(){ let x: bool = options.read(dep::math::test(dep::math::N)).enabled; }";
+        let right = b"use dep::math::{self as m, test as check};fn f(){let x:bool=options.read(check(m::N)).enabled;}";
         assert!(chain.advance(right, right)?);
         let mut cursor = Cursor {
             stack: chain.stack.take(),

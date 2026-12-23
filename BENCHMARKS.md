@@ -961,3 +961,95 @@ from 17 to 24, leaving total graph launches at 52. Gaps longer than 1 ms
 between kernels summed to 642 ms in the batched trace. Investigate host
 work and synchronization before attributing those gaps to specific code.
 These trace times are separate from the unprofiled medians.
+
+### Pruning external constants through Rust imports on ryzen.local
+
+The `external_projection` test uses North Mini Code Q4_K_M, RTX 4090, FP8
+prefill, DSpark, CUDA semantics and graph replay. The 277-token prompt in
+`src/model/cohere/schema/graph/rust/external.txt` asks for a verbatim copy
+of six wrong-type initializers. Rustdoc supplied 14 primitive constants
+from `std::f32` and 2,915 from `object::elf`. Cargo renamed object to binary.
+The generator emitted `use std::f32 as floats;` and `use binary::elf as elf;`.
+The test opts into those entire indexed constant sets.
+
+With semantic checks and projection constraints disabled, North copied
+all six errors (114 tokens, six E0308 diagnostics). The scalar dense
+control scored all vocabulary logits, ranked spelling-compatible tokens
+and applied the type filter. Four top token pieces on the corrected path
+failed the type check, MAX and ANT in floats, PT and HT in elf. This count
+differs from the number of invalid lines in the original program because
+each correction changes the following context. All three constrained
+modes matched on 121 tokens. Rust 2024 metadata compilation passed with
+three warnings about deprecated std::f32 module constants. Compatible
+types do not guarantee intent. For instance, the model chose SHN_LORESERVE
+for a u16 variable called kind.
+
+One warmup per mode preceded 15 rounds with rotated order. Times include
+prefill and generation. Model load, rustdoc indexing, graph setup, parsing
+the final file and compiler checks are outside the warm measurements.
+
+| Mode | Median | Output tok/s | Target replays | Typed positions | Typed rows scored |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 0 · scalar dense reference | 1,013.86 ms | 98.63 | 51 | 27 | 7,077,888 |
+| 1 · batched dense then gather | 1,001.53 ms | 99.85 | 41 | 28 | 7,340,032 |
+| 2 · batched indexed | 989.65 ms | 101.05 | 41 | 28 | 263 |
+
+The two batched modes used identical widths, prefix plans and dense scoring
+for open positions. Mode 1 projected the full vocabulary at typed positions
+and gathered the legal logits. Mode 2 scored only legal rows. Both excluded
+168 spelling-compatible candidates on type. Eleven calls mixed open and
+typed rows, and three contained multiple typed positions. Counts include
+speculative work that did not commit. Indexed scoring won 14 of 15 rounds,
+with a 1.19% difference between medians. Its slowest sample took 1,130.68 ms.
+A separate single synthetic hidden vector at `let kind: u16 = elf::` took
+540.40 µs dense and 83.28 µs indexed (13 rows), medians of 31 warm trials.
+
+A separate Nsight Systems node trace used one warm generation per mode
+and the epoch windows described above. Batched dense and indexed each
+launched 77 graphs. Summed kernel time went from 341.26 to 328.98 ms,
+with 31,790 and 31,743 kernel invocations. Outside graphs, kernels named
+matvec or routed_matmul totaled 19.08 and 6.34 ms respectively. Routed
+gate/up and down kernels together stayed near 121.9 ms in both runs.
+The indexed trace had 682 ms of inter-kernel gaps over 1 ms. The trace
+does not establish their cause.
+
+To reproduce, create a separate library package named `alias-example`
+with an empty `src/lib.rs` and this Cargo.toml.
+
+```toml
+[package]
+name = "alias-example"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+binary = { package = "object", version = "=0.37.3", default-features = false, features = ["elf", "read_core"] }
+```
+
+Inside the fixture, with rust-docs installed, prepare the dependency and
+export its paths. Use the same shell for the model run.
+
+```sh
+export NORTH_SYSROOT="$(rustc --print sysroot)"
+export NORTH_METADATA="$PWD/metadata.json"
+cargo metadata --format-version 1 > "$NORTH_METADATA"
+cargo doc --locked --lib
+cargo build --locked --lib
+```
+
+Back in burn-gguf, set NORTH_GGUF, NORTH_TOKENIZER and NORTH_DSPARK
+as above. Set BIN to the release library test executable printed by Cargo.
+
+```sh
+NORTH_RUNS=15 cargo test --release --locked --features north-rust --lib external_projection -- --ignored --nocapture
+TMPDIR="$PWD" NORTH_RUNS=1 nsys profile --trace=cuda --sample=none \
+  --cpuctxsw=none --cuda-graph-trace=node --export=sqlite -o aliasProfile \
+  "$BIN" external_projection --ignored --nocapture
+NORTH_RUNS=0 NORTH_RUST_PROMPT="$(cat src/model/cohere/schema/graph/rust/external.txt)" \
+  NORTH_RUST_OUTPUT=unfiltered.rs "$BIN" long_rust_program --ignored --nocapture
+```
+
+For compiler verification, check the printed SOURCE block and unfiltered
+source separately as `src/main.rs` in the fixture with `cargo check --locked`.
+The measurements here used equivalent metadata-only rustc checks linked
+against the fixture's object rlib as binary.

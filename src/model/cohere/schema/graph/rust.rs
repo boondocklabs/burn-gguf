@@ -4,6 +4,7 @@
 use super::*;
 use ra_ap_parser::{Edition, LexedStr, Step, SyntaxKind::*, TopEntryPoint};
 
+mod imports;
 mod projection;
 mod rustdoc;
 mod semantics;

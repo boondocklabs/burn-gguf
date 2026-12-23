@@ -509,11 +509,48 @@ extracts primitive constants and simple free function signatures. Missing
 pages, unsupported signatures and unrecognized types remain unknown.
 HTML format changes, stale docs, platform differences, imports and local
 module shadowing can affect results. There is no automatic resolution of
-traits, generic substitutions, re-exports without their own declaration
-pages or `use` aliases.
+traits, generic substitutions or re-exports without their own declaration
+pages.
 
 The open index alone never restricts the vocabulary. The optional
 `constant_subset` call deliberately limits this task to PI and TAU after
 a compatible prefix such as `let angle: f32 = std::f32::consts::`.
 Register additional namespaces with separate `with_module_constants`
 calls. Build these snapshots before generation.
+
+### Explicit Rust imports and module vocabularies
+
+Both the incremental checker and DSpark prefix planner resolve completed
+`use` and `pub use` statements in source order. They handle module renames,
+explicit item imports, grouped paths and `self as`. A block can shadow an
+alias. Closing the block restores the enclosing binding. A rejected candidate
+does not publish its imports. Directly imported functions and constants use
+the existing value stack when the provider knows their type.
+
+To restrict a module to **all primitive constants found in its rustdoc
+pages**, opt into `indexed_constants`. For instance, given a Cargo dependency
+named `binary` whose package is `object`, configure the provider before
+building the grammar.
+
+```rust,ignore
+api.index_module("binary::elf")?;
+let elf = api.indexed_constants("binary::elf")?;
+let grammar = RustGrammar::new(&tokenizer)?
+    .with_symbols(Arc::new(api))
+    .with_semantics(RustSemantics::Cuda)
+    .with_module_constants("binary::elf", &elf)?;
+```
+
+In generated source, `use binary::elf as format;` makes a typed prefix
+like `let kind: u16 = format::` eligible for indexed projection. Each
+candidate must continue at least one compatible constant spelling. A
+tokenizer piece can cover part of a name. Use this policy only where
+excluding functions and undocumented or unsupported constants is intended.
+The rustdoc index is partial. Rebuild it when the target or dependencies
+change.
+
+The planner requires a qualified module path for external pruning. Bare
+imported names receive incremental checks. Glob imports, forward imports,
+relative paths through parent modules and full Rust module visibility are
+outside this subset. Type compatibility alone cannot determine which
+same-typed constant the program needs.

@@ -13,6 +13,7 @@ use std::{
 pub struct RustdocSymbols {
     roots: HashMap<String, PathBuf>,
     catalog: Catalog,
+    constants: HashMap<String, Vec<String>>,
 }
 
 impl RustdocSymbols {
@@ -25,6 +26,7 @@ impl RustdocSymbols {
                 .map(|s| (s.to_owned(), html.join(s)))
                 .collect(),
             catalog: Catalog::default(),
+            constants: Default::default(),
         }
     }
 
@@ -131,11 +133,30 @@ impl RustdocSymbols {
                 .replace("&lt;", "<")
                 .replace("&amp;", "&");
             if let Some(ty) = signature(&decl, kind, name) {
+                if kind == "constant" {
+                    self.constants
+                        .entry(namespace.into())
+                        .or_default()
+                        .push(name.into());
+                }
                 self.catalog.insert(Symbol::new(namespace, name), ty);
                 count += 1;
             }
         }
         Ok(count)
+    }
+
+    /// Opt into exactly the documented primitive constants in this module.
+    /// Other items (including functions and unsupported constants) are excluded.
+    pub fn indexed_constants(&self, namespace: &str) -> Result<Catalog> {
+        let names = self
+            .constants
+            .get(namespace)
+            .context("no indexed primitive constants")?;
+        self.constant_subset(
+            namespace,
+            &names.iter().map(String::as_str).collect::<Vec<_>>(),
+        )
     }
 
     /// Explicit closed policy for a particular generation task. The index

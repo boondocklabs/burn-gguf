@@ -179,6 +179,16 @@ fn long_rust_program() -> Result<()> {
 #[test]
 #[ignore = "requires North, DSpark and CUDA"]
 fn constant_projection() -> Result<()> {
+    projection_benchmark(false)
+}
+
+#[test]
+#[ignore = "requires North, DSpark, CUDA and the documented rustdoc fixture"]
+fn external_projection() -> Result<()> {
+    projection_benchmark(true)
+}
+
+fn projection_benchmark(external: bool) -> Result<()> {
     use crate::model::cohere::{
         dspark::{DSpark, RustSession},
         schema::semantic::{Catalog, Symbol, Type as Ty},
@@ -196,7 +206,13 @@ fn constant_projection() -> Result<()> {
         &[ChatMessage {
             assistant: false,
             reasoning: String::new(),
-            text: include_str!("constants.txt").trim_end().to_string(),
+            text: if external {
+                include_str!("external.txt")
+            } else {
+                include_str!("constants.txt")
+            }
+            .trim_end()
+            .to_string(),
         }],
         "",
         GenerationOptions {
@@ -216,7 +232,35 @@ fn constant_projection() -> Result<()> {
     ] {
         api.insert(Symbol::new("crate", key), Ty::Named(ty.into()));
     }
+    let mut api_docs = RustdocSymbols::new(std::path::Path::new(
+        &std::env::var("NORTH_SYSROOT").unwrap_or_default(),
+    ));
+    let modules = ["std::f32", "binary::elf"];
+    if external {
+        let metadata: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(std::env::var("NORTH_METADATA")?)?)?;
+        let docs = std::path::Path::new(metadata["target_directory"].as_str().unwrap()).join("doc");
+        api_docs = api_docs.with_dependencies(&metadata, "alias-example", &docs)?;
+        use crate::model::cohere::schema::semantic::SymbolProvider;
+        for ns in modules {
+            api_docs.index_module(ns)?;
+            println!(
+                "{ns} constants={}",
+                api_docs.indexed_constants(ns)?.names(ns).unwrap().len()
+            );
+        }
+    }
+    let docs = std::sync::Arc::new(api_docs);
     let grammar = || {
+        if external {
+            let mut g = RustGrammar::new(&tokenizer)?
+                .with_semantics(RustSemantics::Cuda)
+                .with_symbols(docs.clone());
+            for ns in modules {
+                g = g.with_module_constants(ns, &docs.indexed_constants(ns)?)?;
+            }
+            return Ok(g);
+        }
         RustGrammar::new(&tokenizer)?
             .with_semantics(RustSemantics::Cuda)
             .with_crate_constants(&api)
@@ -227,8 +271,12 @@ fn constant_projection() -> Result<()> {
     // Isolate output-head work for the same boolean slot. Include
     // upload, gather, readback and selection. No transformer in this timing.
     let heads = [&dense, &indexed].map(|g| {
-        g.choices(b"fn main() { let enabled: bool = crate::")
-            .unwrap()
+        g.choices(if external {
+            b"use binary::elf as elf; fn main(){let kind:u16=elf::"
+        } else {
+            b"fn main() { let enabled: bool = crate::"
+        })
+        .unwrap()
     });
     let h = model.lm_head.weight.as_ref().unwrap().shape()[2];
     let x = Tensor::<2>::from_data(
@@ -264,7 +312,11 @@ fn constant_projection() -> Result<()> {
     }
     let mut sessions = [
         RustSession::new(&draft, &dense, 4363)?.with_batched_references(false),
-        RustSession::new(&draft, &indexed, 4363)?.with_batched_references(false),
+        if external {
+            RustSession::new(&draft, &dense, 4363)?
+        } else {
+            RustSession::new(&draft, &indexed, 4363)?.with_batched_references(false)
+        },
         RustSession::new(&draft, &indexed, 4363)?,
     ];
     let mut times = [vec![], vec![], vec![]];
@@ -272,6 +324,7 @@ fn constant_projection() -> Result<()> {
     let runs = std::env::var("NORTH_RUNS")
         .unwrap_or_else(|_| "7".into())
         .parse::<usize>()?;
+    let mut schedule = None;
     for round in 0..=runs {
         for i in 0..3 {
             let k = (round + i) % 3;
@@ -295,7 +348,8 @@ fn constant_projection() -> Result<()> {
             );
             if round == 0 && k == 0 {
                 println!("SOURCE\n{}\nEND", output.source);
-                for id in gpu.projection.wrong.iter().flatten() {
+                for (id, m) in gpu.projection.wrong.iter().flatten() {
+                    println!("namespace={}", dense.references[*m].namespace);
                     println!("rejected token {id} {:?}", tokenizer.id_to_token(*id));
                 }
             }
@@ -305,6 +359,14 @@ fn constant_projection() -> Result<()> {
             );
             syn::parse_file(&output.source)?;
             ensure!(gpu.projection.positions > 0, "no projected references");
+            if external && k > 0 {
+                let observed = (
+                    stats.verification_counts,
+                    gpu.projection.positions,
+                    gpu.projection.excluded,
+                );
+                assert_eq!(observed, *schedule.get_or_insert(observed));
+            }
             if k == 0 {
                 ensure!(
                     gpu.projection.rejected_winners > 0,
@@ -313,11 +375,25 @@ fn constant_projection() -> Result<()> {
             }
         }
     }
+    let first = usize::from(external);
     assert_eq!(
-        sessions[0].projection.positions,
-        sessions[1].projection.positions
+        sessions[first].projection.positions,
+        sessions[first + 1].projection.positions
     );
-    assert!(sessions[0].projection.rows > sessions[1].projection.rows);
+    assert!(sessions[first].projection.rows > sessions[first + 1].projection.rows);
+    if external {
+        for ns in modules {
+            ensure!(
+                sessions[0]
+                    .projection
+                    .wrong
+                    .iter()
+                    .flatten()
+                    .any(|(_, m)| dense.references[*m].namespace == ns),
+                "no wrong-type winner in {ns}"
+            );
+        }
+    }
     for (k, v) in times.iter_mut().enumerate() {
         if !v.is_empty() {
             v.sort();
