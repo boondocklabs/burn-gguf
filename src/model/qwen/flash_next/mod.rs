@@ -4,11 +4,12 @@ pub use decode_graph::RoutedDecode;
 pub mod ngram;
 mod qk;
 mod qsa;
+pub mod qwen4;
 mod select_device;
 pub mod weights;
 use crate::packed::PackedWeight;
 use anyhow::{Context, Result, ensure};
-use burn::tensor::{Device, Shape, Tensor, TensorData, Transaction, activation};
+use burn::tensor::{DType, Device, Shape, Tensor, TensorData, Transaction, activation};
 use gguf_rs::GGMLType;
 use safetensors::Dtype;
 use std::sync::Arc;
@@ -17,6 +18,14 @@ use weights::{Weights, decode};
 struct Linear(PackedWeight);
 impl Linear {
     fn load(w: &Weights, key: &str, device: &Device) -> Result<Self> {
+        if let Some(loader) = &w.gguf {
+            return Ok(Self(loader.tensor_gpu_typed(
+                key,
+                device,
+                w.dense_mode,
+                false,
+            )?));
+        }
         let [rows, cols] = *w.shape(key)? else {
             anyhow::bail!("invalid matrix {key}")
         };
@@ -60,7 +69,7 @@ fn rms_decode(x: Tensor<2>, gamma: &Tensor<2>) -> Tensor<2> {
     rms(x, gamma)
 }
 
-fn rms_delta_prefill(x: Tensor<2>, gamma: &Tensor<2>) -> Tensor<2> {
+fn rms_fused(x: Tensor<2>, gamma: &Tensor<2>) -> Tensor<2> {
     if crate::kernel::capabilities::row_plane(&x.device()).is_some() {
         // Use a fixed row reduction for DeltaNet prefill. The generic fused
         // reduction can produce different results on its first and later runs.
@@ -69,6 +78,7 @@ fn rms_delta_prefill(x: Tensor<2>, gamma: &Tensor<2>) -> Tensor<2> {
     rms(x, gamma)
 }
 struct Mixer {
+    fused_rms: bool,
     gamma: Tensor<2>,
     down: Linear,
     up: Linear,
@@ -78,7 +88,8 @@ impl Mixer {
     fn load(w: &Weights, prefix: &str, device: &Device, head: bool) -> Result<Self> {
         let key = |name: &str| format!("{prefix}.{name}.weight");
         Ok(Self {
-            gamma: row(w.values(&key("hc_norm"))?, device).reshape([4, 2560]) + 1.0,
+            fused_rms: w.gguf.is_some(),
+            gamma: row(w.values(&key("hc_norm"))?, device).reshape([4, w.hidden()]) + 1.0,
             down: Linear::load(w, &key("input_mix_weight_down"), device)?,
             up: Linear::load(w, &key("input_mix_weight_up"), device)?,
             inject: if head {
@@ -89,26 +100,57 @@ impl Mixer {
         })
     }
     fn mix(&self, h: Tensor<2>) -> (Tensor<2>, Option<Tensor<2>>) {
-        let xn = rms_decode(h, &self.gamma).reshape([1, 10240]);
-        let gate = activation::sigmoid(
-            self.up
-                .apply(activation::silu(self.down.apply(xn.clone()) * 0.25)),
-        );
-        let inject = self
-            .inject
-            .as_ref()
-            .map(|p| activation::sigmoid(p.apply(xn.clone()) * 0.25).reshape([4, 1]) * 2.0);
-        ((xn * gate).reshape([4, 2560]).mean_dim(0), inject)
+        let width = self.gamma.dims()[1];
+        let xn = if self.fused_rms {
+            rms_fused(h, &self.gamma)
+        } else {
+            rms_decode(h, &self.gamma)
+        }
+        .reshape([1, 4 * width]);
+        let (down, inject) = if let Some(p) = &self.inject {
+            let (down, raw) = self.down.0.decode_pair(&p.0, xn.clone());
+            (down, Some(raw))
+        } else {
+            (self.down.apply(xn.clone()), None)
+        };
+        let gate = self.up.apply(activation::silu(down * 0.25));
+        if width == 2048
+            && self.fused_rms
+            && crate::target::Target::of(&xn.device()) == crate::target::Target::Cuda
+            && let Some(raw) = &inject
+        {
+            let (mixed, scales) = qwen4::mixer::combine(xn, gate, raw.clone());
+            return (mixed, Some(scales));
+        }
+        let inject = inject.map(|raw| activation::sigmoid(raw * 0.25).reshape([4, 1]) * 2.);
+        (
+            (xn * activation::sigmoid(gate))
+                .reshape([4, width])
+                .mean_dim(0),
+            inject,
+        )
     }
     fn mix_batch(&self, hidden: Tensor<3>) -> (Tensor<2>, Tensor<3>) {
-        let [seq, _, _] = hidden.dims();
+        let [seq, _, width] = hidden.dims();
+        if width == 2048
+            && self.fused_rms
+            && crate::target::Target::of(&hidden.device()) == crate::target::Target::Cuda
+        {
+            let xn =
+                rms_fused(hidden.reshape([seq * 4, width]), &self.gamma).reshape([seq, 4 * width]);
+            let down = self.down.apply(xn.clone());
+            let gate = self.up.apply(activation::silu(down * 0.25));
+            let inject = self.inject.as_ref().unwrap().apply(xn.clone());
+            let (mixed, scales) = qwen4::mixer::combine(xn, gate, inject);
+            return (mixed, scales.reshape([seq, 4, 1]));
+        }
         let gamma = self
             .gamma
             .clone()
             .unsqueeze_dim::<3>(0)
-            .expand([seq, 4, 2560])
-            .reshape([seq * 4, 2560]);
-        let xn = rms(hidden.reshape([seq * 4, 2560]), &gamma).reshape([seq, 10240]);
+            .expand([seq, 4, width])
+            .reshape([seq * 4, width]);
+        let xn = rms(hidden.reshape([seq * 4, width]), &gamma).reshape([seq, 4 * width]);
         let gate = activation::sigmoid(
             self.up
                 .apply(activation::silu(self.down.apply(xn.clone()) * 0.25)),
@@ -117,9 +159,9 @@ impl Mixer {
             .reshape([seq, 4, 1])
             * 2.0;
         let mixed = (xn * gate)
-            .reshape([seq, 4, 2560])
+            .reshape([seq, 4, width])
             .mean_dim(1)
-            .reshape([seq, 2560]);
+            .reshape([seq, width]);
         (mixed, inject)
     }
 }
@@ -147,7 +189,10 @@ impl Ple {
         server: Option<std::net::SocketAddr>,
     ) -> Result<Self> {
         let norm = |name: &str| -> Result<Tensor<2>> {
-            Ok(row(w.values(&format!("{prefix}.{name}.weight"))?, d).reshape([4, 2560]) + 1.0)
+            Ok(
+                row(w.values(&format!("{prefix}.{name}.weight"))?, d).reshape([4, w.hidden()])
+                    + 1.0,
+            )
         };
         Ok(Self {
             key: Linear::load(w, &format!("{prefix}.key_proj.weight"), d)?,
@@ -155,7 +200,8 @@ impl Ple {
             gamma_key: norm("norm_key")?,
             gamma_query: norm("norm_query")?,
             gamma_conv: norm("norm_conv")?,
-            kernel: row(w.values(&format!("{prefix}.conv1d.weight"))?, d).reshape([10240, 4]),
+            kernel: row(w.values(&format!("{prefix}.conv1d.weight"))?, d)
+                .reshape([4 * w.hidden(), 4]),
             ngrams: Arc::new(match server {
                 Some(address) => Ngrams::Remote(std::sync::Mutex::new(ngram::Client::new(address))),
                 None => Ngrams::Local(ngram::Index::load(w)?),
@@ -174,7 +220,10 @@ impl Ple {
     }
 
     fn key(&self, e: Tensor<2>) -> Tensor<2> {
-        rms(self.key.apply(e).reshape([4, 2560]), &self.gamma_key)
+        rms(
+            self.key.apply(e).reshape(self.gamma_key.dims()),
+            &self.gamma_key,
+        )
     }
 
     fn apply(
@@ -195,21 +244,23 @@ impl Ple {
         h: Tensor<2>,
         hist: &mut std::collections::VecDeque<Tensor<2>>,
     ) -> Tensor<2> {
-        let dot = (rms(h.clone(), &self.gamma_query) * key).sum_dim(1) / (2560f32).sqrt();
+        let width = h.dims()[1];
+        let dot = (rms(h.clone(), &self.gamma_query) * key).sum_dim(1) / (width as f32).sqrt();
         let gated =
             value() * activation::sigmoid(dot.clone().sign() * dot.abs().clamp_min(1e-6).sqrt());
-        let normalized = rms(gated.clone(), &self.gamma_conv).reshape([10240, 1]);
+        let normalized = rms(gated.clone(), &self.gamma_conv).reshape([4 * width, 1]);
         hist.push_back(normalized);
-        let mut conv = Tensor::zeros([10240, 1], &h.device());
+        let mut conv = Tensor::zeros([4 * width, 1], &h.device());
         for k in 0..4 {
             if let Some(pos) = hist.len().checked_sub(1 + 3 * (3 - k)) {
-                conv = conv + hist[pos].clone() * self.kernel.clone().slice([0..10240, k..k + 1]);
+                conv =
+                    conv + hist[pos].clone() * self.kernel.clone().slice([0..4 * width, k..k + 1]);
             }
         }
         if hist.len() > 9 {
             hist.pop_front();
         }
-        h + gated + activation::silu(conv).reshape([4, 2560])
+        h + gated + activation::silu(conv).reshape([4, width])
     }
 }
 
@@ -226,6 +277,7 @@ impl Ngrams {
 }
 
 struct Recurrent {
+    fused_rms: bool,
     qkv: Linear,
     z: Linear,
     alpha: Linear,
@@ -237,6 +289,7 @@ struct Recurrent {
     bias: Tensor<1>,
 }
 struct Full {
+    kv_dtype: DType,
     q: Linear,
     k: Linear,
     v: Linear,
@@ -249,9 +302,10 @@ struct Full {
 impl Full {
     fn project_qk(&self, x: &Tensor<2>, _position: usize) -> (Tensor<2>, Tensor<2>, Tensor<2>) {
         let seq = x.dims()[0];
-        let qg = self.q.apply(x.clone()).reshape([seq, 24, 512]);
+        let heads = self.q.0.shape()[1] / 512;
+        let qg = self.q.apply(x.clone()).reshape([seq, heads, 512]);
         // Keep the original normalization when sparse attention is active.
-        if seq == 1 && _position < qsa::DENSE_PREFIX && {
+        if heads == 24 && seq == 1 && _position < qsa::DENSE_PREFIX && {
             static FUSED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
             *FUSED.get_or_init(|| {
                 std::env::var_os("BURN_GGUF_FLASH_FUSED_QK").is_some_and(|value| value == "1")
@@ -266,11 +320,13 @@ impl Full {
         }
         let q = rms(
             qg.clone()
-                .slice([0..seq, 0..24, 0..256])
-                .reshape([seq * 24, 256]),
+                .slice([0..seq, 0..heads, 0..256])
+                .reshape([seq * heads, 256]),
             &self.qn,
         );
-        let gate = qg.slice([0..seq, 0..24, 256..512]).reshape([seq, 6144]);
+        let gate = qg
+            .slice([0..seq, 0..heads, 256..512])
+            .reshape([seq, heads * 256]);
         let k = rms(self.k.apply(x.clone()).reshape([seq * 2, 256]), &self.kn);
         (q, k, gate)
     }
@@ -285,12 +341,20 @@ enum State {
     Full(Tensor<4>, Tensor<4>, qsa::Cache),
 }
 impl Attention {
-    fn load(w: &Weights, p: &str, d: &Device, full: bool, sparse: bool) -> Result<Self> {
+    fn load(
+        w: &Weights,
+        p: &str,
+        d: &Device,
+        full: bool,
+        sparse: bool,
+        kv_dtype: DType,
+    ) -> Result<Self> {
         let base = format!("{p}.{}", if full { "self_attn" } else { "linear_attn" });
         let proj = |n: &str| Linear::load(w, &format!("{base}.{n}.weight"), d);
         let vec = |n: &str| -> Result<Tensor<2>> { Ok(row(w.values(&format!("{base}.{n}"))?, d)) };
         Ok(if full {
             Self::Full(Full {
+                kv_dtype,
                 q: proj("q_proj")?,
                 k: proj("k_proj")?,
                 v: proj("v_proj")?,
@@ -302,16 +366,20 @@ impl Attention {
                     .transpose()?,
             })
         } else {
+            let values = w.config["text_config"]["linear_num_value_heads"]
+                .as_u64()
+                .context("missing value head count")? as usize;
             Self::Recurrent(Recurrent {
+                fused_rms: w.gguf.is_some(),
                 qkv: proj("in_proj_qkv")?,
                 z: proj("in_proj_z")?,
                 alpha: proj("in_proj_a")?,
                 beta: proj("in_proj_b")?,
                 out: proj("out_proj")?,
-                conv: vec("conv1d.weight")?.reshape([10240, 4]),
+                conv: vec("conv1d.weight")?.reshape([(32 + values) * 128, 4]),
                 norm: vec("norm.weight")?,
-                a: -vec("A_log")?.exp().reshape([48]),
-                bias: vec("dt_bias")?.reshape([48]),
+                a: -vec("A_log")?.exp().reshape([values]),
+                bias: vec("dt_bias")?.reshape([values]),
             })
         })
     }
@@ -328,23 +396,26 @@ impl Attention {
         let seq = x.dims()[0];
         Ok(match self {
             Self::Recurrent(m) => {
+                let [values] = m.a.dims();
+                let channels = m.conv.dims()[0];
                 let (hist, state) = match past.take() {
                     Some(State::Recurrent(h, s)) => (h, s),
                     None => (
-                        Tensor::zeros([10240, 3], &d),
-                        Tensor::zeros([48, 128, 128], &d),
+                        Tensor::zeros([channels, 3], &d),
+                        Tensor::zeros([values, 128, 128], &d),
                     ),
                     _ => unreachable!(),
                 };
                 let (qkv, hist) = gdn::conv(
-                    m.qkv.apply(x.clone()).reshape([1, seq, 10240]),
+                    m.qkv.apply(x.clone()).reshape([1, seq, channels]),
                     m.conv.clone(),
                     hist,
                 );
+                let (alpha, beta) = m.alpha.0.decode_pair(&m.beta.0, x.clone());
                 let (y, state) = gdn::delta_grouped(
                     qkv,
-                    m.alpha.apply(x.clone()).reshape([1, seq, 48]),
-                    m.beta.apply(x.clone()).reshape([1, seq, 48]),
+                    alpha.reshape([1, seq, values]),
+                    beta.reshape([1, seq, values]),
                     m.a.clone(),
                     m.bias.clone(),
                     state,
@@ -352,19 +423,21 @@ impl Attention {
                     1e-6,
                 );
                 *past = Some(State::Recurrent(hist, state));
-                let y = y.reshape([seq * 48, 128]);
-                let normalized = if seq == 1 {
+                let y = y.reshape([seq * values, 128]);
+                let normalized = if seq == 1 && !m.fused_rms {
                     rms_decode(y, &m.norm)
                 } else {
-                    rms_delta_prefill(y, &m.norm)
+                    rms_fused(y, &m.norm)
                 };
-                m.out
-                    .apply(normalized.reshape([seq, 6144]) * activation::sigmoid(m.z.apply(x)))
+                m.out.apply(
+                    normalized.reshape([seq, values * 128]) * activation::sigmoid(m.z.apply(x)),
+                )
             }
             Self::Full(m) => {
                 let (q, k, g) = m.project_qk(&x, pos);
                 let v = m.v.apply(x.clone()).reshape([1, seq, 512]);
-                let q = gdn::rope(q.reshape([1, seq, 6144]), 24, 256, 64, pos, 1e7);
+                let heads = g.dims()[1] / 256;
+                let q = gdn::rope(q.reshape([1, seq, heads * 256]), heads, 256, 64, pos, 1e7);
                 let k = gdn::rope(k.reshape([1, seq, 512]), 2, 256, 64, pos, 1e7);
                 let (ok, ov, mut index_cache) = match past.take() {
                     Some(State::Full(k, v, index_cache)) => {
@@ -376,8 +449,8 @@ impl Attention {
                         (k, v, index_cache)
                     }
                     None => (
-                        Tensor::zeros([1, 2, kv_capacity, 256], &d),
-                        Tensor::zeros([1, 2, kv_capacity, 256], &d),
+                        Tensor::zeros([1, 2, kv_capacity, 256], (&d, m.kv_dtype)),
+                        Tensor::zeros([1, 2, kv_capacity, 256], (&d, m.kv_dtype)),
                         qsa::Cache::default(),
                     ),
                     _ => unreachable!(),
@@ -390,7 +463,7 @@ impl Attention {
                     } else {
                         attn::gqa_batched
                     };
-                    attend(query, k.clone(), v.clone(), 24, 2, 256, pos, 0, 0, keys)
+                    attend(query, k.clone(), v.clone(), heads, 2, 256, pos, 0, 0, keys)
                 };
                 let index_query = m
                     .indexer
@@ -404,7 +477,7 @@ impl Attention {
                     let sparse = indexer.attend(
                         &index_cache,
                         index_query.unwrap().slice([prefix..seq, 0..512]),
-                        q.clone().slice([0..1, prefix..seq, 0..6144]),
+                        q.clone().slice([0..1, prefix..seq, 0..heads * 256]),
                         k.clone(),
                         v.clone(),
                         pos + prefix,
@@ -414,7 +487,7 @@ impl Attention {
                     } else {
                         Tensor::cat(
                             vec![
-                                dense(q.slice([0..1, 0..prefix, 0..6144]), pos + prefix),
+                                dense(q.slice([0..1, 0..prefix, 0..heads * 256]), pos + prefix),
                                 sparse,
                             ],
                             1,
@@ -422,7 +495,8 @@ impl Attention {
                     }
                 };
                 *past = Some(State::Full(k, v, index_cache));
-                m.out.apply(y.reshape([seq, 6144]) * activation::sigmoid(g))
+                m.out
+                    .apply(y.reshape([seq, heads * 256]) * activation::sigmoid(g))
             }
         })
     }
@@ -453,6 +527,14 @@ impl Block {
     }
 
     fn router_shared(&self, x: Tensor<2>) -> (Tensor<2>, Tensor<2>) {
+        if x.dims()[0] == 1 && self.router.0.is_q8() {
+            let (router, weight) = self.router.0.decode_pair(&self.sw.0, x.clone());
+            let (gate, up) = self.sg.0.decode_pair(&self.su.0, x);
+            return (
+                router,
+                self.sd.apply(activation::silu(gate) * up) * activation::sigmoid(weight),
+            );
+        }
         (self.router.apply(x.clone()), self.shared(x))
     }
 
@@ -754,11 +836,26 @@ impl FlashNext {
             context > 0 && context as u64 <= max_context,
             "Flash-Next context must be in 1..={max_context}"
         );
+        Self::from_weights(w, device, context, ngram_server, local_head, DType::F32)
+    }
+
+    fn from_weights(
+        w: Weights,
+        device: &Device,
+        context: usize,
+        ngram_server: Option<std::net::SocketAddr>,
+        local_head: bool,
+        kv_dtype: DType,
+    ) -> Result<Self> {
+        let c = &w.config["text_config"];
         let mut blocks = Vec::new();
         let mut ple_layer = None;
-        for l in 0..48 {
+        for l in 0..c["num_hidden_layers"]
+            .as_u64()
+            .context("missing layer count")? as usize
+        {
             let p = format!("model.language_model.layers.{l}");
-            if w.shape(&format!("{p}.ple.key_proj.weight")).is_ok() {
+            if w.contains(&format!("{p}.ple.key_proj.weight")) {
                 ensure!(ple_layer.replace(l).is_none(), "multiple PLE layers");
             }
             let mix =
@@ -772,7 +869,14 @@ impl FlashNext {
             blocks.push(Block {
                 am: mix("attn")?,
                 fm: mix("mlp")?,
-                attention: Attention::load(&w, &p, device, full, context > qsa::DENSE_PREFIX)?,
+                attention: Attention::load(
+                    &w,
+                    &p,
+                    device,
+                    full,
+                    context > qsa::DENSE_PREFIX,
+                    kv_dtype,
+                )?,
                 router: lin("gate")?,
                 sg: lin("shared_expert.gate_proj")?,
                 su: lin("shared_expert.up_proj")?,
@@ -810,7 +914,7 @@ impl FlashNext {
     }
     pub fn new_cache(&self) -> FlashNextCache {
         FlashNextCache {
-            states: (0..48).map(|_| None).collect(),
+            states: (0..self.blocks.len()).map(|_| None).collect(),
             exclusive_initial_kv: None,
             ids: Vec::new(),
             ple: Default::default(),

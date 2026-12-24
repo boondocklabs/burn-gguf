@@ -66,6 +66,17 @@ impl Indexer {
         let projected = self.qk.apply(x);
         let query = projected.clone().slice([0..seq, 0..HEADS * DIM]);
         let keys = projected.slice([0..seq, HEADS * DIM..(HEADS + 1) * DIM]);
+        self.append_keys(keys, position, cache);
+        query
+    }
+
+    pub(super) fn project_keys(&self, x: Tensor<2>) -> Tensor<2> {
+        self.qk
+            .apply(x)
+            .slice([0..1, HEADS * DIM..(HEADS + 1) * DIM])
+    }
+
+    pub(super) fn append_keys(&self, keys: Tensor<2>, position: usize, cache: &mut Cache) {
         let keys = match cache.tail.take() {
             Some(tail) => Tensor::cat(vec![tail, keys], 0),
             None => keys,
@@ -97,7 +108,6 @@ impl Indexer {
                 None => pooled,
             });
         }
-        query
     }
 
     pub(super) fn attend(
@@ -131,7 +141,8 @@ impl Indexer {
             .reshape([seq, HEADS, blocks])
             .sum_dim(1)
             .reshape([seq, blocks]);
-        if seq > 1 && crate::kernel::attention::supports_gqa(&device, 256) {
+        // The optional indexed kernel specializes Flash-Next’s 24 query heads.
+        if width == 24 * 256 && seq > 1 && crate::kernel::attention::supports_gqa(&device, 256) {
             static INDEXED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
             if *INDEXED
                 .get_or_init(|| std::env::var("BURN_GGUF_FLASH_INDEXED_QSA").as_deref() == Ok("1"))

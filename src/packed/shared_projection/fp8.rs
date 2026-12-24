@@ -54,7 +54,7 @@ pub(in crate::packed) fn prepare_prefill_fp8(weight: &PackedWeight) -> Option<Fp
         || weight.q8_activations
         || weight.is_trainable()
         || desc.experts != 1
-        || !typed::supports_int8(desc.format.id())
+        || !(weight.is_q8() || typed::supports_int8(desc.format.id()))
         || desc.rows.saturating_mul(desc.columns) > MAX_COPY_BYTES
         || !supports_prefill(&device, desc.columns)
     {

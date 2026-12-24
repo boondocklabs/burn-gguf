@@ -509,6 +509,18 @@ impl PackedWeight {
         None
     }
 
+    /// Each vocabulary row is a one-row expert. Reuse routed matvec without
+    /// gathering, re-packing or dequantizing an intermediate weight matrix.
+    #[cfg(feature = "north-facet")]
+    pub(crate) fn vocabulary_rows(&self, x: Tensor<2>, ids: Tensor<2, Int>) -> Tensor<2> {
+        assert_eq!(self.desc.experts, 1);
+        let mut head = self.clone();
+        head.desc.experts = self.desc.rows;
+        head.desc.rows = 1;
+        let dims = ids.dims();
+        head.routed_matmul(x, ids, false).reshape(dims)
+    }
+
     /// Batched selected-expert matmul. IDs are [tokens, selected experts].
     pub fn routed_matmul(&self, x: Tensor<2>, ids: Tensor<2, Int>, expanded: bool) -> Tensor<3> {
         assert!(
@@ -526,7 +538,12 @@ impl PackedWeight {
         );
         assert_eq!(x.device(), self.storage.device());
         assert_eq!(ids.device(), self.storage.device());
-        if self.typed_kernels && !self.q8_activations {
+        // Q4_0 has a grouped tensor-core path for routed prefill only.
+        // Keep single-token dispatch on the dedicated SIMD32 kernel.
+        let q4_prefill = tokens > 1
+            && self.tensor_cores.precision(tokens).uses_tensor_cores()
+            && self.desc.format.id() == gguf_rs::GGMLType::Q4_0 as u32;
+        if (self.typed_kernels || q4_prefill) && !self.q8_activations {
             return Tensor::from_dispatch(Dispatch::gguf_typed_routed_matmul(
                 x.cast(FloatDType::F32).into_dispatch(),
                 self.storage.clone().into_dispatch(),
@@ -1424,8 +1441,17 @@ fn launch_routed(
     });
     let shape = Shape::new([tokens, selected, rows]);
     assert!(shape.num_elements() <= u32::MAX as usize);
+    let q4_prefill = format == gguf_rs::GGMLType::Q4_0 as u32
+        && tokens > 1
+        && up.is_none()
+        && experts <= 256
+        && typed
+            .as_ref()
+            .is_some_and(|opts| opts.precision.uses_tensor_cores())
+        && crate::target::Target::cube(&lhs.device) == crate::target::Target::Cuda
+        && typed::supports_tensor_core(&lhs.client);
     if !q8_activations
-        && typed::supports(format)
+        && (typed::supports(format) || q4_prefill)
         && up
             .as_ref()
             .is_none_or(|(_, up_format)| *up_format == format)
@@ -1450,6 +1476,18 @@ fn launch_routed(
         && !portable::force()
         && simd32::supported(&lhs.client)
         && simd32::word_aligned(&packed, 2);
+    if simd32
+        && up.is_none()
+        && tokens == 1
+        && format == gguf_rs::GGMLType::Q4_0 as u32
+        && columns.is_multiple_of(512)
+        && rows.is_multiple_of(4)
+        && (1..=4 * 65535).contains(&shape.num_elements())
+        && packed.meta.num_elements() / 2 <= u32::MAX as usize
+        && crate::target::Target::cube(&lhs.device) == crate::target::Target::Cuda
+    {
+        return simd32::routed_q4::launch(lhs, packed, ids, shape, columns, experts, expanded);
+    }
     if simd32
         && let Some((ref other, up_format)) = up
         && simd32::routed_iq::can_fuse(format, up_format, rows, experts, tokens, selected)

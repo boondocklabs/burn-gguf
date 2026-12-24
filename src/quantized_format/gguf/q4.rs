@@ -99,6 +99,40 @@ impl<const BLOCKS: usize> QuantDecode for InterleavedQ4<BLOCKS> {
     }
 }
 
+// The INT8 kernel consumes 256 weights at a time. Eight consecutive
+// Q4_0 blocks span 36 words, with a separate FP16 scale every 32 codes.
+impl Int8MmaFormat for Q4_0 {
+    const SCALE_GROUP: usize = 32;
+    const ALIGNED_BLOCK_WORDS: Option<usize> = Some(36);
+}
+
+#[cube]
+impl BlockDotFormat for Q4_0 {
+    fn read_pair(raw: &[u32], block: usize, pair: usize, quartet: usize) -> (DotWord, DotWord) {
+        // Two 18-byte blocks form one word-aligned pair. The first payload
+        // starts halfway through a word, the second on a word boundary.
+        let base = block * 36 + pair * 9;
+        let j = quartet % 4;
+        let a = (raw[base + j] >> 16) | (raw[base + j + 1] << 16);
+        let b = raw[base + 5 + j];
+        let shift = u32::cast_from((quartet / 4) * 4);
+        let lo = f32::cast_from(half::f16::reinterpret(u16::cast_from(raw[base])));
+        let hi = f32::cast_from(half::f16::reinterpret(u16::cast_from(raw[base + 4] >> 16)));
+        (
+            DotWord {
+                codes: (a >> shift) & 0x0f0f0f0fu32,
+                scale: lo,
+                bias: -8.0f32 * lo,
+            },
+            DotWord {
+                codes: (b >> shift) & 0x0f0f0f0fu32,
+                scale: hi,
+                bias: -8.0f32 * hi,
+            },
+        )
+    }
+}
+
 impl Int8MmaFormat for Q4_K {
     const SCALE_GROUP: usize = 32;
     const ALIGNED_BLOCK_WORDS: Option<usize> = Some(36);

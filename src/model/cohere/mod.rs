@@ -16,6 +16,8 @@ pub mod dspark;
 mod lora;
 mod prefill;
 mod routed;
+#[cfg(feature = "north-facet")]
+pub mod schema;
 
 use attention::{AttentionCache, NorthAttention};
 pub use routed::{NorthKvExchange, NorthRoutedTiming, RoutedNorth};
@@ -361,7 +363,8 @@ impl NorthMoe {
         let autodiff = x.is_autodiff();
         let logits = self.router.forward(x);
         let experts = self.router.weight.as_ref().unwrap().desc.rows;
-        let (mut weights, ids) = if tokens >= 32
+        let (mut weights, ids) = if (tokens >= 32
+            || (tokens <= 8 && experts == 128 && self.top_k == 8))
             && !autodiff
             && experts <= 128
             && self.top_k <= 16
@@ -393,6 +396,12 @@ impl NorthMoe {
         let [batch, seq, _] = x.dims();
         let tokens = batch * seq;
         let (weights, ids) = self.routes(x.clone());
+        #[cfg(all(test, feature = "north-facet", feature = "cuda"))]
+        schema::ROUTES.with(|r| {
+            if let Some(routes) = r.borrow_mut().as_mut() {
+                routes.push(ids.clone());
+            }
+        });
         let x = x.reshape([tokens, self.hidden_size]);
         if x.is_autodiff() || !self.expert_lora.is_empty() {
             return self.forward_tracked(x, weights, ids, batch, seq);
@@ -551,7 +560,7 @@ impl NorthBlock {
             (None, Some(moe)) => moe.forward_impl(
                 x_norm,
                 past.as_ref()
-                    .is_some_and(|cache| cache.graph_position.is_some()),
+                    .is_some_and(|cache| cache.graph_position.is_some() && !cache.graph_prefill),
             ),
             _ => unreachable!(),
         };
@@ -790,16 +799,30 @@ impl NorthMiniCode {
         cache: &mut NorthCache,
         mut observe: impl FnMut(usize, &Tensor<3>),
     ) -> Tensor<3> {
+        self.try_prefill_with_taps(input_ids, device, cache, |index, x| {
+            observe(index, x);
+            Ok::<_, std::convert::Infallible>(())
+        })
+        .unwrap()
+    }
+
+    fn try_prefill_with_taps<E>(
+        &self,
+        input_ids: Tensor<2, Int>,
+        device: &Device,
+        cache: &mut NorthCache,
+        mut observe: impl FnMut(usize, &Tensor<3>) -> Result<(), E>,
+    ) -> Result<Tensor<3>, E> {
         assert_eq!(cache.layers.len(), self.layers.len());
         let seq = input_ids.dims()[1];
         let mut x = self.tok_embeddings.forward(input_ids.without_autodiff());
         let mut rotary = RotaryCache::default();
         for (index, (layer, past)) in self.layers.iter().zip(&mut cache.layers).enumerate() {
             x = layer.forward_cached(x, device, cache.position, past, &mut rotary);
-            observe(index, &x);
+            observe(index, &x)?;
         }
         cache.position += seq;
-        x
+        Ok(x)
     }
     pub fn forward(&self, input_ids: Tensor<2, Int>, device: &Device) -> Tensor<3> {
         self.logits(self.prefill_hidden(input_ids, device, &mut self.new_cache()))

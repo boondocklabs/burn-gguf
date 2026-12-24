@@ -119,7 +119,7 @@ fn index(source: &Path, requested: Option<&str>) -> Result<(Profile, Vec<Mmap>, 
         };
         let (target, expert) = match profile.layout {
             Layout::North => gguf_name(name).with_context(|| format!("map {name}"))?,
-            Layout::Identity => (name.clone(), 0),
+            Layout::Identity | Layout::Qwen4 => (name.clone(), 0),
         };
         ensure!(
             tensors

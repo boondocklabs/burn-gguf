@@ -7,6 +7,7 @@ use serde_json::Value;
 pub enum Layout {
     North,
     Identity,
+    Qwen4,
 }
 
 #[derive(Clone, Copy, Deserialize, clap::ValueEnum)]
@@ -66,6 +67,10 @@ pub struct Profile {
 impl Profile {
     pub const BUILTINS: &[(&str, &str)] = &[
         (
+            "qwen4-35b-a3b",
+            include_str!("../../../profiles/qwen4-35b-a3b.json"),
+        ),
+        (
             "north-mini-code",
             include_str!("../../../profiles/north-mini-code.json"),
         ),
@@ -115,8 +120,8 @@ impl Profile {
             "missing general.architecture"
         );
         ensure!(
-            (p.layout == Layout::North) == p.experts.is_some(),
-            "only north layout requires an experts format"
+            (p.layout != Layout::Identity) == p.experts.is_some(),
+            "north and qwen4 layouts require an experts format"
         );
         Ok(p)
     }
@@ -153,6 +158,16 @@ impl Profile {
     pub fn kind(&self, name: &str, shape: &[u64]) -> GGMLType {
         if self.i64_tensors.iter().any(|key| key == name) {
             return GGMLType::I64;
+        }
+        // Qwen 4 stores fused expert stacks directly in each shard.
+        if self.layout == Layout::Qwen4 {
+            if name.contains(".mlp.experts.") {
+                return self.experts.unwrap().kind();
+            }
+            // The CPU lookup reads each 128-element row as four Q8 blocks.
+            if name.contains(".ple_embedding.ngram_embedding.") {
+                return GGMLType::Q8_0;
+            }
         }
         if self.expert(name) {
             return self.experts.unwrap().kind();

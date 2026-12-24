@@ -27,6 +27,8 @@ struct Entry {
 #[derive(Clone)]
 pub struct Weights {
     maps: Arc<[Mmap]>,
+    pub(super) dense_mode: crate::packed::TensorCoreMode,
+    pub(super) gguf: Option<crate::GgufLoader>,
     index: Arc<HashMap<String, Entry>>,
     pub config: Value,
     pub(super) bf16_projections: bool,
@@ -39,6 +41,39 @@ struct PackedCache {
     misses: AtomicUsize,
 }
 impl Weights {
+    pub(super) fn from_gguf(loader: &crate::GgufLoader) -> Result<Self> {
+        let config: Value = serde_json::from_str(
+            loader
+                .model()
+                .metadata()
+                .get("qwen4.config")
+                .and_then(Value::as_str)
+                .context("missing qwen4.config")?,
+        )?;
+        ensure!(
+            config["text_config"]["model_type"] == "qwen4_moe_text",
+            "expected Qwen4 MoE"
+        );
+        Ok(Self {
+            dense_mode: crate::packed::TensorCoreMode::Prefill,
+            gguf: Some(loader.clone()),
+            maps: Arc::default(),
+            index: Arc::default(),
+            config,
+            bf16_projections: false,
+            packed: None,
+        })
+    }
+    pub(super) fn contains(&self, key: &str) -> bool {
+        match &self.gguf {
+            Some(loader) => loader.tensor_info(key).is_ok(),
+            None => self.index.contains_key(key),
+        }
+    }
+    pub(super) fn hidden(&self) -> usize {
+        // Both model loaders validate hidden_size before building layers.
+        self.config["text_config"]["hidden_size"].as_u64().unwrap() as usize
+    }
     pub fn open(dir: &Path) -> Result<Self> {
         Self::open_with_cache(dir, None)
     }
@@ -126,6 +161,8 @@ impl Weights {
             maps.push(map);
         }
         Ok(Self {
+            dense_mode: crate::packed::TensorCoreMode::Off,
+            gguf: None,
             maps: maps.into(),
             index: Arc::new(index),
             config,
@@ -234,13 +271,28 @@ impl Weights {
     }
 
     pub fn ints(&self, key: &str) -> Result<Vec<u64>> {
-        Ok(self
-            .raw(key, Dtype::I64)?
+        let data = if let Some(loader) = &self.gguf {
+            ensure!(
+                loader.tensor_info(key)?.kind == gguf_rs::GGMLType::I64 as u32,
+                "expected I64 {key}"
+            );
+            loader.packed_tensor_bytes(key)?
+        } else {
+            self.raw(key, Dtype::I64)?
+        };
+        Ok(data
             .chunks_exact(8)
             .map(|v| u64::from_le_bytes(v.try_into().unwrap()))
             .collect())
     }
     pub fn values(&self, key: &str) -> Result<Vec<f32>> {
+        if let Some(loader) = &self.gguf {
+            ensure!(
+                loader.tensor_info(key)?.kind == gguf_rs::GGMLType::F32 as u32,
+                "expected F32 {key}"
+            );
+            return Ok(loader.tensor(key)?.try_to_vec::<f32>()?);
+        }
         Ok(decode(self.raw(key, Dtype::BF16)?))
     }
 }

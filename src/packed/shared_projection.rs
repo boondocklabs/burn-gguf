@@ -4,6 +4,38 @@ mod fp8;
 use fp8::project_prefill_fp8_group;
 pub(super) use fp8::{Fp8Rows, pack_prefill_fp8, prepare_prefill_fp8, project_prefill_fp8};
 
+impl PackedWeight {
+    pub(crate) fn decode_pair(&self, other: &Self, x: Tensor<2>) -> (Tensor<2>, Tensor<2>) {
+        let [tokens, columns] = x.dims();
+        if tokens == 1
+            && columns.is_multiple_of(128)
+            && x.dtype() == DType::F32
+            && !x.is_autodiff()
+            && [self, other].iter().all(|w| {
+                w.is_q8()
+                    && w.typed_kernels
+                    && !w.q8_activations
+                    && w.desc.columns == columns
+                    && w.storage.device() == x.device()
+            })
+            && crate::target::Target::of(&x.device()) == crate::target::Target::Cuda
+            && capabilities::row_plane(&x.device()) == Some(32)
+        {
+            let (a, b) = Dispatch::project_f32_pair(
+                x.into_dispatch(),
+                self.storage.clone().into_dispatch(),
+                other.storage.clone().into_dispatch(),
+                self.desc.format.id(),
+                self.desc.rows,
+                other.desc.rows,
+                columns,
+            );
+            return (Tensor::from_dispatch(a), Tensor::from_dispatch(b));
+        }
+        (self.matmul(x.clone(), 0), other.matmul(x, 0))
+    }
+}
+
 impl PackedLinear {
     pub(crate) fn forward_shared<const D: usize, const N: usize>(
         projections: [&Self; N],

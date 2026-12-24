@@ -123,12 +123,20 @@ pub(in crate::packed) fn prepare_routes(
     if ids.meta.shape()[0] <= 1 || routes == 0 || routes > (i32::MAX as usize - 1) / 4 {
         return None;
     }
-    // Sparse Q8 prefill spends registers on mostly empty token tiles.
-    // Keep two eight-token tiles per group when the average fits in one.
-    // Hot experts still span multiple groups in the same permutation.
+    // On Ada the 256-expert, top-8 layout benefits from two token tiles
+    // even at 512 tokens (16 routes per expert). Hot experts can still
+    // span multiple groups without changing the route permutation.
+    let compact_limit = if experts == 256
+        && ids.meta.shape()[1] == 8
+        && ids.client.properties().identity.fingerprint == "ptx_sm89"
+    {
+        2 * TENSOR_CORE_TOKENS
+    } else {
+        TENSOR_CORE_TOKENS
+    };
     let routes_per_group = if precision == PackedMatmulPrecision::Q8
         && ids.meta.shape()[0] >= super::int8_matmul::LONG_PREFILL_TOKENS
-        && routes <= experts.saturating_mul(TENSOR_CORE_TOKENS)
+        && routes <= experts.saturating_mul(compact_limit)
         && crate::target::Target::cube(&ids.device) == crate::target::Target::Cuda
     {
         2 * TENSOR_CORE_TOKENS

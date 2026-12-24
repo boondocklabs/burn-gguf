@@ -30,10 +30,11 @@ mod q8;
 #[cfg(test)]
 pub(crate) mod tests;
 
+#[derive(Clone)]
 pub struct GgufLoader {
     mmap: bytes::Bytes,
-    model: GGUFModel,
-    index: HashMap<String, usize>,
+    model: std::sync::Arc<GGUFModel>,
+    index: std::sync::Arc<HashMap<String, usize>>,
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -162,7 +163,11 @@ impl GgufLoader {
             );
         }
         info!("Indexed {} tensors", index.len());
-        Ok(Self { mmap, model, index })
+        Ok(Self {
+            mmap,
+            model: model.into(),
+            index: index.into(),
+        })
     }
 
     pub fn model(&self) -> &gguf_rs::GGUFModel {

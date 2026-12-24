@@ -8,7 +8,7 @@ Model weights stay in their packed GGUF format. The library provides
 [GGUF quantization formats](src/quantized_format/gguf) such as Q4_K and Q6_K.
 
 The library includes [model implementations](src/model) for North Mini Code,
-Llama, Qwen3, Qwen3.5, and Cohere Transcribe 2 Nano inference, plus LoRA training for North Mini Code and
+Llama, Qwen3, Qwen3.5, Qwen4-35B-A3B, and Cohere Transcribe 2 Nano inference, plus LoRA training for North Mini Code and
 Qwen2. North Mini Code is the reference model for the chat and training
 workflows. Both use your own GGUF and tokenizer files.
 
@@ -39,6 +39,36 @@ target/release/quantize /path/to/north --profile north-mini-code -o north.gguf
 For a CUDA build, omit `--no-default-features --features metal`. Conversion runs
 on the CPU. To customize quantization or metadata, copy a profile and pass its
 path with `--profile ./custom.json`.
+
+### Qwen4-35B-A3B text inference
+
+Use the sharded BF16 checkpoint with its `config.json` and a matching
+Hugging Face `tokenizer.json`. For CUDA, run
+
+```sh
+cargo build --locked --release --features chat-tui --bin quantize --bin chat
+target/release/quantize Qwen4-35B-A3B --profile qwen4-35b-a3b -o Qwen4-35B-A3B-Q4_0.gguf
+target/release/chat Qwen4-35B-A3B-Q4_0.gguf \
+  --tokenizer Qwen4-35B-A3B/tokenizer-compat/tokenizer.json --thinking off --prompt "What is 2 + 2?"
+```
+
+The burn-gguf profile keeps the 256 experts per layer in fused Q4_0 stacks
+and uses Q8_0 for dense projections. The GPU holds about 19.68 GiB of weights.
+Another 20.27 GiB of n-gram tables stay memory-mapped on the host. A local SSD
+helps with random lookups. The KV cache grows with the prompt, so the full
+checkpoint context length can exceed a 24 GiB card's capacity. CUDA prefill
+uses chunks of up to 512 tokens. On the RTX 4090, auto mode and
+`--prefill-precision fp8` cache E4M3 copies of eligible Q8_0 dense weights
+for batches of at least 64 tokens. Routed projections use INT8 tensor cores
+with block-scaled activations and unpack the existing Q4_0 experts on demand.
+Use `--prefill-precision default` for the FP16 path with lower memory use.
+Other backends retain 128-token chunks. Full attention stores keys and values
+in F16 by default. Use `--kv-cache-type f32` for full precision. Decode
+activations and DeltaNet state remain F32. CUDA sessions warm up on two
+decode tokens and replay a graph through token 2,048. Longer contexts
+use eager decode with the same cache.
+Vision and multi-token prediction weights are omitted. See the
+[RTX 4090 results](BENCHMARKS.md#qwen4-35b-a3b-on-rtx-4090).
 
 ### Speculative decoding with North Mini Code
 

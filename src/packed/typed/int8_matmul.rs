@@ -9,7 +9,7 @@ use super::{
 use crate::{
     kernel::int8_matmul::{self as kernels, Int8Staging},
     quantized_format::gguf::{
-        Q4_K, Q6_K, Q6_K_PAIR_ALIGNED_ID, Q6_KPairAligned, block_dot::Int8MmaFormat,
+        Q4_0, Q4_K, Q6_K, Q6_K_PAIR_ALIGNED_ID, Q6_KPairAligned, block_dot::Int8MmaFormat,
     },
 };
 
@@ -160,6 +160,7 @@ fn launch_selected(
     activations: Option<CubeTensor>,
 ) -> bool {
     let launch = match format {
+        2 => launch::<Q4_0>,
         12 => launch::<Q4_K>,
         14 => launch::<Q6_K>,
         Q6_K_PAIR_ALIGNED_ID => launch::<Q6_KPairAligned>,
@@ -503,6 +504,10 @@ mod tests {
         values[0] = f32::INFINITY;
         values[32..64].fill(-127.0);
         values[64..96].fill(127.0);
+        for (i, word) in values[128..192].chunks_exact_mut(4).enumerate() {
+            word.fill((127 - i) as f32);
+        }
+        values[160..164].fill(-127.0);
         let bytes = values
             .into_iter()
             .flat_map(f32::to_le_bytes)
@@ -536,7 +541,15 @@ mod tests {
             &words[36..40],
             &[1.0f32.to_bits(), 4064.0f32.to_bits(), 0, 0]
         );
-        assert!(words[40..].iter().all(|&word| word == 0));
+        // Each lane loads [group 0 low, group 1 low, group 0 high, group 1 high].
+        for (lane, vector) in words[40..56].chunks_exact(4).enumerate() {
+            let code = |i: usize| u32::from_le_bytes([values[128 + 4 * i] as i8 as u8; 4]);
+            assert_eq!(
+                vector,
+                [code(lane), code(lane + 8), code(lane + 4), code(lane + 12)]
+            );
+        }
+        assert!(words[60..].iter().all(|&word| word == 0));
     }
 
     fn check_prefill<const TOKENS: usize, const ROWS: usize, const COLS: usize>(

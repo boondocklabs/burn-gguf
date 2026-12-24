@@ -19,7 +19,9 @@ pub(crate) use dispatch::{
     attention_prefill, draft_attention, flash_enabled, graph_rotate_and_cache, sigmoid_topk,
     supports_gqa, turnsense_causal,
 };
-pub(crate) use reference::{RotaryTable, attention_mask, partial_rotary};
+pub(crate) use reference::{
+    RotaryTable, apply_partial_rotary, attention_mask, partial_angles, partial_rotary,
+};
 
 /// Rotary coefficients shared by layers processing one input span.
 #[derive(Default)]

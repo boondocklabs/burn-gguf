@@ -316,3 +316,80 @@ fn dspark_preserves_token_offsets_and_config() -> anyhow::Result<()> {
     assert_eq!(joint.shape, [2560, 768]);
     Ok(())
 }
+
+#[test]
+fn qwen4_keeps_fused_experts_and_integer_lookup_metadata() -> anyhow::Result<()> {
+    use burn_gguf::{ChatMessage, GenerationOptions, model::chat_template::ChatTemplate};
+    let dir = tempfile::tempdir()?;
+    let root = dir.path();
+    let mut profile: serde_json::Value =
+        serde_json::from_str(include_str!("../profiles/qwen4-35b-a3b.json"))?;
+    // Exercise the production conversion with small stacks instead of 35B weights.
+    profile["required_shapes"] = serde_json::json!({});
+    let profile_path = root.join("small.json");
+    fs::write(&profile_path, serde_json::to_vec(&profile)?)?;
+    fs::write(root.join("config.json"), "{}")?;
+    let table = profile["detect"].as_str().unwrap();
+    let multipliers = profile["i64_tensors"][0].as_str().unwrap();
+    let experts = "model.language_model.layers.0.mlp.experts.gate_up_proj";
+    let values = half::bf16::from_f32(1.0).to_le_bytes().repeat(2 * 4 * 32);
+    let ints = i64::MAX.to_le_bytes().repeat(3);
+    let inputs = [
+        (table, TensorView::new(Dtype::BF16, vec![2, 128], &values)?),
+        (
+            experts,
+            TensorView::new(Dtype::BF16, vec![2, 4, 32], &values)?,
+        ),
+        (multipliers, TensorView::new(Dtype::I64, vec![3], &ints)?),
+        (
+            "model.visual.x",
+            TensorView::new(Dtype::I64, vec![3], &ints)?,
+        ),
+        ("mtp.x", TensorView::new(Dtype::I64, vec![3], &ints)?),
+    ];
+    fs::write(root.join("model.safetensors"), serialize(inputs, None)?)?;
+    let output = root.join("qwen4.gguf");
+    let result = Command::new(env!("CARGO_BIN_EXE_quantize"))
+        .arg(root)
+        .arg("--profile")
+        .arg(profile_path)
+        .arg("-o")
+        .arg(&output)
+        .output()?;
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    let loader = GgufLoader::open(output.to_str().unwrap())?;
+    assert_eq!(loader.model().tensors().len(), 3);
+    assert_eq!(loader.tensor_info(experts)?.shape, [32, 4, 2]);
+    assert_eq!(loader.tensor_info(experts)?.kind, GGMLType::Q4_0 as u32);
+    assert_eq!(loader.tensor_info(table)?.kind, GGMLType::Q8_0 as u32);
+    assert_eq!(loader.packed_tensor_bytes(multipliers)?, ints);
+    let template = ChatTemplate::from_gguf(&loader)?;
+    let history = [ChatMessage {
+        assistant: false,
+        text: "Hello".into(),
+        reasoning: String::new(),
+    }];
+    for thinking in [false, true] {
+        let prompt = template.render(
+            &history,
+            "",
+            GenerationOptions {
+                thinking: Some(thinking),
+                ..Default::default()
+            },
+        )?;
+        let effort = if thinking { "high" } else { "off" };
+        let close = if thinking { "" } else { "</think>" };
+        assert_eq!(
+            prompt,
+            format!(
+                "<|im_start|>system\nReasoning effort is set to {effort}.<|im_end|>\n<|im_start|>user\nHello<|im_end|>\n<|im_start|>assistant\n<think>{close}"
+            )
+        );
+    }
+    Ok(())
+}

@@ -73,6 +73,19 @@ pub(crate) fn partial_rotary(
     let device = x.device();
     let x = x.reshape([batch, seq, heads, dim]);
     let half = rotary / 2;
+    let (cos, sin) = partial_angles(seq, rotary, position, stride, base);
+    let table = |data| Tensor::<4>::from_data(TensorData::new(data, [1, seq, 1, half]), &device);
+    apply_partial_rotary(x, table(cos), table(sin))
+}
+
+pub(crate) fn partial_angles(
+    seq: usize,
+    rotary: usize,
+    position: usize,
+    stride: usize,
+    base: f64,
+) -> (Vec<f32>, Vec<f32>) {
+    let half = rotary / 2;
     let frequency: Vec<_> = (0..half)
         .map(|pair| base.powf(-2.0 * pair as f64 / rotary as f64))
         .collect();
@@ -85,9 +98,13 @@ pub(crate) fn partial_rotary(
             sin.push(s as f32);
         }
     }
-    let table = |data| Tensor::<4>::from_data(TensorData::new(data, [1, seq, 1, half]), &device);
-    let cos = table(cos);
-    let sin = table(sin);
+    (cos, sin)
+}
+
+pub(crate) fn apply_partial_rotary(x: Tensor<4>, cos: Tensor<4>, sin: Tensor<4>) -> Tensor<4> {
+    let [batch, seq, heads, dim] = x.dims();
+    let half = cos.dims()[3];
+    let rotary = 2 * half;
     let a = x.clone().slice([0..batch, 0..seq, 0..heads, 0..half]);
     let b = x.clone().slice([0..batch, 0..seq, 0..heads, half..rotary]);
     let first = a.clone() * cos.clone() - b.clone() * sin.clone();

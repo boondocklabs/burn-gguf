@@ -1,0 +1,33 @@
+{
+  "detect": "model.language_model.layers.1.ple.ple_embedding.ngram_embedding.shard_0.weight",
+  "layout": "qwen4",
+  "matrix": "Q8_0",
+  "experts": "Q4_0",
+  "required_shapes": {
+    "model.language_model.embed_tokens.weight": [248320, 2048],
+    "lm_head.weight": [248320, 2048],
+    "model.language_model.layers.1.ple.ple_embedding.ngram_embedding.shard_127.weight": [1250028, 128],
+    "model.language_model.layers.0.mlp.experts.gate_up_proj": [256, 1024, 2048],
+    "model.language_model.layers.39.mlp.experts.down_proj": [256, 2048, 512],
+    "model.language_model.layers.39.self_attn.q_proj.weight": [8192, 2048]
+  },
+  "skip_prefixes": ["model.visual.", "mtp."],
+  "i64_tensors": [
+    "model.language_model.layers.1.ple.ple_embedding.layer_multipliers",
+    "model.language_model.layers.1.ple.ple_embedding.ngram_heads_offsets",
+    "model.language_model.layers.1.ple.ple_embedding.ngram_heads_vocab_sizes"
+  ],
+  "files": {"qwen4.config": "config.json"},
+  "metadata": {
+    "general.architecture": "qwen4",
+    "general.name": "Qwen4-35B-A3B",
+    "qwen4.block_count": 40,
+    "qwen4.embedding_length": 2048,
+    "qwen4.context_length": 1048576,
+    "qwen4.expert_count": 256,
+    "qwen4.expert_used_count": 8,
+    "qwen4.attention.head_count": 16,
+    "qwen4.attention.head_count_kv": 2,
+    "tokenizer.chat_template": "{{ '<|im_start|>system\\nReasoning effort is set to ' ~ ('high' if enable_thinking else 'off') ~ '.<|im_end|>\\n' }}{% for m in messages %}{{ '<|im_start|>' ~ m.role ~ '\\n' }}{% if m.role == 'assistant' %}{{ '<think></think>' }}{% endif %}{{ m.content ~ '<|im_end|>\\n' }}{% endfor %}{{ '<|im_start|>assistant\\n<think>' }}{% if not enable_thinking %}{{ '</think>' }}{% endif %}"
+  }
+}

@@ -10,7 +10,7 @@ use crate::{
     },
     quantized_format::{
         PackedTensor, QuantFormat,
-        gguf::{F32, Q4_K, Q6_K, Q6_K_PAIR_ALIGNED_ID, Q6_KPairAligned},
+        gguf::{F32, Q4_K, Q6_K, Q6_K_PAIR_ALIGNED_ID, Q6_KPairAligned, Q8_0},
     },
 };
 
@@ -48,6 +48,7 @@ pub(in crate::packed) fn prepare_weights(
     columns: usize,
 ) -> (CubeTensor, CubeTensor) {
     let pack = match format {
+        8 => operand::<Q8_0>,
         12 => operand::<Q4_K>,
         14 => operand::<Q6_K>,
         Q6_K_PAIR_ALIGNED_ID => operand::<Q6_KPairAligned>,
@@ -188,12 +189,32 @@ pub(in crate::packed) fn matmul(
     let factor = if wide { 2 } else { 1 };
     let columns = lhs.meta.shape()[1] * 4;
     let rows = rhs.meta.shape()[0];
+    // The default tile launches only eight blocks for 512 tokens and
+    // <= 32 outputs. On Ada use one warp per narrow tile and reuse the
+    // shared memory budget for a longer K stage.
+    let full_ada = !wide
+        && tokens.is_multiple_of(BLOCK_TOKENS)
+        && lhs.client.properties().identity.fingerprint == "ptx_sm89";
+    let (row_warps, token_warps, row_tiles, token_tiles, steps) = if full_ada && rows <= 256 {
+        let token_tiles = if rows <= 32 { 1 } else { 2 };
+        (1, 1, 1, token_tiles, 8)
+    } else {
+        (
+            ROW_WARPS,
+            TOKEN_WARPS,
+            ROW_TILES * factor,
+            TOKEN_TILES,
+            STAGE_STEPS / factor,
+        )
+    };
+    let block_rows = row_warps * row_tiles * TENSOR_CORE_ROWS;
+    let block_tokens = token_warps * token_tiles * TENSOR_CORE_TOKENS;
     let out = output(&lhs, tokens, rows);
     unsafe {
         matmul_fp8_prefill::launch_unchecked::<e4m3>(
             &out.client,
-            grid(rows.div_ceil(BLOCK_ROWS * factor) * tokens.div_ceil(BLOCK_TOKENS)),
-            CubeDim::new_1d((ROW_WARPS * TOKEN_WARPS * 32) as u32),
+            grid(rows.div_ceil(block_rows) * tokens.div_ceil(block_tokens)),
+            CubeDim::new_1d((row_warps * token_warps * 32) as u32),
             lhs.into_tensor_arg(),
             rhs.into_tensor_arg(),
             lhs_scales.into_tensor_arg(),
@@ -201,12 +222,12 @@ pub(in crate::packed) fn matmul(
             out.clone().into_tensor_arg(),
             rows,
             columns,
-            ROW_WARPS,
-            TOKEN_WARPS,
-            ROW_TILES * factor,
-            TOKEN_TILES,
-            STAGE_STEPS / factor,
-            wide,
+            row_warps,
+            token_warps,
+            row_tiles,
+            token_tiles,
+            steps,
+            wide || full_ada,
         );
     }
     out

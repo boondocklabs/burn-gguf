@@ -35,6 +35,7 @@ mod decode_q4;
 mod decode_q6;
 mod q8_gemm;
 pub(super) mod routed_iq;
+pub(super) mod routed_q4;
 use super::{
     matrix8::{self, supports_matrix},
     portable,

@@ -22,6 +22,9 @@ pub struct AttentionCache {
     pub(crate) len: usize,
     pub(crate) graph_position: Option<Tensor<1, Int>>,
     pub(crate) graph_keys: usize,
+    // Prefill into graph-owned storage uses in-place KV writes but normal
+    // batched attention, with the chunk offset known at dispatch time.
+    pub(super) graph_prefill: bool,
 }
 impl AttentionCache {
     fn prefix(tensor: Tensor<4>, len: usize) -> Tensor<4> {
@@ -60,6 +63,7 @@ impl AttentionCache {
             dispatch_generation: 0,
             graph_position: None,
             graph_keys: 0,
+            graph_prefill: false,
         }
     }
 }
@@ -325,7 +329,14 @@ impl NorthAttention {
         }
         if let Some(cache) = past.as_mut() {
             if let Some(positions) = cache.graph_position.clone() {
-                assert!(cache.capacity >= cache.graph_keys + seq - 1);
+                if cache.graph_prefill {
+                    assert!(
+                        position + seq <= cache.capacity
+                            || (self.window > 0 && cache.capacity >= self.window + seq - 1)
+                    );
+                } else {
+                    assert!(cache.capacity >= cache.graph_keys + seq - 1);
+                }
                 if self.use_rope {
                     (q, cache.k, cache.v) = kernels::graph_rotate_and_cache(
                         q,
@@ -345,6 +356,27 @@ impl NorthAttention {
                         positions.clone(),
                         0.0,
                     );
+                }
+                if cache.graph_prefill {
+                    let start = if self.window == 0 {
+                        0
+                    } else {
+                        position.saturating_sub(self.window - 1)
+                    };
+                    let ctx = kernels::attention_prefill(
+                        q,
+                        cache.k.clone(),
+                        cache.v.clone(),
+                        self.num_heads,
+                        self.num_kv_heads,
+                        self.head_dim,
+                        position,
+                        start,
+                        self.window,
+                        position + seq - start,
+                        self.flash_prefill,
+                    );
+                    return Ok(self.o_proj.forward(ctx));
                 }
                 let ctx = kernels::graph_attention(
                     q,
@@ -448,6 +480,30 @@ impl NorthAttention {
         *past = Some(cache);
         Ok(self.o_proj.forward(ctx))
     }
+    #[cfg(all(feature = "north-facet", feature = "cuda"))]
+    pub(super) fn empty_graph_cache(
+        &self,
+        bound: usize,
+        chunk: usize,
+        device: &Device,
+    ) -> AttentionCache {
+        let capacity = if self.window == 0 {
+            bound
+        } else {
+            // Preserve earlier keys while a whole chunk writes across wrap.
+            bound.min(self.window.saturating_add(chunk - 1))
+        };
+        AttentionCache::empty(
+            1,
+            self.num_kv_heads,
+            self.head_dim,
+            capacity,
+            0,
+            device,
+            self.kv_cache_f16,
+        )
+    }
+
     pub(crate) fn prepare_graph_cache(
         &self,
         cache: &mut Option<AttentionCache>,
@@ -548,6 +604,7 @@ impl NorthAttention {
             dispatch_generation: 0,
             graph_position: None,
             graph_keys: 0,
+            graph_prefill: false,
         });
         let groups = self.num_heads / self.num_kv_heads;
         // Represent the query heads sharing one KV head as extra query rows.
@@ -656,6 +713,47 @@ mod tests {
             .unwrap();
         for (a, b) in full.iter().zip(cached) {
             assert!((a - b).abs() < 1e-4, "prefill {a} != cached {b}");
+        }
+        #[cfg(all(feature = "north-facet", feature = "cuda"))]
+        if crate::target::Target::of(&device) == crate::target::Target::Cuda {
+            // Window two, chunks of two: the fourth write wraps to slot zero.
+            // Read the final token via a separate view of the original buffers.
+            let mut bound = Some(attn.empty_graph_cache(4, 2, &device));
+            assert_eq!(bound.as_ref().unwrap().capacity, 3);
+            let mut pieces = Vec::new();
+            for start in [0, 2] {
+                let pos = Tensor::<1, Int>::from_data([start as i32], &device);
+                attn.prepare_graph_cache(&mut bound, pos, start, 4, false);
+                let mut batch = bound.clone();
+                batch.as_mut().unwrap().graph_prefill = true;
+                pieces.push(attn.forward_cached(
+                    input.clone().slice([0..1, start..start + 2, 0..4]),
+                    &device,
+                    start,
+                    &mut batch,
+                ));
+            }
+            let result = Tensor::cat(pieces, 1)
+                .to_data()
+                .try_to_vec::<f32>()
+                .unwrap();
+            for (a, b) in full.iter().zip(result) {
+                assert!((a - b).abs() < 1e-4);
+            }
+            let pos = Tensor::<1, Int>::from_data([3i32], &device);
+            attn.prepare_graph_cache(&mut bound, pos, 3, 4, false);
+            let last = attn.forward_cached(
+                input.clone().slice([0..1, 3..4, 0..4]),
+                &device,
+                3,
+                &mut bound,
+            );
+            for (a, b) in full[12..]
+                .iter()
+                .zip(last.to_data().try_to_vec::<f32>().unwrap())
+            {
+                assert!((a - b).abs() < 1e-4);
+            }
         }
         let mut half_attn = attn.clone();
         half_attn.kv_cache_f16 = true;

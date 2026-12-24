@@ -7,6 +7,7 @@ use burn_cubecl::{CubeBackend, kernel::into_contiguous, tensor::CubeTensor};
 use cubecl::prelude::*;
 
 const THREADS: u32 = 128;
+const CONV_TOKENS: usize = 32;
 
 pub fn conv(
     x: BurnTensor<3>,
@@ -152,7 +153,10 @@ impl QwenBackend for CubeBackend {
         unsafe {
             convolution::launch_unchecked(
                 &x.client,
-                CubeCount::new_1d(channels.div_ceil(THREADS as usize) as u32),
+                CubeCount::new_2d(
+                    channels.div_ceil(THREADS as usize) as u32,
+                    seq.div_ceil(CONV_TOKENS).max(1) as u32,
+                ),
                 CubeDim::new_1d(THREADS),
                 x.clone().into_tensor_arg(),
                 weights.into_tensor_arg(),
@@ -206,6 +210,40 @@ impl QwenBackend for CubeBackend {
         let plane = hardware.plane_size_max as usize;
         assert!(plane > 0 && dim.is_multiple_of(plane));
         let planes = THREADS as usize / plane;
+        // Each head shares its normalized Q/K and gates across all 128
+        // columns. Keep the single-pass kernel for short sequences and decode.
+        if grouped != 0 && seq >= 32 && dim == 128 && plane == 32 && vh == 2 * kh {
+            let prepared = empty(&qkv, Shape::new([kh, seq, 2 * dim + 4]));
+            unsafe {
+                prepare_delta::launch_unchecked(
+                    &qkv.client,
+                    CubeCount::new_1d((kh * seq).div_ceil(planes) as u32),
+                    CubeDim::new_1d(THREADS),
+                    qkv.clone().into_tensor_arg(),
+                    alpha.into_tensor_arg(),
+                    beta.into_tensor_arg(),
+                    a.into_tensor_arg(),
+                    bias.into_tensor_arg(),
+                    prepared.clone().into_tensor_arg(),
+                    seq,
+                    kh,
+                    eps as f32,
+                );
+                recurrence_prepared::launch_unchecked(
+                    &qkv.client,
+                    CubeCount::new_1d((vh * dim / planes) as u32),
+                    CubeDim::new_1d(THREADS),
+                    qkv.clone().into_tensor_arg(),
+                    prepared.into_tensor_arg(),
+                    state.into_tensor_arg(),
+                    next_state.clone().into_tensor_arg(),
+                    output.clone().into_tensor_arg(),
+                    seq,
+                    vh,
+                );
+            }
+            return (output, next_state);
+        }
         unsafe {
             recurrence::launch_unchecked(
                 &qkv.client,
@@ -243,17 +281,26 @@ fn convolution(
     channels: usize,
     #[comptime] width: usize,
 ) {
-    let channel = ABSOLUTE_POS as usize;
+    let channel = (CUBE_POS_X * CUBE_DIM_X + UNIT_POS_X) as usize;
     if channel >= channels {
         terminate!();
     }
     let history_width = comptime!(width - 1);
+    // A tile is longer than the maximum convolution width (16), so each
+    // tile after the first can read its entire history from the input.
+    // Only the final tile writes the cache, even on a partial tile.
+    let start = CUBE_POS_Y as usize * CONV_TOKENS;
+    let end = usize::min(start + CONV_TOKENS, seq);
     let mut previous = Array::<f32>::new(history_width);
     #[unroll]
     for j in 0..history_width {
-        previous[j] = history[channel * history_width + j];
+        previous[j] = if start == 0 {
+            history[channel * history_width + j]
+        } else {
+            input[(start - history_width + j) * channels + channel]
+        };
     }
-    for token in 0..seq {
+    for token in start..end {
         let index = token * channels + channel;
         let value = input[index];
         let mut sum = 0.0f32;
@@ -269,9 +316,114 @@ fn convolution(
         }
         previous[history_width - 1] = value;
     }
+    if end != seq {
+        terminate!();
+    }
     #[unroll]
     for j in 0..history_width {
         next_history[channel * history_width + j] = previous[j];
+    }
+}
+
+/// One plane per (key head, token). Store consecutive tokens together
+/// for the time loop and keep the decode kernel's reduction order.
+/// Pack each lane's four coordinates together so the time loop can
+/// load them in one vector without changing the reduction order.
+/// Each 260-float row holds Q[128], K[128] and a (decay, beta) pair
+/// for each of the two value heads sharing this key head.
+#[cube(launch_unchecked)]
+fn prepare_delta(
+    qkv: &Tensor<f32>,
+    alpha: &Tensor<f32>,
+    beta: &Tensor<f32>,
+    a: &Tensor<f32>,
+    bias: &Tensor<f32>,
+    prepared: &mut Tensor<f32>,
+    seq: usize,
+    kh: usize,
+    epsilon: f32,
+) {
+    let row = ABSOLUTE_POS as usize / 32;
+    if row >= seq * kh {
+        terminate!();
+    }
+    let lane = UNIT_POS_PLANE as usize;
+    let head = row / seq;
+    let token = row % seq;
+    let base = (token * 4 * kh + head) * 128 + lane;
+    #[unroll]
+    for part in 0..2usize {
+        let mut v = Array::<f32>::new(4usize);
+        let mut norm = 0.0f32;
+        #[unroll]
+        for r in 0..4usize {
+            let x = qkv[base + part * kh * 128 + r * 32];
+            v[r] = x;
+            norm += x * x;
+        }
+        let inv = 1.0f32 / f32::max(plane_sum(norm), epsilon * epsilon).sqrt();
+        #[unroll]
+        for r in 0..4usize {
+            prepared[row * 260 + part * 128 + lane * 4 + r] = v[r] * inv;
+        }
+    }
+    if lane < 2 {
+        let h = head * 2 + lane;
+        let g = token * kh * 2 + h;
+        let x = alpha[g] + bias[h];
+        let softplus = f32::max(x, 0.0f32) + (1.0f32 + (-x.abs()).exp()).ln();
+        prepared[row * 260 + 256 + lane * 2] = (a[h] * softplus).exp();
+        prepared[row * 260 + 257 + lane * 2] = 1.0f32 / (1.0f32 + (-beta[g]).exp());
+    }
+}
+
+#[cube(launch_unchecked)]
+fn recurrence_prepared(
+    qkv: &Tensor<f32>,
+    prepared: &Tensor<Vector<f32, Const<4>>>,
+    state: &Tensor<f32>,
+    next_state: &mut Tensor<f32>,
+    output: &mut Tensor<f32>,
+    seq: usize,
+    vh: usize,
+) {
+    let coordinate = ABSOLUTE_POS as usize / 32;
+    let lane = UNIT_POS_PLANE as usize;
+    let head = coordinate / 128;
+    let mut s = Array::<f32>::new(4usize);
+    #[unroll]
+    for r in 0..4usize {
+        s[r] = state[coordinate * 128 + r * 32 + lane];
+    }
+    for token in 0..seq {
+        let row = (head / 2 * seq + token) * 65;
+        let query = prepared[row + lane];
+        let key = prepared[row + 32 + lane];
+        let gates = prepared[row + 64];
+        let decay = select(head % 2 == 0, gates.extract(0usize), gates.extract(2usize));
+        let beta = select(head % 2 == 0, gates.extract(1usize), gates.extract(3usize));
+        // Q and K together occupy the first half of each packed token.
+        let value = qkv[(2 * token + 1) * vh * 128 + coordinate];
+        let mut predicted = 0.0f32;
+        #[unroll]
+        for r in 0..4usize {
+            predicted += s[r] * key.extract(r);
+        }
+        let delta = (value - decay * plane_sum(predicted)) * beta;
+        let mut result = 0.0f32;
+        #[unroll]
+        for r in 0..4usize {
+            s[r] = decay * s[r] + key.extract(r) * delta;
+            result += s[r] * query.extract(r);
+        }
+        let result = plane_sum(result);
+        if lane == 0 {
+            output[token * vh * 128 + coordinate] = result / 128.0f32.sqrt();
+        }
+    }
+    #[unroll]
+    for r in 0..4usize {
+        next_state[coordinate * 128 + r * 32 + lane] = s[r];
     }
 }
 
@@ -379,7 +531,7 @@ mod tests {
     #[ignore = "requires CubeCL"]
     fn qwen35_convolution_matches_cpu_and_chunking() {
         let device = Device::default();
-        let seq = 7;
+        let seq = 65;
         let channels = 256;
         let width = 4;
         let x = data(seq * channels, 7);
@@ -436,7 +588,7 @@ mod tests {
     fn qwen35_delta_matches_cpu_and_chunking() {
         let device = Device::default();
         for dim in [32usize, 128] {
-            let seq = 7;
+            let seq = if dim == 128 { 33 } else { 7 };
             let (kh, vh) = if dim == 32 { (2, 4) } else { (16, 32) };
             let channels = (2 * kh + vh) * dim;
             let eps = 1e-6;

@@ -88,6 +88,22 @@ impl PrefillBackend for CubeBackend {
             DType::F32,
         );
         let block = CubeDim::new_1d(128);
+        if len == NORTH_WIDTH {
+            // Safety: one block covers all 2048 elements exactly. The input
+            // and weights are contiguous and the output is a fresh allocation.
+            unsafe {
+                rms_decode::launch_unchecked(
+                    &x.client,
+                    CubeCount::new_1d(1),
+                    block,
+                    x.clone().into_tensor_arg(),
+                    gamma.into_tensor_arg(),
+                    out.clone().into_tensor_arg(),
+                    epsilon as f32,
+                );
+            }
+            return out;
+        }
         let threads = len / NORTH_WIDTH * PLANE;
         // Each plane covers a complete row. Padded planes exit before loading.
         unsafe {
@@ -132,6 +148,45 @@ impl PrefillBackend for CubeBackend {
             );
         }
         out
+    }
+}
+
+// One warp per component of the prefill float4 reduction. Keep only
+// 16 scalars live per lane and preserve the FMA and plane reduction order.
+#[cube(launch_unchecked)]
+fn rms_decode(x: &Tensor<f32>, gamma: &Tensor<f32>, out: &mut Tensor<f32>, epsilon: f32) {
+    let warp = PLANE_POS as usize;
+    let lane = UNIT_POS_PLANE as usize;
+    // Coalesce the 16 loads/stores per lane. Transpose the 128 partial
+    // sums only once, before reducing in the same order as float4 prefill.
+    let base = UNIT_POS_X as usize;
+    let mut partial = Shared::<[f32]>::new_slice(PLANE * VECTOR_WIDTH);
+    let mut parts = Shared::<[f32]>::new_slice(VECTOR_WIDTH);
+    let mut acc = 0.0f32;
+    let mut values = Array::<f32>::new(STEPS);
+    #[unroll]
+    for i in 0..STEPS {
+        let v = x[base + i * PLANE * VECTOR_WIDTH];
+        values[i] = v;
+        acc = fma(v, v, acc);
+    }
+    partial[base] = acc;
+    sync_cube();
+    let reduced = plane_sum(partial[lane * VECTOR_WIDTH + warp]);
+    if lane == 0 {
+        parts[warp] = reduced;
+    }
+    sync_cube();
+    let mut sum = 0.0f32;
+    #[unroll]
+    for j in 0..VECTOR_WIDTH {
+        sum += parts[j];
+    }
+    let rms = f32::sqrt(sum / comptime!(NORTH_WIDTH as f32) + epsilon);
+    #[unroll]
+    for i in 0..STEPS {
+        let idx = base + i * PLANE * VECTOR_WIDTH;
+        out[idx] = values[i] / rms * gamma[idx];
     }
 }
 
@@ -261,7 +316,14 @@ mod tests {
     #[ignore = "requires CUDA"]
     fn prefill_sigmoid_topk_matches_burn_cuda() {
         let device = Device::cuda(0);
-        for (tokens, experts, count) in [(128, 128, 8), (1024, 128, 8), (33, 65, 5)] {
+        for (tokens, experts, count) in [
+            (1, 128, 8),
+            (2, 128, 8),
+            (8, 128, 8),
+            (128, 128, 8),
+            (1024, 128, 8),
+            (33, 65, 5),
+        ] {
             let values = (0..tokens * experts)
                 .map(|i| match i % 257 {
                     0 => f32::INFINITY,

@@ -63,7 +63,7 @@ pub(in crate::packed) fn launch_routed_down(
             ids.into_tensor_arg(),
             weights.into_tensor_arg(),
             output.clone().into_tensor_arg(),
-            tokens > 1 && format == 12 && can_vectorize(&packed),
+            format == 12 && can_vectorize(&packed),
             tokens == 2 && rows.is_multiple_of(64) && format != 12,
             rows,
             columns,
@@ -122,6 +122,16 @@ pub(in crate::packed) fn launch_qkv(
     true
 }
 
+fn half_words(packed: &CubeTensor) -> CubeTensor {
+    CubeTensor::new_contiguous(
+        packed.client.clone(),
+        packed.device.clone(),
+        super::Shape::new([packed.meta.num_elements() / 2]),
+        packed.handle.clone(),
+        super::DType::U16,
+    )
+}
+
 pub(in crate::packed) fn launch_pair(
     input: &CubeTensor,
     weights: [&CubeTensor; 2],
@@ -129,6 +139,31 @@ pub(in crate::packed) fn launch_pair(
     columns: usize,
     format: u32,
 ) -> bool {
+    if format == super::GGMLType::Q8_0 as u32
+        && columns.is_multiple_of(128)
+        && weights.iter().all(|w| word_aligned(w))
+    {
+        let [a, b] = outputs.map(|o| o.meta.num_elements());
+        // Each 32-lane plane owns one output. The last block may
+        // contain idle planes, which exit before reading either weight.
+        unsafe {
+            kernel::block_matvec::matvec_q8_pair::launch_unchecked(
+                &input.client,
+                matvec_grid(input, (a + b).div_ceil(THREADS / PLANE)),
+                CubeDim::new_1d(THREADS as u32),
+                input.clone().into_tensor_arg(),
+                half_words(weights[0]).into_tensor_arg(),
+                half_words(weights[1]).into_tensor_arg(),
+                outputs[0].clone().into_tensor_arg(),
+                outputs[1].clone().into_tensor_arg(),
+                a,
+                b,
+                columns,
+                can_vectorize(input),
+            );
+        }
+        return true;
+    }
     let launch = match format {
         12 => launch_dense_pair::<Q4_K>,
         14 => launch_dense_pair::<Q6_K>,
@@ -170,13 +205,7 @@ pub(super) fn try_launch(
             .features()
             .supports_type(cubecl::ir::FloatKind::F16)
     {
-        let words = CubeTensor::new_contiguous(
-            packed.client.clone(),
-            packed.device.clone(),
-            super::Shape::new([packed.meta.num_elements() / 2]),
-            packed.handle.clone(),
-            super::DType::U16,
-        );
+        let words = half_words(packed);
         // The packed dispatch checks storage bounds. Each plane reads whole
         // 128-column tiles, and extra planes exit before accessing storage.
         unsafe {
@@ -205,6 +234,7 @@ pub(super) fn try_launch(
                     rows,
                     columns,
                     input.meta.shape()[0],
+                    crate::target::Target::cube(&input.device) == crate::target::Target::Cuda,
                     can_vectorize(input),
                 );
             }

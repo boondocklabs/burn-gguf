@@ -2325,3 +2325,236 @@ fn q4_decode_and_mixer_match_host() {
         assert_eq!(floats(w.matmul(x, 0).into_data()), expected);
     }
 }
+
+#[cfg(feature = "cuda")]
+#[test]
+#[ignore = "requires CUDA"]
+fn paired_q8_decode_matches_individual_cuda() {
+    let device = Device::cuda(0);
+    for (cols, rows, other) in [(8192usize, 256usize, 4usize), (2048, 256, 1), (384, 7, 3)] {
+        let make = |n: usize, seed: usize| {
+            let mut raw = vec![0u8; n * cols / 32 * 34];
+            for (i, block) in raw.chunks_exact_mut(34).enumerate() {
+                block[..2]
+                    .copy_from_slice(&half::f16::from_f32((i % 7 + 1) as f32 / 256.).to_le_bytes());
+                for (j, q) in block[2..].iter_mut().enumerate() {
+                    *q = (seed + i * 23 + j * 47) as u8;
+                }
+            }
+            PackedWeight::from_gguf(&raw, Shape::new([n, cols]), 8, &device)
+                .unwrap()
+                .with_typed_kernels(TensorCoreMode::Prefill)
+        };
+        let left = make(rows, 17);
+        let right = make(other, 123);
+        let input = Tensor::<2>::from_data(
+            TensorData::new(
+                (0..cols)
+                    .map(|i| (i % 31) as f32 / 16. - 1.)
+                    .collect::<Vec<_>>(),
+                [1, cols],
+            ),
+            &device,
+        );
+        let (a, b) = left.decode_pair(&right, input.clone());
+        for (actual, weight) in [(a, left), (b, right)] {
+            assert_eq!(
+                floats(actual.into_data()),
+                floats(weight.matmul(input.clone(), 0).into_data())
+            );
+        }
+    }
+}
+
+#[cfg(feature = "cuda")]
+#[test]
+#[ignore = "requires CUDA"]
+fn q4_0_routed_decode_and_prefill_match_host_cuda() {
+    check_q4_routes(TensorCoreMode::Prefill);
+}
+
+#[cfg(feature = "cuda")]
+#[test]
+#[ignore = "requires CUDA INT8 tensor cores"]
+fn q4_0_routed_int8_matches_block_reference_cuda() {
+    check_q4_routes(TensorCoreMode::QuantizedPrefill);
+}
+
+#[cfg(feature = "cuda")]
+#[test]
+#[ignore = "requires CUDA INT8 tensor cores"]
+fn q4_0_int8_qwen4_route_groups_cuda() {
+    let device = Device::cuda(0);
+    // Every expert has a distinct constant weight. Exercise a hot expert
+    // spanning many groups as well as partially filled groups.
+    let mut raw = Vec::new();
+    for expert in 0..256 {
+        let scale = half::f16::from_f32((expert + 1) as f32 / 256.);
+        for _ in 0..16 * 8 {
+            raw.extend_from_slice(&scale.to_le_bytes());
+            raw.extend_from_slice(&[0x99; 16]);
+        }
+    }
+    let weight = PackedWeight::from_gguf(
+        &raw,
+        Shape::new([256, 16, 256]),
+        gguf_rs::GGMLType::Q4_0 as u32,
+        &device,
+    )
+    .unwrap()
+    .with_typed_kernels(TensorCoreMode::QuantizedPrefill);
+    for tokens in [512, 513] {
+        let routes: Vec<i32> = (0..tokens * 8)
+            .map(|i| if i % 8 == 0 { 0 } else { (1 + i % 255) as i32 })
+            .collect();
+        let ids = Tensor::from_data(TensorData::new(routes.clone(), [tokens, 8]), &device);
+        let input = Tensor::ones([tokens, 256], &device);
+        let output = floats(weight.routed_matmul(input, ids, false).into_data());
+        assert_eq!(output.len(), routes.len() * 16);
+        for (row, expert) in output.chunks_exact(16).zip(routes) {
+            assert!(row.iter().all(|v| (*v - (expert + 1) as f32).abs() < 1e-4));
+        }
+    }
+}
+
+#[cfg(feature = "cuda")]
+fn check_q4_routes(mode: TensorCoreMode) {
+    let device = Device::cuda(0);
+    let rows = 12;
+    let experts = 4;
+    for (cols, expanded) in [(2048usize, false), (512, true)] {
+        let mut raw = vec![0u8; experts * rows * cols / 32 * 18];
+        for (i, block) in raw.chunks_exact_mut(18).enumerate() {
+            let scale = (i % 13 + 1) as f32 / if i % 3 == 0 { -256. } else { 256. };
+            block[..2].copy_from_slice(&half::f16::from_f32(scale).to_le_bytes());
+            for (j, byte) in block[2..].iter_mut().enumerate() {
+                *byte = (i * 17 + j * 29) as u8;
+            }
+        }
+        let shape = Shape::new([experts, rows, cols]);
+        let dense = floats(decode_tensor(&raw, shape.clone(), gguf_rs::GGMLType::Q4_0).unwrap());
+        let weights = PackedWeight::from_gguf(&raw, shape, gguf_rs::GGMLType::Q4_0 as u32, &device)
+            .unwrap()
+            .with_typed_kernels(mode);
+        // Multiple groups for expert 3, a partial group, repeated IDs
+        // and invalid IDs exercise both input layouts and the scatter.
+        let routes = [
+            3i32, 0, 3, -1, 1, 3, 4, 3, 3, 0, 1, 3, 3, 3, 3, 3, 3, -2, 0, 0,
+        ];
+        let routes = routes.repeat(26);
+        for tokens in [1, 2, 5, 25, 129] {
+            let routes = &routes[..tokens * 4];
+            let n = if expanded { routes.len() } else { tokens };
+            let values: Vec<_> = (0..n * cols)
+                .map(|i| ((i * 19 % 31) as f32 - 15.) / 16.)
+                .collect();
+            let x = Tensor::from_data(TensorData::new(values.clone(), [n, cols]), &device);
+            let ids = Tensor::from_data(TensorData::new(routes.to_vec(), [tokens, 4]), &device);
+            let result = floats(weights.routed_matmul(x, ids, expanded).into_data());
+            let mut values = values;
+            if mode == TensorCoreMode::QuantizedPrefill && tokens > 1 {
+                for block in values.chunks_exact_mut(32) {
+                    let scale = block.iter().map(|v| v.abs()).fold(0f32, f32::max) / 127.;
+                    for v in block {
+                        *v = (*v / scale).round_ties_even() * scale;
+                    }
+                }
+            }
+            for (r, &id) in routes.iter().enumerate() {
+                for row in 0..rows {
+                    let y = result[r * rows + row];
+                    if id < 0 || id as usize >= experts {
+                        assert!(y.is_nan());
+                        continue;
+                    }
+                    let w = (id as usize * rows + row) * cols;
+                    let offset = if expanded { r * cols } else { r / 4 * cols };
+                    let expected: f32 = (0..cols).map(|i| dense[w + i] * values[offset + i]).sum();
+                    if mode == TensorCoreMode::QuantizedPrefill && tokens > 1 {
+                        assert!(
+                            (y - expected).abs() < 0.0001,
+                            "{y} vs {expected} at {r},{row}"
+                        );
+                    } else {
+                        assert_eq!(y, expected);
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[cfg(feature = "cuda")]
+#[test]
+#[ignore = "requires FP8 tensor cores"]
+fn q8_0_fp8_dense_prefill_matches_exact_rows_cuda() {
+    let device = Device::cuda(0);
+    let DispatchDevice::Cube(cube) = device.as_dispatch() else {
+        unreachable!()
+    };
+    if !typed::fp8::supports(&cube.client(), 256) {
+        return;
+    }
+    // Use exact E4M3 ratios with varying signs and a zero weight row.
+    let mut raw = vec![0u8; 65 * 8 * 34];
+    for (i, block) in raw.chunks_exact_mut(34).enumerate() {
+        let row = i / 8;
+        let scale = if row == 0 {
+            0.
+        } else {
+            (row % 5 + 1) as f32 / 128.
+        };
+        block[..2].copy_from_slice(&half::f16::from_f32(scale).to_le_bytes());
+        for (j, v) in block[2..].iter_mut().enumerate() {
+            *v = ([0i8, 32, -64, 16, -8][(j + i) % 5]) as u8;
+        }
+    }
+    let load = |mode| {
+        PackedWeight::from_gguf(&raw, Shape::new([65, 256]), 8, &device)
+            .unwrap()
+            .with_typed_kernels(mode)
+    };
+    let fast = load(TensorCoreMode::Fp8Prefill);
+    let reference = load(TensorCoreMode::Prefill);
+    assert!(fast.prefill_fp8(65, &device).is_some());
+    // One-hot inputs isolate every cached weight, independently of
+    // accumulation rounding. Compare them directly with the GGUF decoder.
+    let dense =
+        floats(decode_tensor(&raw, Shape::new([65, 256]), gguf_rs::GGMLType::Q8_0).unwrap());
+    let identity = Tensor::<2>::eye(256, &device);
+    // Narrow Ada tiles include a partial output tile for HC injection.
+    for rows in [4usize, 32, 65, 256] {
+        let data = raw.repeat(rows.div_ceil(65));
+        let shape = Shape::new([rows, 256]);
+        let data = &data[..rows * 8 * 34];
+        let weight = PackedWeight::from_gguf(data, shape.clone(), 8, &device)
+            .unwrap()
+            .with_typed_kernels(TensorCoreMode::Fp8Prefill);
+        let recovered = floats(weight.matmul(identity.clone(), 0).transpose().into_data());
+        let expected = floats(decode_tensor(data, shape, gguf_rs::GGMLType::Q8_0).unwrap());
+        assert_eq!(recovered.len(), expected.len());
+        for (a, b) in recovered.iter().zip(expected) {
+            assert!((a - b).abs() < 1e-6, "rows={rows}: {a} vs {b}");
+        }
+    }
+    for n in [1, 63, 65] {
+        let values = (0..n * 256)
+            .map(|i| [0f32, 0.25, -1., 0.5, -0.125, 1., 0.][i % 7])
+            .collect::<Vec<_>>();
+        let x = Tensor::from_data(TensorData::new(values.clone(), [n, 256]), &device);
+        let actual = floats(fast.matmul(x.clone(), 0).into_data());
+        let expected = floats(reference.matmul(x, 0).into_data());
+        if n < 64 {
+            assert_eq!(actual, expected);
+            continue;
+        }
+        // Use the same magnitude-relative MMA error bound as the FP8
+        // kernel reference test, including cancellation near zero.
+        for (i, (a, b)) in actual.iter().zip(expected).enumerate() {
+            let magnitude: f32 = (0..256)
+                .map(|k| (values[(i / 65) * 256 + k] * dense[(i % 65) * 256 + k]).abs())
+                .sum();
+            assert!((a - b).abs() <= 1e-3 * magnitude + 1e-6, "{a} vs {b}");
+        }
+    }
+}
