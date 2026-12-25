@@ -108,6 +108,8 @@ impl<'a, 'm, C: TokenConstraint> ConstrainedSession<'a, 'm, C> {
             "expected CUDA graph target with packed decode"
         );
         let width = verification.width;
+        let reserve = grammar.rewind_capacity();
+        ensure!(reserve <= 256, "excessive rewind reserve");
         let chunk = model
             .target
             .prefill_chunk_size(capacity)
@@ -117,11 +119,16 @@ impl<'a, 'm, C: TokenConstraint> ConstrainedSession<'a, 'm, C> {
         for (layer, slot) in model.target.layers.iter().zip(&mut target.layers) {
             *slot = Some(layer.attn.empty_graph_cache(
                 capacity + width - 1,
-                chunk.max(width),
+                chunk.max(width) + reserve,
                 &model.device,
             ));
         }
-        let context = ContextCache::new(&model.device, capacity, width, model.draft_length);
+        let context = ContextCache::new(
+            &model.device,
+            capacity,
+            width.max(model.draft_length) + reserve,
+            model.draft_length,
+        );
         let mut inner = Session::new(model, target, context, capacity, verification)?;
         inner.keep_scores = true;
         inner.defer_selection = grammar.device_selection();
@@ -188,7 +195,7 @@ impl<'a, 'm, C: TokenConstraint> ConstrainedSession<'a, 'm, C> {
                 && limit > 0,
             "invalid constrained prompt or limit"
         );
-        let limit = limit.min(s.end - prompt.len());
+        let mut limit = limit.min(s.end - prompt.len());
         if s.policy.is_some() {
             s.policy = policy::Policy::new(s.end - 1);
         }
@@ -217,7 +224,31 @@ impl<'a, 'm, C: TokenConstraint> ConstrainedSession<'a, 'm, C> {
         let mut semantics = self.grammar.cursor(&s.model.device)?;
         self.shortened = 0;
         self.projection = ProjectionStats::default();
+        let mut stopped = false;
+        let mut high_water = 0;
         while stats.tokens.len() < limit {
+            if stopped {
+                let Some(keep) = self.grammar.take_rewind(&mut semantics) else {
+                    break;
+                };
+                let removed = stats.tokens.len().saturating_sub(keep);
+                high_water = high_water.max(stats.tokens.len());
+                ensure!(
+                    high_water.saturating_sub(keep) <= self.grammar.rewind_capacity(),
+                    "rewind exceeds retained KV history"
+                );
+                ensure!(
+                    (1..=self.grammar.rewind_capacity()).contains(&removed),
+                    "invalid constraint rewind"
+                );
+                // Absolute positions mask stale suffixes. The extra ring slots
+                // protect the earlier window even after a full verifier write.
+                limit -= removed;
+                stats.tokens.truncate(keep);
+                s.target.position = prefix.len() + keep;
+                anchor = stats.tokens.last().copied().unwrap_or(last);
+                stopped = false;
+            }
             if (!self.batch_references || !draft)
                 && let Some(choices) = self.grammar.choices(&bytes)
             {
@@ -252,7 +283,8 @@ impl<'a, 'm, C: TokenConstraint> ConstrainedSession<'a, 'm, C> {
                     scores.as_ref(),
                 )?
                 else {
-                    break;
+                    stopped = true;
+                    continue;
                 };
                 stats.tokens.push(id);
                 s.target.position += 1;
@@ -260,7 +292,9 @@ impl<'a, 'm, C: TokenConstraint> ConstrainedSession<'a, 'm, C> {
             } else {
                 let block = s.propose(anchor, &mut stats)?;
                 stats.blocks += 1;
-                let packet = if (self.screen && s.policy.is_some()) || self.grammar.has_references()
+                let packet = if self.grammar.rewind_capacity() != 0
+                    || (self.screen && s.policy.is_some())
+                    || self.grammar.has_references()
                 {
                     Some(token_ids(block.clone())?)
                 } else {
@@ -274,6 +308,13 @@ impl<'a, 'm, C: TokenConstraint> ConstrainedSession<'a, 'm, C> {
                         self.grammar.plan(&bytes, &p[1..=n])
                     });
                 let mut checked = Vec::new();
+                let preview = if self.grammar.rewind_capacity() != 0 {
+                    let n = s.model.draft_length.min(limit - stats.tokens.len());
+                    self.grammar
+                        .preview(&mut semantics, &packet.as_ref().unwrap()[1..=n])?
+                } else {
+                    usize::MAX
+                };
                 let screened = packet.as_deref().map(|p| {
                     let n = s.model.draft_length.min(limit - stats.tokens.len());
                     let mut valid = plan.as_ref().map_or_else(
@@ -284,6 +325,7 @@ impl<'a, 'm, C: TokenConstraint> ConstrainedSession<'a, 'm, C> {
                         checked = self.grammar.screen(&bytes, &p[1..=valid]);
                         valid = checked.len().min(valid);
                     }
+                    valid = valid.min(preview);
                     self.shortened += usize::from(valid < n);
                     (p, valid)
                 });
@@ -348,7 +390,7 @@ impl<'a, 'm, C: TokenConstraint> ConstrainedSession<'a, 'm, C> {
                         )
                     },
                 )? {
-                    break;
+                    stopped = true;
                 }
             }
         }

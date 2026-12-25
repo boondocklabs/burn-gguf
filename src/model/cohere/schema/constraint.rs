@@ -42,6 +42,19 @@ pub trait TokenConstraint {
     ) -> Result<Option<u32>> {
         bail!("missing device constraint selector")
     }
+    /// Maximum number of committed tokens that can be discarded on a stop.
+    /// Nonzero reserves space in both rings and opts into packet previews.
+    fn rewind_capacity(&self) -> usize {
+        0
+    }
+    /// Advance a private branch. Never change the committed cursor here.
+    fn preview(&self, _cursor: &mut Self::Cursor, draft: &[u32]) -> Result<usize> {
+        Ok(draft.len())
+    }
+    /// On a retry the cursor and bytes must already reflect the retained prefix.
+    fn take_rewind(&self, _cursor: &mut Self::Cursor) -> Option<usize> {
+        None
+    }
     fn screen<'a>(&'a self, _prefix: &[u8], _draft: &[u32]) -> Vec<&'a [u8]> {
         vec![]
     }
