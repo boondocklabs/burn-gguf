@@ -167,6 +167,7 @@ struct Replay {
 pub(super) struct Session<'a, 'm> {
     pub(super) keep_scores: bool,
     defer_selection: bool,
+    defer_head: bool,
     draft: Option<Replay>,
     verifiers: [Option<Replay>; 4],
     policy: Option<policy::Policy>,
@@ -213,6 +214,7 @@ impl<'a, 'm> Session<'a, 'm> {
         Ok(Self {
             keep_scores: false,
             defer_selection: false,
+            defer_head: false,
             draft: None,
             verifiers: [const { None }; 4],
             policy,
@@ -371,7 +373,12 @@ impl<'a, 'm> Session<'a, 'm> {
             );
             let (x, taps) = self.model.target_forward(target, ids, cache);
             let _ = self.context.write(self.model, taps, self.position.clone());
-            let logits = target.logits(x);
+            let logits = if self.defer_head {
+                // Only rows reached by the verifier need a vocabulary projection.
+                crate::model::cohere::prefill::input_norm(x, &target.final_norm)
+            } else {
+                target.logits(x)
+            };
             // In device-constrained sessions these slots are only shape
             // placeholders. Each reachable row is reduced after masking.
             let predictions = if self.defer_selection {

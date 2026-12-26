@@ -2,6 +2,38 @@
 use super::*;
 use std::borrow::Cow;
 
+// The model head stays packed. Only a domain cardinality is needed to
+// size the routed matvec. Both the IDs and scores stay on the device.
+#[cfg(any(feature = "cuda", test))]
+pub(crate) fn project_row(
+    head: &crate::PackedWeight,
+    scale: f64,
+    vocab: usize,
+    hidden: Tensor<2>,
+    ids: Option<Tensor<1, Int>>,
+) -> Result<Tensor<1>> {
+    use burn::tensor::IndexingUpdateOp;
+    let Some(ids) = ids else {
+        return Ok((head.matmul(hidden, 0) * scale).reshape([vocab]));
+    };
+    let n = ids.dims()[0];
+    ensure!(
+        n <= vocab && ids.device() == hidden.device(),
+        "invalid indexed domain"
+    );
+    let device = hidden.device();
+    let empty = Tensor::<1>::full([vocab], f32::NEG_INFINITY, &device);
+    if n == 0 {
+        return Ok(empty);
+    }
+    let values = if n == 1 {
+        Tensor::<1>::zeros([1], &device)
+    } else {
+        (head.vocabulary_rows(hidden, ids.clone().reshape([1, n])) * scale).reshape([n])
+    };
+    Ok(empty.scatter(0, ids, values, IndexingUpdateOp::Assign))
+}
+
 pub trait ConstraintCursor {
     /// False permits reusing screened draft bytes without another state update.
     fn enabled(&self) -> bool {
@@ -32,6 +64,17 @@ pub trait TokenConstraint {
     /// Opting in bypasses the unrestricted target argmax and draft fast path.
     fn device_selection(&self) -> bool {
         false
+    }
+    /// DSpark can stop the verifier graph at normalized hidden states.
+    /// Each reachable row then uses the domain of its committed prefix.
+    fn indexed_projection(&self) -> bool {
+        false
+    }
+    /// None requests a dense projection. Some contains unique in-range
+    /// vocabulary IDs on the verifier device, including empty/forced sets.
+    /// select_device must apply the same domain when committing.
+    fn projection_ids(&self, _cursor: &mut Self::Cursor) -> Result<Option<Tensor<1, Int>>> {
+        bail!("missing device projection domain")
     }
     fn select_device(
         &self,

@@ -50,6 +50,7 @@ fn reference_hidden(
 }
 
 fn select<C: TokenConstraint>(
+    projector: Option<&NorthMiniCode>,
     grammar: &C,
     semantics: &mut C::Cursor,
     bytes: &mut Vec<u8>,
@@ -61,15 +62,29 @@ fn select<C: TokenConstraint>(
     let selected = if grammar.device_selection()
         && let Some(logits) = scores
     {
-        grammar.select_device(
-            semantics,
-            bytes,
-            rejected,
+        let scores = if let Some(target) = projector {
+            let ids = grammar.projection_ids(semantics)?;
+            crate::model::cohere::schema::constraint::project_row(
+                target
+                    .lm_head
+                    .weight
+                    .as_ref()
+                    .context("missing target head")?,
+                target.logit_scale,
+                V,
+                logits
+                    .clone()
+                    .slice([0..1, row..row + 1, 0..H])
+                    .reshape([1, H]),
+                ids,
+            )?
+        } else {
             logits
                 .clone()
                 .slice([0..1, row..row + 1, 0..V])
-                .reshape([V]),
-        )?
+                .reshape([V])
+        };
+        grammar.select_device(semantics, bytes, rejected, scores)?
     } else {
         grammar.select(semantics, bytes, rejected, Some(id), || {
             Ok(scores
@@ -132,6 +147,11 @@ impl<'a, 'm, C: TokenConstraint> ConstrainedSession<'a, 'm, C> {
         let mut inner = Session::new(model, target, context, capacity, verification)?;
         inner.keep_scores = true;
         inner.defer_selection = grammar.device_selection();
+        inner.defer_head = grammar.indexed_projection();
+        ensure!(
+            !inner.defer_head || (inner.defer_selection && !grammar.has_references()),
+            "incompatible projection planners"
+        );
         inner.bound = capacity;
         model.target.prepare_graph_cache(
             &mut inner.target,
@@ -188,6 +208,8 @@ impl<'a, 'm, C: TokenConstraint> ConstrainedSession<'a, 'm, C> {
         draft: bool,
     ) -> Result<(ConstrainedOutput, Generation)> {
         let s = &mut self.inner;
+        // Clone shares the packed weight storage across verifier callbacks.
+        let projector = s.defer_head.then(|| s.batched.as_ref().unwrap().clone());
         ensure!(
             !prompt.is_empty()
                 && prompt.len() < s.end
@@ -274,6 +296,7 @@ impl<'a, 'm, C: TokenConstraint> ConstrainedSession<'a, 'm, C> {
                 stats.verifier_replays += 1;
                 stats.verification_counts[0] += 1;
                 let Some(id) = select(
+                    projector.as_ref(),
                     self.grammar,
                     &mut semantics,
                     &mut bytes,
@@ -380,6 +403,7 @@ impl<'a, 'm, C: TokenConstraint> ConstrainedSession<'a, 'm, C> {
                             return Ok(Some(id));
                         }
                         select(
+                            projector.as_ref(),
                             self.grammar,
                             &mut semantics,
                             &mut bytes,

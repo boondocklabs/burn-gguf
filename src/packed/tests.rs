@@ -2325,3 +2325,45 @@ fn q4_decode_and_mixer_match_host() {
         assert_eq!(floats(w.matmul(x, 0).into_data()), expected);
     }
 }
+
+#[cfg(all(feature = "north-facet", any(feature = "metal", feature = "cuda")))]
+#[test]
+#[ignore = "requires a CubeCL device"]
+fn indexed_domain_head_matches_dense() -> anyhow::Result<()> {
+    use crate::model::cohere::schema::constraint::project_row;
+    #[cfg(feature = "metal")]
+    let d = Device::metal();
+    #[cfg(not(feature = "metal"))]
+    let d = Device::cuda(0);
+    for (format, size) in [(12, 144), (14, 210)] {
+        let mut raw = new_quant_fixture(format, size);
+        raw.truncate(16 * size);
+        let w = PackedWeight::from_gguf(&raw, Shape::new([16, 256]), format, &d).unwrap();
+        let x = Tensor::<2>::from_data(
+            TensorData::new(
+                (0..256).map(|i| (i % 23) as f32 - 10.).collect::<Vec<_>>(),
+                [1, 256],
+            ),
+            &d,
+        );
+        let dense = floats(project_row(&w, 0.5, 16, x.clone(), None)?.into_data());
+        for indices in [vec![], vec![11], vec![1, 9, 12, 15]] {
+            let ids = Tensor::<1, Int>::from_data(indices.as_slice(), &d);
+            let actual = floats(project_row(&w, 0.5, 16, x.clone(), Some(ids))?.into_data());
+            for (i, &a) in actual.iter().enumerate() {
+                if !indices.contains(&(i as i32)) {
+                    assert_eq!(a, f32::NEG_INFINITY);
+                } else if indices.len() == 1 {
+                    assert_eq!(a, 0.);
+                } else {
+                    assert!(
+                        (a - dense[i]).abs() <= 1e-4 * dense[i].abs().max(1.),
+                        "{i}: {a} vs {}",
+                        dense[i]
+                    );
+                }
+            }
+        }
+    }
+    Ok(())
+}
