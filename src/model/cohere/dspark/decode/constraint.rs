@@ -77,6 +77,7 @@ fn select<C: TokenConstraint>(
                     .slice([0..1, row..row + 1, 0..H])
                     .reshape([1, H]),
                 ids,
+                grammar.compact_projection(),
             )?
         } else {
             logits

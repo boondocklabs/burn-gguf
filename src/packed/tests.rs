@@ -2338,6 +2338,14 @@ fn indexed_domain_head_matches_dense() -> anyhow::Result<()> {
     for (format, size) in [(12, 144), (14, 210)] {
         let mut raw = new_quant_fixture(format, size);
         raw.truncate(16 * size);
+        // Keep the half-precision scale fields finite across all vocabulary rows.
+        for block in raw.chunks_exact_mut(size) {
+            if format == 12 {
+                block[..4].copy_from_slice(&[0, 0x30, 0, 0x28]);
+            } else {
+                block[208..].copy_from_slice(&[0, 0x30]);
+            }
+        }
         let w = PackedWeight::from_gguf(&raw, Shape::new([16, 256]), format, &d).unwrap();
         let x = Tensor::<2>::from_data(
             TensorData::new(
@@ -2346,10 +2354,28 @@ fn indexed_domain_head_matches_dense() -> anyhow::Result<()> {
             ),
             &d,
         );
-        let dense = floats(project_row(&w, 0.5, 16, x.clone(), None)?.into_data());
-        for indices in [vec![], vec![11], vec![1, 9, 12, 15]] {
+        let dense = floats(project_row(&w, 0.5, 16, x.clone(), None, true)?.into_data());
+        for indices in [
+            vec![],
+            vec![11],
+            vec![12, 9, 1, 15],
+            (0..16).rev().collect(),
+        ] {
             let ids = Tensor::<1, Int>::from_data(indices.as_slice(), &d);
-            let actual = floats(project_row(&w, 0.5, 16, x.clone(), Some(ids))?.into_data());
+            let actual =
+                floats(project_row(&w, 0.5, 16, x.clone(), Some(ids.clone()), false)?.into_data());
+            let compact = floats(project_row(&w, 0.5, 16, x.clone(), Some(ids), true)?.into_data());
+            if indices.is_empty() || indices.len() == 16 {
+                assert_eq!(compact, actual);
+            } else {
+                assert_eq!(
+                    compact,
+                    indices
+                        .iter()
+                        .map(|&id| actual[id as usize])
+                        .collect::<Vec<_>>()
+                );
+            }
             for (i, &a) in actual.iter().enumerate() {
                 if !indices.contains(&(i as i32)) {
                     assert_eq!(a, f32::NEG_INFINITY);

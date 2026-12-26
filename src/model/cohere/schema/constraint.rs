@@ -11,6 +11,7 @@ pub(crate) fn project_row(
     vocab: usize,
     hidden: Tensor<2>,
     ids: Option<Tensor<1, Int>>,
+    compact: bool,
 ) -> Result<Tensor<1>> {
     use burn::tensor::IndexingUpdateOp;
     let Some(ids) = ids else {
@@ -22,16 +23,19 @@ pub(crate) fn project_row(
         "invalid indexed domain"
     );
     let device = hidden.device();
-    let empty = Tensor::<1>::full([vocab], f32::NEG_INFINITY, &device);
+    let empty = || Tensor::<1>::full([vocab], f32::NEG_INFINITY, &device);
     if n == 0 {
-        return Ok(empty);
+        return Ok(empty());
     }
     let values = if n == 1 {
         Tensor::<1>::zeros([1], &device)
     } else {
         (head.vocabulary_rows(hidden, ids.clone().reshape([1, n])) * scale).reshape([n])
     };
-    Ok(empty.scatter(0, ids, values, IndexingUpdateOp::Assign))
+    if compact && n < vocab {
+        return Ok(values);
+    }
+    Ok(empty().scatter(0, ids, values, IndexingUpdateOp::Assign))
 }
 
 pub trait ConstraintCursor {
@@ -68,6 +72,12 @@ pub trait TokenConstraint {
     /// DSpark can stop the verifier graph at normalized hidden states.
     /// Each reachable row then uses the domain of its committed prefix.
     fn indexed_projection(&self) -> bool {
+        false
+    }
+    /// Opt into scores in projection_ids order for nonempty proper subsets.
+    /// The selector must retain the current device IDs through selection.
+    /// Empty and full domains still use vocabulary-shaped scores.
+    fn compact_projection(&self) -> bool {
         false
     }
     /// None requests a dense projection. Some contains unique in-range
