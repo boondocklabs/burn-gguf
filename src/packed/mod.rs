@@ -509,6 +509,32 @@ impl PackedWeight {
         None
     }
 
+    #[cfg(feature = "north-facet")]
+    pub(crate) fn counted_vocabulary(
+        &self,
+        x: Tensor<2>,
+        ids: Tensor<1, Int>,
+    ) -> Option<Tensor<1>> {
+        let [experts, rows, columns] = self.shape();
+        let format = self.desc.format.id();
+        if experts != 1
+            || !typed::supports_block_matvec(format)
+            || self.q8_activations
+            || self.is_trainable()
+            || x.is_tracked()
+        {
+            return None;
+        }
+        Some(Tensor::from_dispatch(Dispatch::gguf_counted_head(
+            x.cast(FloatDType::F32).into_dispatch(),
+            self.storage.clone().into_dispatch(),
+            ids.cast(IntDType::I32).into_dispatch(),
+            format,
+            rows,
+            columns,
+        )))
+    }
+
     /// Each vocabulary row is a one-row expert. Reuse routed matvec without
     /// gathering, re-packing or dequantizing an intermediate weight matrix.
     #[cfg(feature = "north-facet")]
@@ -909,6 +935,15 @@ pub trait PackedBackend: burn::backend::Backend {
         cols: usize,
     ) -> (FloatTensor<Self>, FloatTensor<Self>, FloatTensor<Self>);
 
+    #[fusion(dtype = lhs, shape = Shape::new([*rows]))]
+    fn gguf_counted_head(
+        lhs: FloatTensor<Self>,
+        packed: IntTensor<Self>,
+        ids: IntTensor<Self>,
+        format: u32,
+        rows: usize,
+        columns: usize,
+    ) -> FloatTensor<Self>;
     #[fusion(dtype = lhs, shape = Shape::new([lhs[0], *rows]))]
     fn gguf_typed_matmul(
         lhs: FloatTensor<Self>,
@@ -1064,6 +1099,24 @@ impl PackedBackend for CubeBackend {
             assert_eq!(packed.dtype, DType::U8);
         }
         portable::launch_q8_three(lhs, q, k, v, q_rows, k_rows, v_rows, cols)
+    }
+
+    fn gguf_counted_head(
+        lhs: CubeTensor,
+        packed: CubeTensor,
+        ids: CubeTensor,
+        format: u32,
+        rows: usize,
+        columns: usize,
+    ) -> CubeTensor {
+        typed::launch_counted(
+            into_contiguous(lhs),
+            into_contiguous(packed),
+            into_contiguous(ids),
+            format,
+            rows,
+            columns,
+        )
     }
 
     fn gguf_typed_matmul(

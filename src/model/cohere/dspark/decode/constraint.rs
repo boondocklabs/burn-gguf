@@ -423,6 +423,7 @@ impl<'a, 'm, C: TokenConstraint> ConstrainedSession<'a, 'm, C> {
             stats.tokens.len() < limit,
             "no complete output before limit"
         );
+        self.grammar.finish_projection(&semantics)?;
         (self.semantic_batches, self.semantic_checks) = semantics.counters();
         Ok((
             ConstrainedOutput {

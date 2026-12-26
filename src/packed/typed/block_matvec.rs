@@ -17,6 +17,58 @@ pub(in crate::packed) fn supports(format: u32) -> bool {
     matches!(format, 12 | 14 | Q6_K_PAIR_ALIGNED_ID)
 }
 
+pub(in crate::packed) fn launch_counted(
+    input: CubeTensor,
+    packed: CubeTensor,
+    ids: CubeTensor,
+    format: u32,
+    rows: usize,
+    columns: usize,
+) -> CubeTensor {
+    let launch = match format {
+        12 => kernel::block_matvec::counted_head::launch_unchecked::<Q4_K>,
+        14 => kernel::block_matvec::counted_head::launch_unchecked::<Q6_K>,
+        Q6_K_PAIR_ALIGNED_ID => {
+            kernel::block_matvec::counted_head::launch_unchecked::<Q6_KPairAligned>
+        }
+        _ => unreachable!(),
+    };
+    assert_eq!(super::plane_size(&input.client), Some(PLANE));
+    assert_eq!(ids.meta.shape().as_slice(), [rows + 1]);
+    assert_eq!(input.meta.shape().as_slice(), [1, columns]);
+    assert_eq!(input.dtype, super::DType::F32);
+    assert_eq!(ids.dtype, super::DType::I32);
+    assert_eq!(packed.dtype, super::DType::U8);
+    let (block, bytes) = crate::packed::format_layout(format).unwrap();
+    assert!(columns.is_multiple_of(block) && block == 256 && word_aligned(&packed));
+    assert_eq!(packed.meta.num_elements(), rows * (columns / block) * bytes);
+    input.assert_is_on_same_device(&packed);
+    input.assert_is_on_same_device(&ids);
+    let output = CubeTensor::new_contiguous(
+        input.client.clone(),
+        input.device.clone(),
+        super::Shape::new([rows]),
+        input.client.empty(rows * size_of::<f32>()),
+        super::DType::F32,
+    );
+    // Two planes per group. A bounded grid covers wide domains by striding.
+    // All row IDs and the count are range checked in the kernel.
+    unsafe {
+        launch(
+            &input.client,
+            CubeCount::new_1d(rows.div_ceil(2).min(8192) as u32),
+            CubeDim::new_1d(64),
+            input.clone().into_tensor_arg(),
+            word_view(&packed).into_tensor_arg(),
+            ids.into_tensor_arg(),
+            output.clone().into_tensor_arg(),
+            columns,
+            can_vectorize(&input),
+        );
+    }
+    output
+}
+
 pub(in crate::packed) fn launch_routed_down(
     input: CubeTensor,
     packed: CubeTensor,

@@ -2365,6 +2365,29 @@ fn indexed_domain_head_matches_dense() -> anyhow::Result<()> {
             let actual =
                 floats(project_row(&w, 0.5, 16, x.clone(), Some(ids.clone()), false)?.into_data());
             let compact = floats(project_row(&w, 0.5, 16, x.clone(), Some(ids), true)?.into_data());
+            let mut domain = vec![i32::MAX; 17];
+            domain[..indices.len()].copy_from_slice(&indices);
+            domain[16] = indices.len() as i32;
+            let counted = floats(
+                project_row(
+                    &w,
+                    0.5,
+                    16,
+                    x.clone(),
+                    Some(Tensor::<1, Int>::from_data(domain.as_slice(), &d)),
+                    true,
+                )?
+                .into_data(),
+            );
+            assert_eq!(counted.len(), 16);
+            for (row, &id) in indices.iter().enumerate() {
+                assert_eq!(counted[row], actual[id as usize]);
+            }
+            assert!(
+                counted[indices.len()..]
+                    .iter()
+                    .all(|&x| x == f32::NEG_INFINITY)
+            );
             if indices.is_empty() || indices.len() == 16 {
                 assert_eq!(compact, actual);
             } else {

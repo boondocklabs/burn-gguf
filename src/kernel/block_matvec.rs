@@ -51,6 +51,54 @@ pub(crate) fn matvec_f32(
     }
 }
 
+/// The last word of ids is the live length, produced by device compaction.
+/// One plane owns a row. The launch geometry never depends on the live length.
+#[cube(launch_unchecked)]
+pub(crate) fn counted_head<Q: BlockDotFormat>(
+    input: &Tensor<f32>,
+    weights: &Tensor<u32>,
+    ids: &Tensor<i32>,
+    output: &mut Tensor<f32>,
+    #[comptime] columns: usize,
+    #[comptime] vectorized: bool,
+) {
+    let plane = PLANE_DIM as usize;
+    let planes = CUBE_DIM as usize / plane;
+    let first = CUBE_POS * planes + PLANE_POS as usize;
+    let n = usize::min(ids[output.len()] as usize, output.len());
+    // Initialize the unused suffix without fetching any weight rows.
+    for j in range_stepped(
+        n + ABSOLUTE_POS as usize,
+        output.len(),
+        (CUBE_COUNT_X * CUBE_DIM_X) as usize,
+    ) {
+        output[j] = f32::NEG_INFINITY;
+    }
+    for j in range_stepped(first, n, CUBE_COUNT_X as usize * planes) {
+        let id = ids[j] as usize;
+        let mut score = f32::NEG_INFINITY.runtime();
+        if id < output.len() {
+            if n == 1 {
+                score = 0.;
+            } else {
+                score = dot_row::<Q>(
+                    input,
+                    weights,
+                    ComptimeOption::new_None(),
+                    0,
+                    id,
+                    columns,
+                    vectorized,
+                    false,
+                );
+            }
+        }
+        if UNIT_POS_PLANE == 0 {
+            output[j] = score;
+        }
+    }
+}
+
 #[cube(launch_unchecked)]
 pub(crate) fn matvec<Q: BlockDotFormat>(
     input: &Tensor<f32>,

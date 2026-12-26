@@ -22,7 +22,7 @@ pub(super) mod fp8;
 mod int8_matmul;
 mod tensor_core;
 pub(super) use block_matvec::{
-    launch_pair, launch_qkv, launch_routed_down, supports as supports_block_matvec,
+    launch_counted, launch_pair, launch_qkv, launch_routed_down, supports as supports_block_matvec,
 };
 pub(super) use int8_matmul::{
     activation_words, can_order_routed_mlp, pad_activations, prepare_activations,

@@ -2,8 +2,7 @@
 use super::*;
 use std::borrow::Cow;
 
-// The model head stays packed. Only a domain cardinality is needed to
-// size the routed matvec. Both the IDs and scores stay on the device.
+// A counted domain has vocabulary capacity plus a device length word.
 #[cfg(any(feature = "cuda", test))]
 pub(crate) fn project_row(
     head: &crate::PackedWeight,
@@ -18,6 +17,16 @@ pub(crate) fn project_row(
         return Ok((head.matmul(hidden, 0) * scale).reshape([vocab]));
     };
     let n = ids.dims()[0];
+    if compact && n == vocab + 1 {
+        ensure!(
+            ids.device() == hidden.device() && head.shape()[1] == vocab,
+            "invalid counted domain"
+        );
+        let values = head
+            .counted_vocabulary(hidden, ids)
+            .context("unsupported packed counted projection")?;
+        return Ok(if scale == 1.0 { values } else { values * scale });
+    }
     ensure!(
         n <= vocab && ids.device() == hidden.device(),
         "invalid indexed domain"
@@ -77,6 +86,8 @@ pub trait TokenConstraint {
     /// Opt into scores in projection_ids order for nonempty proper subsets.
     /// The selector must retain the current device IDs through selection.
     /// Empty and full domains still use vocabulary-shaped scores.
+    /// With V+1 IDs, the last word holds a device count. The selector reads
+    /// only that prefix of the V compact scores, even for empty or full sets.
     fn compact_projection(&self) -> bool {
         false
     }
@@ -94,6 +105,10 @@ pub trait TokenConstraint {
         _scores: Tensor<1>,
     ) -> Result<Option<u32>> {
         bail!("missing device constraint selector")
+    }
+    /// Collect request totals only after the last target selection.
+    fn finish_projection(&self, _cursor: &Self::Cursor) -> Result<()> {
+        Ok(())
     }
     /// Maximum number of committed tokens that can be discarded on a stop.
     /// Nonzero reserves space in both rings and opts into packet previews.
